@@ -469,7 +469,7 @@ impl ExplorerBrowserHost {
             for index in 0..count {
                 if self.selection_revision.get() != revision { return Err(search_pending()); }
                 let item: IShellItem = unsafe { items.GetItemAt(index)? };
-                if let Some(path) = search_item_path(&item)? {
+                if let Some(path) = filesystem_path(&item)? {
                     bytes = bytes.saturating_add(path.capacity()).saturating_add(64);
                     if bytes > 2 * 1024 * 1024 { return Err(Error::from_hresult(HRESULT(0x8007000Eu32 as i32))); }
                     paths.push(path);
@@ -509,7 +509,7 @@ impl ExplorerBrowserHost {
             let state=unsafe{view.GetSelectionState(pidl.0)}.map_err(materializing_error)?;
             if state&SVSI_SELECT.0 as u32!=0{
                 let item:IShellItem=unsafe{view.GetItem(index)?};
-                if let Some(path)=search_item_path(&item)?{
+                if let Some(path)=filesystem_path(&item)?{
                     bytes+=path.capacity()+64;if bytes>2*1024*1024{return Err(Error::from_hresult(HRESULT(0x8007000Eu32 as i32)));}
                     paths.push(path);
                 }
@@ -533,7 +533,7 @@ impl ExplorerBrowserHost {
         for index in 0..count{
             if self.selection_revision.get()!=revision{return Err(search_pending());}
             let item:IShellItem=unsafe{view.GetItem(index)}.map_err(|error|restore_context("snapshot live GetItem",materializing_error(error)))?;
-            let Some(path)=search_item_path(&item).map_err(|error|restore_context("snapshot live filesystem path",materializing_error(error)))? else{return Err(search_pending());};
+            let Some(path)=filesystem_path(&item).map_err(|error|restore_context("snapshot live filesystem path",materializing_error(error)))? else{return Err(search_pending());};
             let pidl=SearchRelativePidl(unsafe{view.Item(index)}.map_err(|error|restore_context("snapshot live relative PIDL",materializing_error(error)))?);
             if pidl.0.is_null(){return Err(search_pending());}
             let state=unsafe{view.GetSelectionState(pidl.0)}.map_err(|error|restore_context("snapshot live PIDL selection state",
@@ -566,7 +566,7 @@ impl ExplorerBrowserHost {
             if wanted.is_empty() { break; }
             if !allowed() || self.selection_revision.get() != revision { return Err(search_cancelled()); }
             let Ok(item) = (unsafe { view.GetItem::<IShellItem>(index) }) else { continue };
-            let Some(path) = search_item_path(&item)? else { continue };
+            let Some(path) = filesystem_path(&item)? else { continue };
             let key = Self::search_path_key(&path);
             if !wanted.contains(&key) { continue; }
             let pidl = SearchRelativePidl(unsafe { view.Item(index) }.map_err(|error|restore_context("actual relative PIDL",error))?);
@@ -574,7 +574,7 @@ impl ExplorerBrowserHost {
             // The view can reorder while an item object is obtained. Bind this
             // actual PIDL back through its owning results folder before selecting.
             let bound: IShellItem = unsafe { SHCreateItemWithParent(None, &folder, pidl.0) }.map_err(|error|restore_context("relative PIDL binding",error))?;
-            let Some(bound_path) = search_item_path(&bound).map_err(|error|restore_context("bound filesystem path",error))? else { continue };
+            let Some(bound_path) = filesystem_path(&bound).map_err(|error|restore_context("bound filesystem path",error))? else { continue };
             if Self::search_path_key(&bound_path) != key { continue; }
             if !allowed() || self.selection_revision.get() != revision { return Err(search_cancelled()); }
             unsafe { shell.SelectItem(pidl.0, (SVSI_SELECT.0 | SVSI_NOTAKEFOCUS.0) as u32) }.map_err(|error|restore_context("select relative PIDL",error))?;
@@ -700,7 +700,7 @@ struct SearchRelativePidl(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
 impl Drop for SearchRelativePidl {
     fn drop(&mut self) { if !self.0.is_null() { unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(self.0.cast())); } } }
 }
-fn search_item_path(item: &windows::Win32::UI::Shell::IShellItem) -> Result<Option<PathBuf>> {
+pub(crate) fn filesystem_path(item: &windows::Win32::UI::Shell::IShellItem) -> Result<Option<PathBuf>> {
     let text = unsafe { item.GetDisplayName(windows::Win32::UI::Shell::SIGDN_FILESYSPATH)? };
     if text.is_null() { return Ok(None); }
     let path = unsafe {
@@ -874,8 +874,27 @@ impl ICommDlgBrowser_Impl for BrowserSite_Impl {
             let window=unsafe{view.GetWindow()?};
             match capture(HWND(self.hwnd as *mut _),self.source,window){Some(callback)=>Some(callback),None=>return Ok(())}
         }else{None};
-        let Ok(item)=(unsafe {selected_shell_item(view)}) else{return Err(Error::from_hresult(S_FALSE));};
-        if !unsafe {is_folder(&item)} {return Err(Error::from_hresult(S_FALSE));}
+        let use_shell_default = || Error::from_hresult(S_FALSE);
+        let folder_view: IFolderView2 = view.cast().map_err(|_| use_shell_default())?;
+        let selection = unsafe { folder_view.GetSelection(false) }.map_err(|_| use_shell_default())?;
+        let item = unsafe { selection.GetItemAt(0) }.map_err(|_| use_shell_default())?;
+        if !unsafe { is_folder(&item) } {
+            if self.picker.borrow().is_some() || unsafe { selection.GetCount() }.ok() != Some(1) {
+                return Err(use_shell_default());
+            }
+            if let Ok(Some(path)) = filesystem_path(&item) {
+                if let Some(result) = super::try_open_program(&path, None) {
+                    if let Err(error) = result {
+                        use windows::{core::{w, HSTRING}, Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK}};
+                        let message = HSTRING::from(format!("{}\n{error}", zsdesk_core::i18n::text("无法打开文件，请检查关联程序和文件位置")));
+                        unsafe { MessageBoxW(Some(HWND(self.hwnd as *mut _)), &message, w!("ZSDesk"), MB_OK | MB_ICONERROR); }
+                    }
+                    // The request was submitted. Letting the view handle it again could launch twice.
+                    return Ok(());
+                }
+            }
+            return Err(use_shell_default());
+        }
         let Some(location)=(unsafe {location_from_shell_item(&item)}) else{return Err(Error::from_hresult(S_FALSE));};
         if let Some(callback)=callback{callback(location);}else{post_location(self.hwnd,self.source,WM_SHELL_FOLDER_INVOKED,location);}
         Ok(())

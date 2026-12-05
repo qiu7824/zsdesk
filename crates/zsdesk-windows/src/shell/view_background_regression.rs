@@ -140,7 +140,7 @@ fn visible_selection_delta(selected:&[u8],plain:&[u8],width:usize)->(usize,usize
 fn view_order(folder:&IFolderView2)->windows::core::Result<Vec<PathBuf>>{
     let order=windows::Win32::UI::Shell::_SVGIO(windows::Win32::UI::Shell::SVGIO_ALLVIEW.0|windows::Win32::UI::Shell::SVGIO_FLAG_VIEWORDER.0);
     let items:windows::Win32::UI::Shell::IShellItemArray=unsafe{folder.Items(order)}?;
-    let mut paths=Vec::new();for index in 0..unsafe{items.GetCount()}?{if let Some(path)=search_item_path(&unsafe{items.GetItemAt(index)}?)?{paths.push(path);}}Ok(paths)
+    let mut paths=Vec::new();for index in 0..unsafe{items.GetCount()}?{if let Some(path)=filesystem_path(&unsafe{items.GetItemAt(index)}?)?{paths.push(path);}}Ok(paths)
 }
 fn sort_observation(folder:&IFolderView2)->serde_json::Value{
     let count=unsafe{folder.GetSortColumnCount()}.unwrap_or(0);let mut columns=vec![windows::Win32::UI::Shell::SORTCOLUMN::default();count.max(0)as usize];
@@ -237,7 +237,7 @@ fn exercise_results_palette(output:PathBuf,vista_layout:bool)->anyhow::Result<se
             loop{
                 let order=windows::Win32::UI::Shell::_SVGIO(windows::Win32::UI::Shell::SVGIO_ALLVIEW.0|windows::Win32::UI::Shell::SVGIO_FLAG_VIEWORDER.0);
                 let items:windows::Win32::UI::Shell::IShellItemArray=unsafe{folder.Items(order)}?;
-                if unsafe{items.GetCount()}?==2&&search_item_path(&unsafe{items.GetItemAt(0)}?)?.as_ref()==Some(&row_paths[1]){break;}
+                if unsafe{items.GetCount()}?==2&&filesystem_path(&unsafe{items.GetItemAt(0)}?)?.as_ref()==Some(&row_paths[1]){break;}
                 ensure!(Instant::now()<deadline,"result rows did not honor descending name sorting: {}",sort_observation(&folder));pump(10);
             }
             let flags=(windows::Win32::UI::Shell::FWF_FULLROWSELECT|windows::Win32::UI::Shell::FWF_SHOWSELALWAYS).0 as u32;
@@ -246,7 +246,7 @@ fn exercise_results_palette(output:PathBuf,vista_layout:bool)->anyhow::Result<se
             unsafe{folder.SelectItem(0,selected)}?;pump(50);
             ensure!(unsafe{folder.ItemCount(windows::Win32::UI::Shell::SVGIO_SELECTION)}?==1,"fixture selection was not set");
             let selected_items:windows::Win32::UI::Shell::IShellItemArray=unsafe{folder.Items(windows::Win32::UI::Shell::SVGIO_SELECTION)}?;
-            ensure!(search_item_path(&unsafe{selected_items.GetItemAt(0)}?)?.as_ref()==Some(&row_paths[1]),"sorted selection targeted a different result");
+            ensure!(filesystem_path(&unsafe{selected_items.GetItemAt(0)}?)?.as_ref()==Some(&row_paths[1]),"sorted selection targeted a different result");
             let menu:windows::Win32::UI::Shell::IContextMenu=unsafe{view.GetItemObject(windows::Win32::UI::Shell::SVGIO_SELECTION)}?;drop(menu);
             let identity=view.cast::<IUnknown>()?;
             ensure!(!configure_results_columns(&view,&(Vec::new(),0))&&!configure_results_columns(&view,&(Vec::new(),0)),"unchanged result columns or mode were reset");

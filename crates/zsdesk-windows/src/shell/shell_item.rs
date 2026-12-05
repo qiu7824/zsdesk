@@ -108,7 +108,11 @@ pub unsafe fn is_folder(item: &IShellItem) -> bool {
 /// `owner` must be null or a valid window handle. The caller must ensure the
 /// path remains valid for the duration of this synchronous call.
 pub unsafe fn open_path(owner: HWND, path: &std::path::Path) {
-    let path = wide(&path.to_string_lossy());
+    if super::try_open_program(path, None).is_some() {
+        return;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     unsafe {
         let _ = ShellExecuteW(
             Some(owner),

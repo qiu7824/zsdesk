@@ -404,8 +404,22 @@ impl Panel{
     fn open_selected(&mut self,location:bool){if self.awaiting_page{return;}let Some(path)=report_list::selected(self.list).and_then(|index|self.paths.get(index)).cloned()else{return;};
         if location||path.is_dir(){let args=location_arguments(&path,location);
             match crate::runtime::enqueue_local(&self.profile,args){Ok(true)=>{let _=unsafe{PostMessageW(Some(self.hwnd),WM_CLOSE,WPARAM(0),LPARAM(0))};},Ok(false)=>self.status=zsdesk_core::i18n::text("文件窗口暂时不可用，请重试").into(),Err(error)=>self.status=zsdesk_core::tr_format!("无法打开位置：{error:#}" , error=error)}
-        }else{let result=unsafe{ShellExecuteW(Some(self.hwnd),w!("open"),PCWSTR(wide(&path.to_string_lossy()).as_ptr()),None,None,SW_SHOWNORMAL)};
-            if result.0 as isize<=32{self.status=zsdesk_core::i18n::text("无法打开文件，请检查关联程序和文件位置").into();}else{let _=unsafe{PostMessageW(Some(self.hwnd),WM_CLOSE,WPARAM(0),LPARAM(0))};}}
+        } else {
+            let opened = match zsdesk_windows::shell::try_open_program(&path, Some("open")) {
+                Some(result) => result.is_ok(),
+                None => {
+                    use std::os::windows::ffi::OsStrExt;
+                    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                    let result = unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), PCWSTR(name.as_ptr()), None, None, SW_SHOWNORMAL) };
+                    result.0 as isize > 32
+                }
+            };
+            if opened {
+                let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            } else {
+                self.status = zsdesk_core::i18n::text("无法打开文件，请检查关联程序和文件位置").into();
+            }
+        }
     }
     fn update_result(&mut self,result:Result<crate::update_check::Outcome,String>){
         use crate::update_check::Outcome;

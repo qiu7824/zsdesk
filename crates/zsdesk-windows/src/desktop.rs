@@ -29,7 +29,7 @@ use windows::{
                 FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FWF_NOICONS, KF_FLAG_DEFAULT, SEE_MASK_INVOKEIDLIST, SHCONTF_FOLDERS,
                 SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, SHELLEXECUTEINFOW, SHGDN_FOREDITING, SHGDN_INFOLDER, SHGDN_NORMAL,
                 SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SVGIO_ALLVIEW, SWC_DESKTOP, SWFO_NEEDDISPATCH, SID_STopLevelBrowser,
-                IShellItem, IShellItem2,
+                IShellItem, IShellItem2, IShellView,
             },
             WindowsAndMessaging::{
                 FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetParent, IsWindowVisible, SendMessageW,
@@ -99,6 +99,10 @@ fn desktop_list() -> Option<HWND> {
 
 /// The desktop's `IFolderView2` (lives in Explorer; calls are marshaled).
 pub fn desktop_view() -> Result<IFolderView2> {
+    desktop_shell_view()?.cast()
+}
+
+pub(crate) fn desktop_shell_view() -> Result<IShellView> {
     let windows: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)? };
     let location = VARIANT::from(0i32); // CSIDL_DESKTOP
     let empty = VARIANT::default();
@@ -106,8 +110,7 @@ pub fn desktop_view() -> Result<IFolderView2> {
     let dispatch = unsafe { windows.FindWindowSW(&location, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)? };
     let provider: IServiceProvider = dispatch.cast()?;
     let browser: IShellBrowser = unsafe { provider.QueryService(&SID_STopLevelBrowser)? };
-    let view = unsafe { browser.QueryActiveShellView()? };
-    view.cast()
+    unsafe { browser.QueryActiveShellView() }
 }
 
 /// Read the position of a new item from Explorer's desktop view.
@@ -389,6 +392,16 @@ pub fn rename(owner: HWND, pidl: &[u8], name: &str) -> Result<()> {
 
 /// Opens an item with its default verb (works for virtual items too).
 pub fn open(owner: HWND, pidl: &[u8], verb: Option<&str>) -> Result<()> {
+    if !crate::shell::pidl::valid(pidl) {
+        return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
+    }
+    let path = crate::shell::pidl::item_from_pidl(pidl).ok()
+        .and_then(|item| crate::shell::filesystem_path(&item).ok().flatten());
+    if let Some(path) = path {
+        if let Some(result) = crate::shell::try_open_program(&path, verb) {
+            return result;
+        }
+    }
     let verb: Option<Vec<u16>> = verb.map(|v| v.encode_utf16().chain(Some(0)).collect());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_INVOKEIDLIST, hwnd: owner,

@@ -2,6 +2,10 @@
 
 pub mod commands;
 pub mod file_transfer;
+mod program_launch;
+pub use program_launch::try_open_program;
+#[cfg(test)]
+mod launch_ownership_tests;
 pub mod file_dialogs;
 pub mod folder_totals;
 mod events;
@@ -30,6 +34,7 @@ pub use events::{
     WM_SHELL_NAVIGATION_FAILED, WM_SHELL_SELECTION_CHANGED, WM_SHELL_PICKER_ACCEPT, WM_TREE_NAVIGATE,
 };
 pub use explorer_browser::{ExplorerBrowserHost, Panes, MenuDiagnostics, menu_diagnostics};
+pub(crate) use explorer_browser::filesystem_path;
 pub use explorer_browser::{set_folder_open_capture,FolderOpenCapture,FolderOpenCallback,set_open_archives_externally};
 pub use namespace_tree::{NamespaceTreeHost,NamespaceTreeOptions};
 pub use shell_item::{breadcrumb, child_folders, location_from_shell_item, open_path, shell_item, Crumb};
