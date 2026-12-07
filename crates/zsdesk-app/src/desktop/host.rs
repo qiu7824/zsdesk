@@ -327,6 +327,14 @@ fn is_cloaked(hwnd:HWND)->bool {
     unsafe{DwmGetWindowAttribute(hwnd,DWMWA_CLOAKED,(&mut cloaked as *mut u32).cast(),std::mem::size_of::<u32>()as u32)}.is_ok()&&cloaked!=0
 }
 
+fn ordered_fences(fences: &[FenceWin], front: Option<u64>) -> impl Iterator<Item=&FenceWin> {
+    let expanded = |f: &&FenceWin| f.peek || f.raised_on_expand;
+    let raised = fences.iter().rev().filter(expanded);
+    raised.clone().filter(move |f| Some(f.id) == front)
+        .chain(raised.filter(move |f| Some(f.id) != front))
+        .chain(fences.iter().rev().filter(move |f| !expanded(f)))
+}
+
 pub struct DesktopHost {
     pub hwnd: HWND,
     pub config_path: PathBuf,
@@ -347,6 +355,7 @@ pub struct DesktopHost {
     shutting_down: bool,
     desktop_anchor: Option<DesktopAnchor>,
     desktop_exposed: bool,
+    front_fence: Option<u64>,
     loader: IconLoader,
     desktop_notify: Option<ChangeNotify>,
     guard: Option<std::process::Child>,
@@ -386,7 +395,7 @@ impl DesktopHost {
         let loader = IconLoader::spawn(hwnd, WM_ICON_READY);
         let taskbar_created = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
         let mut host = Self { hwnd, config_path, explorer_config, config, fences: Vec::new(), desktop_entries: Vec::new(), inventory:Default::default(), desktop_inventory:Default::default(), #[cfg(test)]desktop_test_entries:None,gfx,
-            cut_paths:HashSet::new(),icons: HashMap::new(), icon_clock: 0,icon_batches:0,icon_repaint_requests:0, next_icon_request: 1, icon_content_active: false, shutting_down: false, desktop_anchor: None, desktop_exposed:false,
+            cut_paths:HashSet::new(),icons: HashMap::new(), icon_clock: 0,icon_batches:0,icon_repaint_requests:0, next_icon_request: 1, icon_content_active: false, shutting_down: false, desktop_anchor: None, desktop_exposed:false, front_fence:None,
             loader, desktop_notify: None, guard: None, pending: Vec::new(), known: HashSet::new(),desktop_snapshot_initialized:false, menu_input_started:None,
             modal_holds:HashMap::new(),pending_menu:None,incoming_drag:None,drag_geometry:Vec::new(),drag_anchor:None,last_drop:None,last_drop_route:None,
             taskbar_created, palette: FencePalette::new(Mode::Dark, 55), drop_delegate: None, drop_data: None, internal_drag: None,internal_drag_data:None,drag_has_paths:false,drag_is_internal:false, tray: false,tray_version4:false,
@@ -410,6 +419,7 @@ impl DesktopHost {
         }
         self.register_desktop_notify();
         self.initialize_contents();
+        self.repair_layer();
         self.render_all();
     }
 
@@ -1053,25 +1063,23 @@ impl DesktopHost {
             after = unsafe { GetWindow(after, GW_HWNDPREV) }.unwrap_or_default();
         }
         let after = if after.0.is_null() { HWND_TOP } else { after };
-        for fence in self.fences.iter().filter(|f| !f.peek && !f.raised_on_expand) { super::set_z(fence.hwnd, after); }
+        self.place_fence_band(after);
     }
 
     // Promote an expanded fence only among desktop surfaces. A partially
     // exposed desktop can receive hover input behind a normal application.
-    fn front_of_fences(&self, hwnd:HWND) {
-        let mut window=unsafe{GetTopWindow(None)}.unwrap_or_default();
-        let mut previous=HWND_TOP;
-        let mut seen=HashSet::new();
-        while !window.is_invalid() && seen.insert(window.0 as usize) {
-            if self.fences.iter().any(|f|f.hwnd==window) {
-                if window!=hwnd {
-                    let after=if previous!=HWND_TOP && unsafe{GetWindowLongPtrW(previous,GWL_EXSTYLE)} as u32 & WS_EX_TOPMOST.0!=0 {HWND_TOP}else{previous};
-                    super::set_z(hwnd,after);
-                }
-                break;
-            }
-            previous=window;
-            window=unsafe{GetWindow(window,GW_HWNDNEXT)}.unwrap_or_default();
+    fn front_of_fences(&mut self, id:u64) {
+        self.front_fence=Some(id);
+        self.repair_layer();
+    }
+
+    fn place_fence_band(&self, after: HWND) {
+        // Keep one stable chain. Inserting every sibling after the same HWND
+        // reorders the entire group again on every repair, even at rest.
+        let mut predecessor = after;
+        for fence in ordered_fences(&self.fences, self.front_fence) {
+            super::set_z(fence.hwnd, predecessor);
+            predecessor = fence.hwnd;
         }
     }
 
@@ -1080,8 +1088,15 @@ impl DesktopHost {
             .or_else(DesktopAnchor::current);
         self.desktop_anchor=anchor;
         let class=super::class_name(foreground);
+        // A click may activate a fence before the delayed Show Desktop timer
+        // fires. Use the desktop's actual position; it may be only partly exposed.
+        if self.fences.iter().any(|f|f.hwnd==foreground) {
+            if let Some(anchor)=anchor {
+                let pending=super::RAISE_CANDIDATE.with(|c|c.get().is_some_and(|(hwnd,_)|hwnd==anchor.hwnd.0 as isize));
+                if self.desktop_exposed || pending { self.raise_above(anchor.hwnd); return; }
+            }
+        }
         let transient=foreground.0.is_null() || matches!(class.as_str(),"WorkerW"|"Progman"|"#32768")
-            || self.fences.iter().any(|fence|fence.hwnd==foreground)
             || unsafe{GetWindowLongPtrW(foreground,GWL_EXSTYLE)}as u32 & WS_EX_TOPMOST.0!=0;
         // Only a stable, explicit desktop activation grants the exposed layer.
         // A screenshot/menu overlay may temporarily cover that desktop, but it
@@ -1090,7 +1105,7 @@ impl DesktopHost {
             if let Some(anchor)=anchor {
                 // During overlay dismissal the Shell transiently reorders its owner.
                 // Retain the existing band until an actual desktop/fence takes focus.
-                if foreground == anchor.hwnd || self.fences.iter().any(|f| f.hwnd == foreground) {
+                if foreground == anchor.hwnd {
                     self.place_above_desktop(anchor.hwnd);
                 }
                 return;
@@ -1103,10 +1118,11 @@ impl DesktopHost {
     /// A visible, on-screen, non-topmost window of another application.
     fn application_window(&self, window: HWND) -> Option<RECT> {
         let mut rect=RECT::default();
+        if !unsafe{IsWindowVisible(window)}.as_bool() || unsafe{IsIconic(window)}.as_bool() { return None; }
+        let class=super::class_name(window);
         (window!=self.hwnd && !self.fences.iter().any(|fence|fence.hwnd==window)
-            && !super::desktop_layer_class(&super::class_name(window))
-            && !matches!(super::class_name(window).as_str(),"WorkerW"|"Progman")
-            && unsafe{IsWindowVisible(window)}.as_bool() && !unsafe{IsIconic(window)}.as_bool() && !is_cloaked(window)
+            && !super::desktop_layer_class(&class)
+            && !matches!(class.as_str(),"WorkerW"|"Progman") && !is_cloaked(window)
             && unsafe{GetWindowLongPtrW(window,GWL_EXSTYLE)}as u32 & WS_EX_TOPMOST.0==0
             && unsafe{GetWindowRect(window,&mut rect)}.is_ok() && rect.right>rect.left && rect.bottom>rect.top
             && intersect(rect,virtual_screen()).is_some()).then_some(rect)
@@ -1142,13 +1158,7 @@ impl DesktopHost {
         let after=after.unwrap_or(HWND_BOTTOM);
         // Expanded fences can stay in front of their siblings but must follow
         // the application band as soon as another window is restored.
-        let mut predecessor=after;
-        for raised in [true,false] {
-            for fence in self.fences.iter().rev().filter(|f|(f.peek||f.raised_on_expand)==raised){
-                super::set_z(fence.hwnd,predecessor);
-                predecessor=fence.hwnd;
-            }
-        }
+        self.place_fence_band(after);
     }
 
     /// Owner activation and popup menus can reorder Progman's owned windows
@@ -1883,7 +1893,7 @@ impl DesktopHost {
         win.peek=open;win.title_bottom=up;
         let hwnd=win.hwnd;
         let _=unsafe{SetWindowPos(hwnd,None,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOZORDER|SWP_NOACTIVATE)};
-        if open { self.front_of_fences(hwnd); } else { self.repair_layer(); }
+        if open { self.front_of_fences(id); } else { self.repair_layer(); }
         // Poll instead of WM_MOUSELEAVE so menus and drags keep the fence open.
         if open { unsafe { SetTimer(Some(hwnd), TIMER_PEEK, 250, None); } } else { let _ = unsafe { KillTimer(Some(hwnd), TIMER_PEEK) }; }
         self.render(id);
@@ -2273,7 +2283,7 @@ impl DesktopHost {
             self.fences[index].raised_on_expand = !collapsed;
             let hwnd=self.fences[index].hwnd;
             if collapsed { self.repair_layer(); } else {
-                self.front_of_fences(hwnd);
+                self.front_of_fences(id);
                 unsafe { SetTimer(Some(hwnd), TIMER_PEEK, 250, None); }
             }
         }
@@ -3136,6 +3146,17 @@ pub fn save_config(path: &Path, config: &DesktopConfig) -> std::io::Result<()> {
 mod shortcut_tests {
     use super::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_C, VK_Y, VK_Z};
+    #[test]
+    fn both_desktop_bands_place_the_hovered_fence_and_keep_siblings_stable() {
+        let mut fences:Vec<_>=(1..=4).map(FenceWin::new).collect();
+        fences[1].peek=true;
+        fences[2].raised_on_expand=true;
+        let order=|front|ordered_fences(&fences,front).map(|f|f.id).collect::<Vec<_>>();
+        assert_eq!(order(Some(2)),[2,3,4,1]);
+        assert_eq!(order(Some(3)),[3,2,4,1]);
+        assert_eq!(order(Some(1)),[3,2,4,1]);
+        assert_eq!(order(None),[3,2,4,1]);
+    }
     #[test]
     fn expanding_a_fence_uses_the_work_area_and_keeps_the_title_anchored(){
         let work=RECT{left:-1920,top:-160,right:0,bottom:880};

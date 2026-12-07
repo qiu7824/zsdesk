@@ -125,10 +125,29 @@ impl Snapshot{
         && self.selected.len()==other.selected.len()&&self.selected.iter().all(|a|other.selected.iter().any(|b|same_path(a,b)))}
 }
 struct Snapshots{views:Vec<Snapshot>,multiple:HashSet<isize>}
+const E_PENDING:windows::core::HRESULT=windows::core::HRESULT(0x8000000au32 as i32);
+fn supported_source(folder:&Path,selected:&[PathBuf])->bool {
+    if folder.is_absolute() {
+        return selected.iter().all(|item|item.parent().is_some_and(|p|same_path(p,folder)));
+    }
+    let name=folder.to_string_lossy();
+    selected.is_empty() && (name.eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+        || zsdesk_windows::shell::is_recycle_bin_name(&name))
+}
+
 fn read_snapshot(browser:&IWebBrowser2,window:HWND,pid:u32)->windows::core::Result<Snapshot>{
     if unsafe{browser.Busy()}.is_ok_and(|busy|busy.as_bool()){
-        return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000000au32 as i32)));
+        return Err(E_PENDING.into());
     }
+    let (folder,selected)=match automation_location(browser) {
+        Ok((folder,selected)) if supported_source(&folder,&selected)=>(folder,selected),
+        _=>native_folder_location(browser,window)?,
+    };
+    let this_pc=folder.to_string_lossy().eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+    Ok(Snapshot{window,pid,folder,selected,browser:browser.clone(),this_pc})
+}
+
+fn automation_location(browser:&IWebBrowser2)->windows::core::Result<(PathBuf,Vec<PathBuf>)>{
     let view=unsafe{browser.Document()?}.cast::<IShellFolderViewDual>()?;
     let folder=unsafe{view.Folder()?}.cast::<Folder2>()?;
     let folder=PathBuf::from(unsafe{folder.Self_()?.Path()?}.to_string());
@@ -136,29 +155,54 @@ fn read_snapshot(browser:&IWebBrowser2,window:HWND,pid:u32)->windows::core::Resu
     if !(0..=128).contains(&count){return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070057u32 as i32)));}
     let mut selected=Vec::with_capacity(count as usize);
     for i in 0..count{selected.push(PathBuf::from(unsafe{items.Item(&VARIANT::from(i))?.Path()?}.to_string()));}
-    let this_pc=folder.to_string_lossy().eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
-    Ok(Snapshot{window,pid,folder,selected,browser:browser.clone(),this_pc})
+    Ok((folder,selected))
+}
+
+// Automation can publish a known-folder GUID or an unavailable Document
+// while the native folder view already has the filesystem path and selection.
+fn native_folder_location(browser:&IWebBrowser2,window:HWND)->windows::core::Result<(PathBuf,Vec<PathBuf>)>{
+    use windows::Win32::{System::Com::{CoTaskMemFree,IServiceProvider},
+        UI::Shell::{IFolderView2,IPersistFolder2,IShellBrowser,SHGetNameFromIDList,
+            SID_STopLevelBrowser,SIGDN_FILESYSPATH,SVGIO_SELECTION}};
+    use zsdesk_windows::shell::file_transfer;
+    let provider=browser.cast::<IServiceProvider>()?;
+    let shell:IShellBrowser=unsafe{provider.QueryService(&SID_STopLevelBrowser)}?;
+    let view=unsafe{shell.QueryActiveShellView()}?;
+    if unsafe{GetAncestor(view.GetWindow()?,GA_ROOT)}!=window { return Err(E_PENDING.into()); }
+    let folder_view=view.cast::<IFolderView2>()?;
+    let persist:IPersistFolder2=unsafe{folder_view.GetFolder()}?;
+    let pidl=unsafe{persist.GetCurFolder()}?;
+    if pidl.is_null(){return Err(E_PENDING.into());}
+    // An empty PIDL denotes the merged virtual desktop, not the user directory.
+    let path=if unsafe{(*pidl).mkid.cb}==0 {Err(E_PENDING.into())}
+        else {unsafe{SHGetNameFromIDList(pidl,SIGDN_FILESYSPATH)}};
+    unsafe{CoTaskMemFree(Some(pidl.cast()))};
+    let path=path?;
+    let folder=unsafe{path.to_string()}.map(PathBuf::from);
+    unsafe{CoTaskMemFree(Some(path.0.cast()))};
+    let folder=folder?;
+    let count=unsafe{folder_view.ItemCount(SVGIO_SELECTION)}?;
+    if !(0..=128).contains(&count) { return Err(E_PENDING.into()); }
+    let selected=if count==0 {Vec::new()} else {file_transfer::selected_paths(&view)?};
+    if selected.len()!=count as usize || !supported_source(&folder,&selected) { return Err(E_PENDING.into()); }
+    Ok((folder,selected))
 }
 fn snapshots(shell:&IShellWindows)->Result<Snapshots>{
     snapshots_for(shell,None)
 }
 fn snapshots_for(shell:&IShellWindows,requested:Option<&HashSet<isize>>)->Result<Snapshots>{
     let mut result=Vec::new();let mut counts=HashMap::new();
+    let explorer=PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(||r"C:\Windows".into())).join("explorer.exe");
     for index in 0..unsafe{shell.Count()?}.clamp(0,128){
         let Ok(dispatch)=(unsafe{shell.Item(&VARIANT::from(index))})else{continue;};
         let Ok(browser)=dispatch.cast::<IWebBrowser2>()else{continue;};
-        let Ok(handle)=(unsafe{browser.HWND()})else{continue;};let window=HWND(handle.0 as*mut _);
-        *counts.entry(window.0 as isize).or_insert(0usize)+=1;
+        let Ok(handle)=(unsafe{browser.HWND()})else{continue;};
+        let window=unsafe{GetAncestor(HWND(handle.0 as*mut _),GA_ROOT)};
         if requested.is_some_and(|windows|!windows.contains(&(window.0 as isize))){continue;}
-        let mut class=[0u16;80];let n=unsafe{GetClassNameW(window,&mut class)}.max(0)as usize;
-        if !matches!(String::from_utf16_lossy(&class[..n]).as_str(),"CabinetWClass"|"ExploreWClass"){continue;}
-        let expected=PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(||r"C:\Windows".into())).join("explorer.exe");
-        if !unsafe{browser.FullName()}.is_ok_and(|name|same_path(Path::new(&name.to_string()),&expected)){continue;}
-        let mut pid=0;unsafe{GetWindowThreadProcessId(window,Some(&mut pid));}if pid==0{continue;}
-        let snapshot=read_snapshot(&browser,window,pid);
-        if let Ok(snapshot)=snapshot{
-            if (snapshot.namespace().is_some() && snapshot.selected.is_empty()) ||
-                (snapshot.folder.is_absolute() && snapshot.selected.iter().all(|p|p.parent().is_some_and(|parent|same_path(parent,&snapshot.folder)))){result.push(snapshot);}
+        *counts.entry(window.0 as isize).or_insert(0usize)+=1;
+        if !unsafe{browser.FullName()}.is_ok_and(|name|same_path(Path::new(&name.to_string()),&explorer)){continue;}
+        if let Some(identity)=visibility_guard::identity(window) {
+            if let Ok(snapshot)=read_snapshot(&browser,window,identity.pid){result.push(snapshot);}
         }
     }
     let multiple=counts.iter().filter_map(|(window,count)|(*count>1).then_some(*window)).collect();
@@ -262,6 +306,10 @@ fn close_due(deadline:u64,now:u64,ready:u64,stable:u64,has_selection:bool)->bool
         .min(deadline.saturating_sub(EMPTY_VERIFY_BUDGET_MS));
     can_deliver(stable,now,false) && now>=confirm_after
 }
+fn verification_budget(deadline:u64,now:u64)->Option<u32>{
+    let remaining=deadline.saturating_sub(now).saturating_sub(CLOSE_RESERVE_MS);
+    (remaining>0).then_some(remaining.min(350) as u32)
+}
 fn launch_target_once(launched:&mut bool,launch:impl FnOnce()->Result<()>)->Result<()>{
     if !*launched{launch()?;*launched=true;}
     Ok(())
@@ -338,12 +386,12 @@ fn update_candidate(profile:&Path,guard:&Connection,candidate:&mut Candidate,sna
     // lease and restores Explorer; it never earns a lease extension.
     if close_due(candidate.lease.deadline,visibility_guard::now(),ready,stable,!snapshot.selected.is_empty()){
         let (tag,body)=snapshot.verification(&bytes);
-        let verified=send_with_budget(target,tag,body,budget);
+        let Some(verify_ms)=verification_budget(candidate.lease.deadline,visibility_guard::now()) else { return Ok(()); };
+        let verified=send_with_budget(target,tag,body,verify_ms);
         if verified&&guard.active(&candidate.lease){
             let latest=match read_snapshot(&snapshot.browser,snapshot.window,snapshot.pid){
                 Ok(latest)=>latest,
-                Err(error) if error.code().0 as u32==0x8000000a=>{candidate.first=None;candidate.observed=None;candidate.ready_at=None;return Ok(());}
-                Err(error)=>return Err(error.into()),
+                Err(_)=>{candidate.observed=None;return Ok(());}
             };
             if !snapshot.equivalent(&latest){candidate.observed=Some((latest,visibility_guard::now()));return Ok(());}
             if guard.active(&candidate.lease){guard.commit(&candidate.lease)?;candidate.committed=true;}
@@ -388,11 +436,12 @@ impl Bridge{
                             Event::Hidden(lease)=>{if let Some(candidate)=candidates.get_mut(&lease.id){candidate.lease=lease;candidate.hidden=true;}},
                             Event::Closed{lease}=>{candidates.remove(&lease);forwarded+=1;write_status(&profile,true,forwarded,None,Some(guard.pid()));},
                             Event::Restored{lease,reason}=>{
-                                let candidate=candidates.remove(&lease);
-                                let stage=match candidate.as_ref(){
-                                    Some(c) if c.sent.is_some()=>"waiting-for-destination-confirmation",
-                                    Some(c) if c.launched=>"waiting-for-destination-window",
-                                    Some(c) if c.observed.is_some()=>"waiting-for-stable-target",
+                                let Some(candidate)=candidates.remove(&lease) else { continue; };
+                                let stage=match candidate {
+                                    c if c.committed=>"waiting-for-source-close",
+                                    c if c.sent.is_some()=>"waiting-for-destination-confirmation",
+                                    c if c.launched=>"waiting-for-destination-window",
+                                    c if c.first.is_some()=>"waiting-for-stable-target",
                                     _=>"waiting-for-source-folder",
                                 };
                                 let error=format!("系统窗口已恢复：{reason} ({stage})");
@@ -400,7 +449,10 @@ impl Bridge{
                                 crate::window::diagnostics::record("explorer-forwarding",&error,None);
                             },
                         }}
-                        candidates.retain(|_,candidate|if candidate.hidden{guard.active(&candidate.lease)}else{visibility_guard::now().saturating_sub(candidate.lease.started)<visibility_guard::PREPARE_MS});
+                        // The pipe reader can retire a lease before this worker receives
+                        // its terminal event. Keep its stage for diagnostics, but never
+                        // use an inactive lease for navigation or closing.
+                        candidates.retain(|_,c|visibility_guard::now()<c.lease.deadline.saturating_add(1000));
                         // There is no idle Shell-window enumeration. WinEvent
                         // notifications create bounded work only for new HWNDs.
                         if !candidates.is_empty(){
@@ -415,7 +467,9 @@ impl Bridge{
                                         if let Some(snapshot)=batch.views.iter().find(|view|view.window.0 as isize==candidate.lease.identity.window){
                                             if let Err(error)=update_candidate(&profile,guard,candidate,snapshot){cancel.push((*id,format!("{error:#}")));}
                                         }else{
-                                            candidate.first=None;candidate.observed=None;candidate.ready_at=None;
+                                            // A single busy enumeration breaks continuous stability.
+                                            // Keep the first-seen time unless the folder actually changes.
+                                            candidate.observed=None;
                                         }
                                     }
                                     for(id,error)in cancel{guard.restore(id);candidates.remove(&id);write_status(&profile,true,forwarded,Some(&error),Some(guard.pid()));crate::window::diagnostics::record("explorer-forwarding",&error,None);}
@@ -447,6 +501,19 @@ fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard
 
 #[cfg(test)] mod tests{
     use super::*;
+    #[test]fn filesystem_snapshots_require_direct_children_and_a_supported_folder(){
+        let folder=Path::new(r"E:\Downloads");
+        assert!(supported_source(folder,&[folder.join("报告.pdf")]));
+        assert!(!supported_source(folder,&[PathBuf::from(r"E:\Other\报告.pdf")]));
+        assert!(!supported_source(Path::new("::{374DE290-123F-4565-9164-39C4925E467B}"),&[]));
+        assert!(supported_source(Path::new("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),&[]));
+    }
+    #[test]fn destination_verification_leaves_time_for_close_within_the_same_lease(){
+        assert_eq!(verification_budget(8000,6500),Some(350));
+        assert_eq!(verification_budget(8000,7800),Some(80));
+        assert_eq!(verification_budget(8000,7880),None);
+        assert_eq!(verification_budget(8000,8100),None);
+    }
     #[test]fn temporary_forwarding_is_opt_in_and_ends_with_the_last_window(){
         assert!(!forwarding_policy(false,true,true,false));
         assert!(forwarding_policy(false,true,false,true));

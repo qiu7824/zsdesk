@@ -726,6 +726,32 @@ mod tests {
     fn fence() -> Fence { Fence::new(1, "t", FenceSource::Desktop, Placement::default()) }
 
     #[test]
+    fn hover_expanded_list_hits_the_drawn_icon_and_label_in_each_visible_row() {
+        let mut fence=fence();
+        fence.view=FenceView::List;
+        fence.collapsed=true;
+        for dpi in [96,144,192] {
+            for scroll in [0,scale(61,dpi)] {
+                let mut g=Geometry::with_collapse(scale(215,dpi),scale(460,dpi),dpi,&fence,45,scroll,false,false);
+                for bottom_title in [false,true] {
+                    if bottom_title { g.title_at_bottom(); }
+                    let mut checked=0;
+                    for (i,cell) in g.cells.visible(g.content) {
+                        for area in [cell.icon,cell.label] {
+                            let (x,y)=(area.x+area.width/2,area.y+area.height/2);
+                            if g.content.contains(x,y) && y<g.height-scale(EDGE,dpi) && y>=scale(EDGE,dpi) {
+                                assert_eq!(g.hit(x,y,dpi,false,false),FenceHit::Item(i));
+                                checked+=1;
+                            }
+                        }
+                    }
+                    assert!(checked>=20);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn upward_geometry_moves_content_and_header_hit_targets_together(){
         let mut g=Geometry::new(360,280,96,&fence(),40,0,false);
         let before=g.cells.at(0).cell;g.title_at_bottom();let r=g.cells.at(0).cell;

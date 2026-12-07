@@ -81,6 +81,7 @@ pub fn desktop_defview() -> Option<HWND> {
     struct Search(Option<HWND>);
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
         let search = unsafe { &mut *(lp.0 as *mut Search) };
+        if class_name(hwnd)!="WorkerW" { return true.into(); }
         if let Ok(view) = unsafe { FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()) } {
             search.0 = Some(view);
             return false.into();
@@ -202,8 +203,15 @@ pub fn classify_point(point: POINT) -> DesktopHit {
     if !matches!(class_name(root).as_str(), "Progman" | "WorkerW") { return DesktopHit::NotDesktop; }
     let mut accessible: Option<IAccessible> = None;
     let mut child = VARIANT::default();
-    if unsafe { AccessibleObjectFromPoint(point, &mut accessible, &mut child) }.is_err() { return DesktopHit::Empty; }
-    match i32::try_from(&child) { Ok(0) | Err(_) => DesktopHit::Empty, Ok(_) => DesktopHit::Item }
+    if unsafe { AccessibleObjectFromPoint(point, &mut accessible, &mut child) }.is_err() { return DesktopHit::NotDesktop; }
+    if i32::try_from(&child).is_ok_and(|id|id>0) { return DesktopHit::Item; }
+    use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_CLIENT,ROLE_SYSTEM_LIST,ROLE_SYSTEM_LISTITEM};
+    let role=accessible.and_then(|object|unsafe{object.get_accRole(&child)}.ok()).and_then(|v|u32::try_from(&v).ok());
+    match role {
+        Some(ROLE_SYSTEM_LISTITEM)=>DesktopHit::Item,
+        Some(ROLE_SYSTEM_LIST|ROLE_SYSTEM_CLIENT)=>DesktopHit::Empty,
+        _=>DesktopHit::NotDesktop,
+    }
 }
 
 fn show_hidden() -> bool { crate::shell::commands::folder_settings().0 }

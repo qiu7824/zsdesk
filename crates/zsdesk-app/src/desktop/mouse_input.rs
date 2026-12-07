@@ -5,7 +5,7 @@ use windows::{core::Result,Win32::{Foundation::{HINSTANCE,HWND,LPARAM,LRESULT,PO
 pub(super) const MESSAGE:u32=super::protocol::Message::MouseInput as u32;
 const LIMIT:usize=128;
 #[derive(Clone,Copy,Debug)]
-pub(super) struct Event{pub message:u32,pub point:POINT,pub time:u32,pub control:bool,pub shift:bool}
+pub(super) struct Event{pub message:u32,pub point:POINT,pub time:u32,pub control:bool,pub shift:bool,pub press_root:isize}
 struct Buffer{events:VecDeque<Event>,coalesced:u64}
 impl Buffer{
     fn new()->Self{Self{events:VecDeque::with_capacity(LIMIT),coalesced:0}}
@@ -53,7 +53,10 @@ unsafe extern "system" fn callback(code:i32,wp:WPARAM,lp:LPARAM)->LRESULT{
         let raw=unsafe{&*(lp.0 as*const MSLLHOOKSTRUCT)};
         ROUTE.with(|slot|if let Some(shared)=slot.borrow().as_ref(){
             if shared.owner.load(Ordering::Relaxed)!=0&&!shared.stopping.load(Ordering::Relaxed)&&shared.interested(wp.0 as u32){
-                shared.push(Event{message:wp.0 as u32,point:raw.pt,time:raw.time,
+                let press_root=if wp.0 as u32==WM_LBUTTONDOWN {
+                    unsafe{GetAncestor(WindowFromPoint(raw.pt),GA_ROOT)}.0 as isize
+                } else { 0 };
+                shared.push(Event{message:wp.0 as u32,point:raw.pt,time:raw.time,press_root,
                     control:unsafe{GetAsyncKeyState(VK_CONTROL.0 as i32)}<0,shift:unsafe{GetAsyncKeyState(VK_SHIFT.0 as i32)}<0});
             }
         });
@@ -108,7 +111,7 @@ impl Drop for Monitor{fn drop(&mut self){self.stop();}}
 
 #[cfg(test)]mod tests{
     use super::*;
-    fn event(message:u32,x:i32)->Event{Event{message,point:POINT{x,y:0},time:x as u32,control:false,shift:false}}
+    fn event(message:u32,x:i32)->Event{Event{message,point:POINT{x,y:0},time:x as u32,control:false,shift:false,press_root:0}}
     #[test]fn ordinary_hover_does_not_wake_the_desktop_thread(){
         let shared=Shared::new(HWND::default());assert!(!shared.interested(WM_MOUSEMOVE));
         assert!(shared.interested(WM_LBUTTONDOWN));assert!(shared.interested(WM_MOUSEMOVE));

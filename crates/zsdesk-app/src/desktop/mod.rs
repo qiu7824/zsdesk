@@ -177,6 +177,7 @@ thread_local! {
     static NEXT_LAYER_EVENT: Cell<u64> = const { Cell::new(1) };
     static RAISE_CANDIDATE: Cell<Option<(isize,std::time::Instant)>> = const { Cell::new(None) };
     static LAYER_SETTLE_UNTIL: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static LAYER_REPAIR_POSTED: Cell<bool> = const { Cell::new(false) };
     static MENU_WORKER: RefCell<Option<menu_worker::Worker>> = const { RefCell::new(None) };
     static DEFERRED_QUIT: Cell<bool> = const { Cell::new(false) };
     static SELECTION_INPUT_GENERATION:Cell<u64>=const{Cell::new(1)};
@@ -241,7 +242,11 @@ pub(super) fn set_z(hwnd: HWND, after: HWND) {
 
 fn request_layer_repair() {
     let host = HOST_HWND.with(Cell::get);
-    if host != 0 { let _ = unsafe { PostMessageW(Some(HWND(host as *mut _)), WM_REPAIR_LAYER, WPARAM(0), LPARAM(0)) }; }
+    if host!=0 && !LAYER_REPAIR_POSTED.with(|pending|pending.replace(true)) {
+        if unsafe{PostMessageW(Some(HWND(host as *mut _)),WM_REPAIR_LAYER,WPARAM(0),LPARAM(0))}.is_err() {
+            LAYER_REPAIR_POSTED.with(|pending|pending.set(false));
+        }
+    }
 }
 fn settle_layer(host:HWND){
     LAYER_SETTLE_UNTIL.with(|until|until.set(Some(std::time::Instant::now()+std::time::Duration::from_millis(800))));
@@ -264,10 +269,15 @@ unsafe extern "system" fn foreground_hook(_: windows::Win32::UI::Accessibility::
     let host = HOST_HWND.with(Cell::get);
     let _ = unsafe { PostMessageW(Some(HWND(host as *mut _)), WM_FOREGROUND, WPARAM(0), LPARAM(hwnd.0 as isize)) };
 }
-unsafe extern "system" fn layer_window_hook(_:windows::Win32::UI::Accessibility::HWINEVENTHOOK,_:u32,hwnd:HWND,object:i32,child:i32,_:u32,_:u32){
+unsafe extern "system" fn layer_window_hook(_:windows::Win32::UI::Accessibility::HWINEVENTHOOK,event:u32,hwnd:HWND,object:i32,child:i32,_:u32,_:u32){
     if object!=0||child!=0||hwnd.0.is_null()||unsafe{GetAncestor(hwnd,GA_ROOT)}!=hwnd{return;}
     if desktop_layer_class(&class_name(hwnd)){return;}
-    let host=HOST_HWND.with(Cell::get);if host!=0{let _=unsafe{PostMessageW(Some(HWND(host as*mut _)),WM_REPAIR_LAYER,WPARAM(1),LPARAM(hwnd.0 as isize))};}
+    if !may_reveal_application(event) { request_layer_repair(); return; }
+    let host=HOST_HWND.with(Cell::get);if host!=0{let _=unsafe{PostMessageW(Some(HWND(host as*mut _)),WM_REPAIR_LAYER,WPARAM(event as usize),LPARAM(hwnd.0 as isize))};}
+}
+
+fn may_reveal_application(event:u32)->bool {
+    matches!(event,EVENT_OBJECT_SHOW|EVENT_SYSTEM_MINIMIZEEND|EVENT_OBJECT_UNCLOAKED)
 }
 
 fn desktop_layer_class(class:&str)->bool{
@@ -364,6 +374,7 @@ fn run_host(config_path: PathBuf, explorer_config: PathBuf, command: DesktopComm
     for hook in layer_hooks{if !hook.is_invalid(){let _=unsafe{windows::Win32::UI::Accessibility::UnhookWinEvent(hook)};}}
     RAISE_CANDIDATE.with(|candidate|candidate.set(None));
     LAYER_SETTLE_UNTIL.with(|until|until.set(None));
+    LAYER_REPAIR_POSTED.with(|pending|pending.set(false));
     if let Some(mut host) = HOST.with(|h| h.borrow_mut().take()) { host.shutdown(); }
     let menu = MENU_WORKER.with(|worker| worker.borrow_mut().take());
     drop(menu);
@@ -508,9 +519,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp.0 == clipboard::TIMER => { clipboard::refresh(hwnd);return LRESULT(0); }
         WM_REPAIR_LAYER | WM_TIMER if msg == WM_REPAIR_LAYER || wp.0 == TIMER_REPAIR_LAYER => {
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_REPAIR_LAYER) };
-            let event=msg==WM_REPAIR_LAYER&&wp.0==1;
+            if msg==WM_REPAIR_LAYER && wp.0==0 { LAYER_REPAIR_POSTED.with(|pending|pending.set(false)); }
+            let event=msg==WM_REPAIR_LAYER&&wp.0!=0;
             if event{settle_layer(hwnd);}
-            let busy=with_host(|h| if event{h.reconcile_layer_event(HWND(lp.0 as*mut _));}else{h.repair_layer();}).is_none();
+            let busy=with_host(|h| if event&&may_reveal_application(wp.0 as u32){h.reconcile_layer_event(HWND(lp.0 as*mut _));}else{h.repair_layer();}).is_none();
             let settling=LAYER_SETTLE_UNTIL.with(|until|until.get().is_some_and(|end|std::time::Instant::now()<end));
             if busy||settling{unsafe{SetTimer(Some(hwnd),TIMER_REPAIR_LAYER,if busy{30}else{100},None);}}
             else{LAYER_SETTLE_UNTIL.with(|until|until.set(None));}
@@ -538,17 +550,22 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_DESKTOP_DBLCLICK => {
             let point = unpack_screen_point(lp.0);
             if desktop_click_root(point) != Some(HWND(wp.0 as *mut _)) { return LRESULT(0); }
-            let organize = with_host(|h| h.config.settings.organize).unwrap_or(false);
-            let hit = desktop::classify_point(point);
-            if hit == DesktopHit::Empty || (organize && hit == DesktopHit::Item) {
-                with_host(|h| h.toggle_hidden());
+            let desktop_root=desktop::desktop_defview().map(|view|unsafe{GetAncestor(view,GA_ROOT)});
+            if desktop_root==Some(HWND(wp.0 as *mut _)) && desktop::classify_point(point)==DesktopHit::Empty {
+                with_host(|h| {
+                    let over_fence=h.fences.iter().any(|f| {
+                        let r=f.window_rect();
+                        unsafe{IsWindowVisible(f.hwnd)}.as_bool() && point.x>=r.left && point.x<r.right && point.y>=r.top && point.y<r.bottom
+                    });
+                    if !over_fence && h.config.settings.double_click_toggle { h.toggle_hidden(); }
+                });
             }
             return LRESULT(0);
         }
         WM_FOREGROUND => {
             let window = HWND(lp.0 as *mut _);
-            observe_desktop_foreground(hwnd, window);
             queue_foreground(hwnd,window);
+            if unsafe{GetForegroundWindow()}==window { observe_desktop_foreground(hwnd,window); }
             settle_layer(hwnd);
             return LRESULT(0);
         }
@@ -671,7 +688,7 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // raised by Show Desktop, making it disappear as soon as it expands.
             let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
             if !ALLOW_Z.with(Cell::get) {
-                pos.flags |= SWP_NOZORDER;
+                pos.flags |= SWP_NOZORDER | SWP_NOOWNERZORDER;
             }
             return LRESULT(0);
         }
@@ -1431,6 +1448,12 @@ fn process_mouse_input(){
     for info in events{
         let now=unsafe{windows::Win32::System::SystemInformation::GetTickCount64()}as u32;
         if now.wrapping_sub(info.time)>1000{reset_observed_gesture();continue;}
+        // The foreground or a hover-expanded fence can move before the STA
+        // drains this event. Never reinterpret such a press as a desktop gesture.
+        if info.message==WM_LBUTTONDOWN {
+            let current=unsafe{GetAncestor(WindowFromPoint(info.point),GA_ROOT)}.0 as isize;
+            if info.press_root==0 || info.press_root!=current { reset_observed_gesture(); continue; }
+        }
         let mut double=false;
         if info.message==WM_LBUTTONDOWN&&DOUBLE_CLICK_ENABLED.with(Cell::get){
             let limit=unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime()};
@@ -1503,6 +1526,15 @@ fn class_name(hwnd: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_reorders_do_not_end_show_desktop() {
+        for event in [EVENT_OBJECT_REORDER,EVENT_OBJECT_HIDE,EVENT_OBJECT_CLOAKED,EVENT_SYSTEM_MINIMIZESTART] {
+            assert!(!may_reveal_application(event));
+        }
+        for event in [EVENT_OBJECT_SHOW,EVENT_OBJECT_UNCLOAKED,EVENT_SYSTEM_MINIMIZEEND] {
+            assert!(may_reveal_application(event));
+        }
+    }
     #[test]
     fn desktop_double_click_requires_two_clicks_on_the_same_desktop_root() {
         let first = DesktopClick { root: 1, time: 100, x: 500, y: 300 };
