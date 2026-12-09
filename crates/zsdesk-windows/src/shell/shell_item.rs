@@ -101,6 +101,55 @@ pub unsafe fn is_folder(item: &IShellItem) -> bool {
         .unwrap_or(false)
 }
 
+/// Resolves a shortcut item to the folder it points at.
+///
+/// Windows reports a `.lnk` that targets a folder as a link file, not as a
+/// container, so the Shell's default command launches the link instead of
+/// browsing it. Native file dialogs follow the link and enter the target
+/// folder; callers that host a Shell view need the same behaviour.
+///
+/// # Safety
+///
+/// COM must be initialized on the current thread and `item` must belong to an
+/// apartment that can be called from that thread.
+pub unsafe fn shortcut_folder_location(item: &IShellItem) -> Option<ShellLocation> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        System::{
+            Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ},
+            SystemServices::SFGAO_LINK,
+        },
+        UI::Shell::{IShellLinkW, ShellLink},
+    };
+    let link_flag = unsafe { item.GetAttributes(SFGAO_LINK) }.ok()?;
+    if link_flag.0 & SFGAO_LINK.0 == 0 {
+        return None;
+    }
+    let raw = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+    let shortcut = unsafe { take_pwstr(raw) };
+    if shortcut.is_empty() {
+        return None;
+    }
+    let name: Vec<u16> = std::path::Path::new(&shortcut)
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let file: IPersistFile = link.cast().ok()?;
+    unsafe { file.Load(PCWSTR(name.as_ptr()), STGM_READ) }.ok()?;
+    let mut target = [0u16; 1024];
+    // Default flags expand environment variables, so targets created from
+    // %USERPROFILE% and similar roots still resolve to a browsable path.
+    unsafe { link.GetPath(&mut target, std::ptr::null_mut(), 0) }.ok()?;
+    let length = target.iter().position(|unit| *unit == 0)?;
+    if length == 0 {
+        return None;
+    }
+    let target = PathBuf::from(String::from_utf16_lossy(&target[..length]));
+    target.is_dir().then_some(ShellLocation::Path(target))
+}
+
 /// Opens a file through its registered Windows Shell association.
 ///
 /// # Safety
@@ -285,7 +334,8 @@ mod contract_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{is_this_pc, normalized_shell_parsing_name, parsing_title};
+    use super::{is_this_pc, normalized_shell_parsing_name, parsing_title, shortcut_folder_location};
+    use super::{shell_item, ShellLocation, IShellItem, PCWSTR, SHCreateItemFromParsingName};
 
     #[test]
     fn namespace_identity_does_not_require_a_reparseable_display_name()->windows::core::Result<()>{
@@ -381,5 +431,63 @@ mod tests {
         ] {
             assert_eq!(normalized_shell_parsing_name(value), value);
         }
+    }
+
+    #[test]
+    fn folder_shortcuts_resolve_to_their_target_directory() -> anyhow::Result<()> {
+        use std::{fs, os::windows::ffi::OsStrExt, path::{Path, PathBuf}};
+        use windows::{core::Interface, Win32::{
+            System::Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+            },
+            UI::Shell::{IShellLinkW, ShellLink},
+        }};
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize(); }
+            }
+        }
+        let _apartment = Apartment;
+        let root = std::env::temp_dir().join(format!(
+            "zsdesk-folder-shortcut-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir(&root)?;
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _fixture = Fixture(root.clone());
+        let target = root.join("目标 目录");
+        fs::create_dir(&target)?;
+        let file = root.join("说明.txt");
+        fs::write(&file, b"test")?;
+        let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+        let create = |name: &str, destination: &Path| -> anyhow::Result<IShellItem> {
+            let shortcut = root.join(name);
+            let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }?;
+            unsafe {
+                link.SetPath(PCWSTR(wide(destination).as_ptr()))?;
+                link.cast::<IPersistFile>()?.Save(PCWSTR(wide(&shortcut).as_ptr()), true)?;
+                Ok(SHCreateItemFromParsingName(PCWSTR(wide(&shortcut).as_ptr()), None)?)
+            }
+        };
+        let folder_item = create("文件夹快捷方式.lnk", &target)?;
+        let location = unsafe { shortcut_folder_location(&folder_item) };
+        assert_eq!(
+            location
+                .and_then(|location| location.as_path().map(Path::to_path_buf))
+                .and_then(|path| path.canonicalize().ok()),
+            Some(target.canonicalize()?)
+        );
+        let file_item = create("文件快捷方式.lnk", &file)?;
+        assert!(unsafe { shortcut_folder_location(&file_item) }.is_none());
+        let folder = unsafe { shell_item(&ShellLocation::Path(target))? };
+        assert!(unsafe { shortcut_folder_location(&folder) }.is_none());
+        Ok(())
     }
 }

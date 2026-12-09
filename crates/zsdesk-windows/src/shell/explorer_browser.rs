@@ -41,6 +41,7 @@ use super::{
     events::{WM_SHELL_FOLDER_INVOKED, WM_SHELL_NAVIGATED, WM_SHELL_NAVIGATION_FAILED, WM_SHELL_SELECTION_CHANGED},
     shell_item::{
         location_from_pidl, shell_item, selected_shell_item, is_folder, location_from_shell_item,
+        shortcut_folder_location,
     },
 };
 #[path="view_background.rs"]
@@ -818,6 +819,29 @@ struct BrowserSite {
     this_pc: Rc<Cell<bool>>,
 }
 
+impl BrowserSite {
+    /// Hands a container to the owning tab instead of letting the Shell launch
+    /// it as a separate window.
+    fn open_folder(&self, view: &IShellView, location: ShellLocation) -> Result<()> {
+        let capture = FOLDER_OPEN_CAPTURE.with(Cell::get);
+        let callback = if let Some(capture) = capture {
+            let window = unsafe { view.GetWindow()? };
+            match capture(HWND(self.hwnd as *mut _), self.source, window) {
+                Some(callback) => Some(callback),
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
+        if let Some(callback) = callback {
+            callback(location);
+        } else {
+            post_location(self.hwnd, self.source, WM_SHELL_FOLDER_INVOKED, location);
+        }
+        Ok(())
+    }
+}
+
 #[allow(non_snake_case)]
 impl IServiceProvider_Impl for BrowserSite_Impl {
     fn QueryService(
@@ -860,25 +884,27 @@ impl IExplorerPaneVisibility_Impl for BrowserSite_Impl {
 impl ICommDlgBrowser_Impl for BrowserSite_Impl {
     fn OnDefaultCommand(&self, view:Ref<IShellView>)->Result<()> {
         let Some(view)=view.as_ref() else{return Err(Error::from_hresult(E_NOINTERFACE));};
+        let item = unsafe { selected_shell_item(view) }.ok();
+        // A folder shortcut is a link file, not a container: the Shell would
+        // launch it into another window, and a picker would hand the .lnk to
+        // the caller. Follow the link and browse the target in this view, as
+        // the native Explorer window and file dialogs do.
+        if let Some(location)=item.as_ref().and_then(|item|unsafe{shortcut_folder_location(item)}){
+            return self.open_folder(view,location);
+        }
         if self.picker.borrow().is_some(){
-            if unsafe{selected_shell_item(view)}.is_ok_and(|item|!unsafe{is_folder(&item)}||unsafe{is_archive(&item)}){
+            if item.as_ref().is_some_and(|item|!unsafe{is_folder(item)}||unsafe{is_archive(item)}){
                 let _=unsafe{PostMessageW(Some(HWND(self.hwnd as*mut _)),super::events::WM_SHELL_PICKER_ACCEPT,WPARAM(self.source),LPARAM(0))};return Ok(());
             }
         }
         // A zip/cab is a folder that is also a file. With the user's choice, the
         // Shell runs its default program instead of browsing it here.
         if OPEN_ARCHIVES_EXTERNALLY.load(std::sync::atomic::Ordering::Relaxed)
-            && unsafe{selected_shell_item(view)}.is_ok_and(|item|unsafe{is_archive(&item)}) {return Err(Error::from_hresult(S_FALSE));}
-        let capture=FOLDER_OPEN_CAPTURE.with(Cell::get);
-        let callback=if let Some(capture)=capture {
-            let window=unsafe{view.GetWindow()?};
-            match capture(HWND(self.hwnd as *mut _),self.source,window){Some(callback)=>Some(callback),None=>return Ok(())}
-        }else{None};
-        let Ok(item)=(unsafe {selected_shell_item(view)}) else{return Err(Error::from_hresult(S_FALSE));};
+            && item.as_ref().is_some_and(|item|unsafe{is_archive(item)}) {return Err(Error::from_hresult(S_FALSE));}
+        let Some(item)=item else{return Err(Error::from_hresult(S_FALSE));};
         if !unsafe {is_folder(&item)} {return Err(Error::from_hresult(S_FALSE));}
         let Some(location)=(unsafe {location_from_shell_item(&item)}) else{return Err(Error::from_hresult(S_FALSE));};
-        if let Some(callback)=callback{callback(location);}else{post_location(self.hwnd,self.source,WM_SHELL_FOLDER_INVOKED,location);}
-        Ok(())
+        self.open_folder(view,location)
     }
     fn OnStateChange(&self,_:Ref<IShellView>,change:u32)->Result<()>{
         if [windows::Win32::UI::Shell::CDBOSC_SELCHANGE,
