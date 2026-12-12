@@ -3,11 +3,34 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct NavigationRequest {
     pub tab:ExplorerTab,
+    pub(super) selection: Vec<std::ffi::OsString>,
     /// Started by clicking the navigation tree: the tree already shows the
     /// user's choice and is left alone when the folder opens.
     pub from_tree:bool,
 }
-impl NavigationRequest { pub(super) fn new(tab:ExplorerTab)->Self {Self{tab,from_tree:false}} }
+impl NavigationRequest {
+    pub(super) fn new(tab: ExplorerTab) -> Self {
+        Self { tab, from_tree: false, selection: Vec::new() }
+    }
+    fn take_selection(&mut self, active: u64, actual: &ShellLocation, superseded: bool) -> Vec<std::ffi::OsString> {
+        if superseded || self.tab.id != active || !shell_registration::same_location(self.tab.current(), actual) {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.selection)
+    }
+}
+
+const OPEN_LIMIT: usize = 32;
+
+pub(super) fn accept_open(hwnd: HWND, request: crate::instance::OpenRequest) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Slot;
+    if ptr.is_null() { return LRESULT(0); }
+    let Ok(mut slot) = (unsafe { &*ptr }).try_borrow_mut() else { return LRESULT(0); };
+    let Some(state) = slot.as_mut() else { return LRESULT(0); };
+    LRESULT(state.enqueue_open(request, || unsafe {
+        PostMessageW(Some(hwnd), WM_OPEN_REQUEST, WPARAM(0), LPARAM(0)).is_ok()
+    }) as isize)
+}
 
 fn leaves_results(role:BrowserRole,pending_search:bool,target:&ShellLocation)->bool{
     !matches!(target,ShellLocation::Search{..})&&(role==BrowserRole::Results||pending_search)
@@ -29,10 +52,19 @@ impl WindowState {
     pub(super) fn navigation_auto_expand(&self)->bool {
         self.session.ui.navigation_auto_expand.unwrap_or_else(NamespaceTreeHost::system_auto_expand)
     }
+    fn enqueue_open(&mut self, request: crate::instance::OpenRequest, notify: impl FnOnce() -> bool) -> bool {
+        let waiting = self.open_inbox.len() + self.open_requests.len() + self.other_pane.open_requests.len();
+        if self.destroyed || self.session_ending || self.picker.is_some() || waiting >= OPEN_LIMIT { return false; }
+        self.open_inbox.push_back(request);
+        if notify() { return true; }
+        self.open_inbox.pop_back();
+        false
+    }
     pub(super) unsafe fn open_requested(&mut self,request:crate::instance::OpenRequest){
         self.activate_existing_folder_pane(&request.location);
         if self.pending.is_some(){
-            if self.open_requests.len()<32{self.open_requests.push_back(request);}
+            if self.open_requests.len() < OPEN_LIMIT { self.open_requests.push_back(request); }
+            else { self.show_message(zsdesk_core::i18n::text("打开请求过多，请稍后重试").into()); }
             return;
         }
         let index=self.session.tabs.iter().position(|t|shell_registration::same_location(t.current(),&request.location));
@@ -41,10 +73,21 @@ impl WindowState {
             self.defer_selection(names,false);
             return;
         }
-        self.launch_selection=request.selection;
-        self.launch_selections=request.selections;
-        if let Some(index)=index {unsafe {self.select_tab(index);}}
-        else {unsafe {self.new_tab(request.location);}}
+        self.end_address_edit();
+        unsafe { self.capture_active(); }
+        self.session.active_tab = match index {
+            Some(index) => index,
+            None => {
+                let id = self.session.take_id();
+                self.session.tabs.push(ExplorerTab::new(id, request.location));
+                self.session.tabs.len() - 1
+            }
+        };
+        let mut navigation = NavigationRequest::new(self.session.active_tab().clone());
+        navigation.selection = if request.selections.is_empty() {
+            request.selection.into_iter().collect()
+        } else { request.selections };
+        unsafe { self.rebuild_tabs(); self.request_navigation(navigation); }
     }
     unsafe fn drain_open_requests(&mut self) {
         // Opening the already-active folder starts no navigation and produces
@@ -116,7 +159,7 @@ impl WindowState {
         unsafe {self.capture_active();}
         let mut tab=self.session.active_tab().clone();
         let replacing_pending_search=self.pending.as_ref().is_some_and(|p|matches!(p.tab.current(),ShellLocation::Search{..}));
-        if tab.navigate(location)||replacing_pending_search {unsafe {self.request_navigation(NavigationRequest{tab,from_tree});}}
+        if tab.navigate(location)||replacing_pending_search {unsafe {self.request_navigation(NavigationRequest{from_tree,..NavigationRequest::new(tab)});}}
     }
     pub(super) unsafe fn navigation_completed(&mut self,location:ShellLocation) {
         self.apply_content_font();
@@ -170,6 +213,7 @@ impl WindowState {
         let mut from_tree=false;
         if let Some(mut request)=self.pending.take() {
             from_tree=request.from_tree;
+            let names = request.take_selection(self.session.active_tab().id, &location, self.queued.is_some());
             request.tab.replace_current(location);
             if let Some(index)=self.session.tabs.iter().position(|t|t.id==request.tab.id) {
                 request.tab.locked=self.session.tabs[index].locked;
@@ -182,8 +226,6 @@ impl WindowState {
                     if let (Some(browser),Some(view))=(&self.browser,&self.session.tabs[index].view) {
                         unsafe {browser.restore_view(view);}
                     }
-                    let names=if self.launch_selections.is_empty(){self.launch_selection.take().into_iter().collect()}
-                        else{self.launch_selection=None;std::mem::take(&mut self.launch_selections)};
                     self.defer_selection(names,false);
                 }
             } else {self.shown_tab=None;}
@@ -216,8 +258,6 @@ impl WindowState {
     pub(super) unsafe fn navigation_failed(&mut self) {
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
         self.cancel_fast_search();self.browser_role=BrowserRole::Ordinary;
-        self.launch_selection=None;
-        self.launch_selections.clear();
         let failed=self.pending.take().map(|p|p.tab.current().address()).unwrap_or_default();
         self.show_message(zsdesk_core::tr_format!("无法打开：{failed}", failed=failed));
         if self.queued.is_none() {
@@ -566,6 +606,30 @@ pub(super) fn window_text(hwnd:HWND)->String {
 
 #[cfg(test)]mod results_exit_tests{
     use super::*;
+    #[test]
+    fn reveal_is_bound_to_one_tab_and_directory() {
+        let a = ShellLocation::Path(r"C:\a".into());
+        let b = ShellLocation::Path(r"C:\b".into());
+        let mut req = NavigationRequest::new(ExplorerTab::new(7, a.clone()));
+        req.selection.push("same.txt".into());
+        assert!(req.clone().take_selection(8, &a, false).is_empty());
+        assert!(req.clone().take_selection(7, &b, false).is_empty());
+        assert!(req.clone().take_selection(7, &a, true).is_empty());
+        assert_eq!(req.take_selection(7, &a, false), vec![std::ffi::OsString::from("same.txt")]);
+        assert!(req.take_selection(7, &a, false).is_empty());
+    }
+    #[test]
+    fn admission_counts_posted_requests_and_rolls_back_post_failure() {
+        let mut state = WindowState::new(ExplorerSession::default(), PathBuf::new(), None, false);
+        let request = || crate::instance::OpenRequest {location:ShellLocation::ThisPc,selection:None,selections:Vec::new()};
+        assert!(!state.enqueue_open(request(), || false));
+        assert!(state.open_inbox.is_empty());
+        state.other_pane.open_requests.push_back(request());
+        for _ in 1..OPEN_LIMIT { assert!(state.enqueue_open(request(), || true)); }
+        assert!(!state.enqueue_open(request(), || panic!("full queue must reject before posting")));
+        state.open_inbox.pop_front();
+        assert!(state.enqueue_open(request(), || true));
+    }
     #[test]fn repeated_opens_of_active_folder_cannot_strand_the_reveal_queue(){
         let mut state=WindowState::new(ExplorerSession::default(),std::path::PathBuf::from("queue-test.json"),None,false);
         for _ in 0..3{

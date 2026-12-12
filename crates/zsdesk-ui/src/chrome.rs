@@ -242,6 +242,7 @@ pub struct ChromeLayout {
     pub command_row: Rect,
     pub command_toggle: Rect,
     pub commands: Vec<(CommandId, Rect)>,
+    pub overflow_commands: Vec<CommandId>,
     /// Icon-only command buttons when their normal labels do not fit one row.
     pub compact_commands: bool,
     pub separators: Vec<Rect>,
@@ -350,7 +351,7 @@ impl ChromeLayout {
         }
 
         let full_width=width;
-        let panel_width=if input.tab_placement==zsdesk_core::model::explorer::TabPlacement::Top{0}else{s(input.side_tabs_width.clamp(120,420)).min((width-s(440)).max(s(120))).min(width)};
+        let panel_width=if input.tab_placement==zsdesk_core::model::explorer::TabPlacement::Top || width < s(560) {0}else{s(input.side_tabs_width.clamp(120,420)).min((width-s(440)).max(s(120))).min(width)};
         let content_offset=if input.tab_placement==zsdesk_core::model::explorer::TabPlacement::Left{panel_width}else{0};
         let width=(width-panel_width).max(0);
         // Bookmarks bar, directly under the tabs.
@@ -377,7 +378,7 @@ impl ChromeLayout {
 
         // Address row.
         layout.nav_row = Rect::clamped(0, nav_y, width, s(NAV_H));
-        let nav_button = s(36);
+        let nav_button = s(if width < s(450) { 30 } else { 36 });
         let nb_y = nav_y + (s(NAV_H) - s(32)) / 2;
         let mut nx = s(8);
         for slot in [&mut layout.back, &mut layout.forward, &mut layout.up, &mut layout.refresh] {
@@ -385,13 +386,16 @@ impl ChromeLayout {
             nx += nav_button + s(2);
         }
         if dropdown {
-            let w=input.bookmark_widths.first().copied().unwrap_or(s(76));let h=s(26);
+            let normal=input.bookmark_widths.first().copied().unwrap_or(s(76));
+            let w=if width-nx-normal < s(302) {s(32)} else {normal};
+            let h=s(26);
             layout.bookmark_overflow=Rect::clamped(nx,nav_y+(s(NAV_H)-h)/2,w,h);nx+=w+s(2);
         }
-        let search_w = (width / 4).clamp(s(140), s(280));
+        let toggle_space=if width>=s(480){s(38)}else{0};
+        let search_w = (width / 4).clamp(s(140), s(280))
+            .min((width-nx-toggle_space-s(116)).max(s(104)));
         let field_h = s(32);
         let field_y = nav_y + (s(NAV_H) - field_h) / 2;
-        let toggle_space=if width>=s(480){s(38)}else{0};
         if toggle_space>0{layout.command_toggle=Rect::clamped(width-s(8)-s(32),field_y,s(32),field_h);}
         layout.search = Rect::clamped(width - s(12) - search_w-toggle_space, field_y, search_w, field_h);
         let address_x = nx + s(6);
@@ -453,6 +457,24 @@ impl ChromeLayout {
                     cx += w + gap;
                 }
             }
+        }
+        // Keep a usable folder view when the command bar would consume the window.
+        let reserve = s(58) + if input.status_bar { s(STATUS_H) } else { 0 };
+        let max_rows = ((height-cmd_y-reserve)/s(COMMAND_H)).max(1);
+        if row >= max_rows && !layout.commands.is_empty() {
+            let last_y = cmd_y + (max_rows-1)*s(COMMAND_H) + (s(COMMAND_H)-cb_h)/2;
+            let more = Rect::clamped(limit-s(40).min(available),last_y,s(40).min(available),cb_h);
+            let mut visible = Vec::new();
+            for (id,rect) in layout.commands.drain(..) {
+                if id == CommandId::More { continue; }
+                if rect.y > last_y || (rect.y == last_y && rect.right()+gap > more.x) {
+                    layout.overflow_commands.push(id);
+                } else {visible.push((id,rect));}
+            }
+            visible.push((CommandId::More,more));
+            layout.commands=visible;
+            layout.separators.retain(|r|r.y<last_y || (r.y<more.bottom() && r.right()<more.x));
+            row=max_rows-1;
         }
         let command_height = if layout.commands.is_empty() { 0 } else { (row + 1) * s(COMMAND_H) };
         layout.command_row = Rect::clamped(0, cmd_y, width, command_height);
@@ -1097,11 +1119,35 @@ mod tests {
     }
 
     #[test]
+    fn text_scaling_preserves_editable_address_and_folder_rows() {
+        use zsdesk_core::model::explorer::{ExplorerUi,TabPlacement};
+        for monitor in [96,120,144,192] { for percent in [100,115,130,150] {
+            let dpi=ExplorerUi{interface_text_percent:percent,..Default::default()}.interface_dpi(monitor);
+            for placement in [TabPlacement::Top,TabPlacement::Left,TabPlacement::Right] {
+                for dropdown in [false,true] { for width in [620,640,720,850] {
+                    let widths=[scale(110,dpi)];
+                    let l=ChromeLayout::new(&ChromeInput{tab_placement:placement,bookmark_dropdown:dropdown,
+                        bookmark_widths:&widths,height:scale(410,monitor),..input(scale(width,monitor),3,0,dpi)});
+                    assert!(l.address.width>=scale(80,dpi),"{width} {percent} {:?}",l.address);
+                    assert!(l.address.right()<l.search.x);
+                    if dropdown { assert!(l.bookmark_overflow.right()<=l.address.x); }
+                    assert!(l.browser.height>=scale(48,dpi),"{width} {percent} {:?}",l.browser);
+                    assert!(!l.search.is_empty());
+                }}
+            }
+        }}
+    }
+
+    #[test]
     fn narrow_command_rows_keep_every_action_without_overlap() {
         for dpi in [96, 120, 144, 192] {
             for width in [260, 360, 480, 600, 780, 1024, 1440] {
                 let l = ChromeLayout::new(&input(width, 1, 0, dpi));
-                assert_eq!(l.commands.len(), CommandBarItem::ALL.len());
+                let all:std::collections::HashSet<_>=l.commands.iter().map(|(id,_)|*id)
+                    .chain(l.overflow_commands.iter().copied()).collect();
+                assert_eq!(all.len(), CommandBarItem::ALL.len());
+                assert_eq!(l.commands.len()+l.overflow_commands.len(),all.len());
+                if !l.overflow_commands.is_empty(){assert!(l.command_rect(CommandId::More).is_some());}
                 for (index, (_, rect)) in l.commands.iter().enumerate() {
                     assert!(rect.x >= 0 && rect.right() <= width);
                     assert!(rect.y >= l.command_row.y && rect.bottom() <= l.command_row.bottom());
@@ -1110,7 +1156,7 @@ mod tests {
                             "overlap at {width}px / {dpi} DPI: {rect:?}, {other:?}");
                     }
                 }
-                assert!(l.command_rect(CommandId::PreviewPane).is_some());
+                assert!(all.contains(&CommandId::PreviewPane));
                 assert!(l.command_rect(CommandId::DetailsPane).is_none());
             }
         }

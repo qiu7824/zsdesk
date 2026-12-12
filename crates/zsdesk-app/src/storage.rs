@@ -170,17 +170,28 @@ pub fn save_window_with_search(path:&Path,session:&ExplorerSession,secondary:boo
 /// order. Explicit bookmark edits remain last-writer-wins under the same lock.
 pub fn save_window_with_shared_preferences(path:&Path,session:&ExplorerSession,secondary:bool,
     baseline_search:&SearchPreferences,baseline_bookmarks:&[Bookmark])->Result<(SearchPreferences,Vec<Bookmark>)>{
-    save_window_preferences(path,session,secondary,baseline_search,Some(baseline_bookmarks))
+    save_window_preferences(path,session,secondary,baseline_search,Some(baseline_bookmarks)).map(|(prefs,items,_)|(prefs,items))
 }
 
-fn save_window_preferences(path:&Path,session:&ExplorerSession,secondary:bool,
-    baseline:&SearchPreferences,baseline_bookmarks:Option<&[Bookmark]>)->Result<(SearchPreferences,Vec<Bookmark>)>{
+pub(crate) type BookmarkRemap = std::collections::HashMap<u64,u64>;
+
+pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,secondary:bool,
+    baseline:&SearchPreferences,baseline_bookmarks:Option<&[Bookmark]>)->Result<(SearchPreferences,Vec<Bookmark>,BookmarkRemap)>{
+    let mut remap = BookmarkRemap::new();
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
     let saved=if path.try_exists()?{Some(load(path)?)}else{None};let mut next=session.clone();
     if let Some(saved)=&saved {next.ui.folder_layouts.clone_from(&saved.ui.folder_layouts);next.ui.explorer_tray=saved.ui.explorer_tray;next.ui.language=saved.ui.language;
         next.ui.startup_location=saved.ui.startup_location.clone();next.ui.new_tab_location=saved.ui.new_tab_location.clone();next.ui.context_menu=saved.ui.context_menu.clone();next.ui.forward_unhandled_windows=saved.ui.forward_unhandled_windows;next.ui.forward_while_running=saved.ui.forward_while_running;next.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;next.ui.tab_style=saved.ui.tab_style;
         next.ui.bookmark_display=saved.ui.bookmark_display;next.ui.navigation_divider=saved.ui.navigation_divider;next.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;next.ui.interface_text_percent=saved.ui.interface_text_percent;
         next.ui.right_click_close_tab=saved.ui.right_click_close_tab;
+        next.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
+        next.ui.navigation_show_network=saved.ui.navigation_show_network;
+        next.ui.navigation_show_recycle_bin=saved.ui.navigation_show_recycle_bin;
+        next.ui.navigation_expand_this_pc=saved.ui.navigation_expand_this_pc;
+        next.ui.navigation_auto_expand=saved.ui.navigation_auto_expand;
+        next.ui.mouse_gestures=saved.ui.mouse_gestures;
+        next.ui.double_click_close_tab=saved.ui.double_click_close_tab;
+        next.ui.close_window_on_last_tab=saved.ui.close_window_on_last_tab;
         next.ui.confirm_close_tab=saved.ui.confirm_close_tab;
         next.ui.confirm_close_window=saved.ui.confirm_close_window;
         next.ui.local_shortcuts.clone_from(&saved.ui.local_shortcuts);
@@ -194,33 +205,37 @@ fn save_window_preferences(path:&Path,session:&ExplorerSession,secondary:bool,
     if next.ui.search_preferences()==*baseline{if let Some(saved)=&saved{next.ui.apply_search_preferences(&saved.ui.search_preferences());}}
     if let (Some(baseline),Some(saved))=(baseline_bookmarks,&saved){
         if baseline==next.bookmarks{next.bookmarks.clone_from(&saved.bookmarks);}
-        else{next.bookmarks=merge_bookmarks(baseline,&next.bookmarks,&saved.bookmarks,next.next_id.max(saved.next_id));}
+        else {
+            (next.bookmarks,remap)=merge_bookmarks(baseline,&next.bookmarks,&saved.bookmarks,next.next_id.max(saved.next_id));
+        }
         next.normalize_bookmarks();
     }
     let bookmark_next=next.bookmarks.iter().map(|bookmark|bookmark.id).max().unwrap_or(0).saturating_add(1);
     next.next_id=next.next_id.max(bookmark_next).max(saved.as_ref().map_or(0,|saved|saved.next_id));
     let preferences=next.ui.search_preferences();
-    if secondary{let mut primary=saved.context("主窗口会话尚未保存")?;primary.ui=next.ui;primary.bookmarks=next.bookmarks;primary.next_id=primary.next_id.max(next.next_id);save_unlocked(path,&primary)?;Ok((preferences,primary.bookmarks))}
-    else{save_unlocked(path,&next)?;Ok((preferences,next.bookmarks))}
+    if secondary{let mut primary=saved.context("主窗口会话尚未保存")?;primary.ui=next.ui;primary.bookmarks=next.bookmarks;primary.next_id=primary.next_id.max(next.next_id);save_unlocked(path,&primary)?;Ok((preferences,primary.bookmarks,remap))}
+    else{save_unlocked(path,&next)?;Ok((preferences,next.bookmarks,remap))}
 }
 
 /// Field-wise edits preserve other windows' changes; deletion wins over a
 /// stale edit. Newly allocated IDs are remapped with their child references.
-fn merge_bookmarks(baseline:&[Bookmark],local:&[Bookmark],saved:&[Bookmark],mut next:u64)->Vec<Bookmark>{
+fn merge_bookmarks(baseline:&[Bookmark],local:&[Bookmark],saved:&[Bookmark],mut next:u64)->(Vec<Bookmark>,BookmarkRemap){
     use std::collections::{HashMap,HashSet};
     let base:HashMap<_,_>=baseline.iter().map(|b|(b.id,b)).collect();
     let local_ids:HashSet<_>=local.iter().map(|b|b.id).collect();
     let mut result:Vec<_>=saved.iter().filter(|b|!base.contains_key(&b.id)||local_ids.contains(&b.id)).cloned().collect();
     next=next.max(local.iter().chain(saved).map(|b|b.id).max().unwrap_or(0).saturating_add(1));
     let mut remap=HashMap::new();
+    let positions:HashMap<_,_>=result.iter().enumerate().map(|(i,b)|(b.id,i)).collect();
     for item in local.iter().filter(|b|!base.contains_key(&b.id)){
-        if result.iter().any(|b|b.id==item.id){remap.insert(item.id,next);next=next.saturating_add(1);}
+        if positions.contains_key(&item.id){remap.insert(item.id,next);next=next.saturating_add(1);}
     }
     for item in local {
         let mut item=item.clone();
         if let Some(id)=item.parent_id.and_then(|id|remap.get(&id)){item.parent_id=Some(*id);}
         if let Some(old)=base.get(&item.id){
-            if let Some(current)=result.iter_mut().find(|b|b.id==item.id){
+            if let Some(&index)=positions.get(&item.id){
+                let current=&mut result[index];
                 if item.display_name!=old.display_name{current.display_name=item.display_name;}
                 if item.target!=old.target{current.target=item.target;}
                 if item.parent_id!=old.parent_id{current.parent_id=item.parent_id;}
@@ -237,7 +252,7 @@ fn merge_bookmarks(baseline:&[Bookmark],local:&[Bookmark],saved:&[Bookmark],mut 
         changed.sort_by_key(|b|order[&b.id]);let mut changed=changed.into_iter();
         for item in &mut result {if order.contains_key(&item.id){*item=changed.next().unwrap();}}
     }
-    result
+    (result,remap)
 }
 
 #[cfg(test)]
@@ -245,6 +260,31 @@ mod tests {
     use super::*;
     use std::{sync::{Arc,Barrier},thread};
     use zsdesk_core::model::explorer::{ExplorerTab,ShellLocation};
+    #[test]
+    fn stale_saves_keep_shared_input_and_tree_settings() -> Result<()> {
+        let path=std::env::temp_dir().join(format!("zsdesk-shared-{}-{}.json",std::process::id(),SAVE_SERIAL.fetch_add(1,Ordering::Relaxed)));
+        let stale = default_session();
+        save(&path,&stale)?;
+        update_shared_ui(&path, |ui| {
+            ui.mouse_gestures=false;
+            ui.navigation_show_network=false;
+            ui.navigation_show_recycle_bin=false;
+            ui.navigation_expand_this_pc=Some(true);
+            ui.navigation_auto_expand=Some(false);
+            ui.file_dialog_takeover=false;
+            ui.double_click_close_tab=false;
+            ui.close_window_on_last_tab=false;
+        })?;
+        for secondary in [true,false] {
+            save_window_with_shared_preferences(&path,&stale,secondary,&stale.ui.search_preferences(),&stale.bookmarks)?;
+            let ui=load(&path)?.ui;
+            assert!(!ui.mouse_gestures && !ui.navigation_show_network && !ui.navigation_show_recycle_bin);
+            assert_eq!((ui.navigation_expand_this_pc,ui.navigation_auto_expand),(Some(true),Some(false)));
+            assert!(!ui.file_dialog_takeover && !ui.double_click_close_tab && !ui.close_window_on_last_tab);
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
     #[test]fn tray_preference_survives_other_windows_saving_their_sessions(){
         let root=std::env::temp_dir().join(format!("zsdesk-tray-{}-{}",std::process::id(),SAVE_SERIAL.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&root).unwrap();let path=root.join("session.json");let original=default_session();save(&path,&original).unwrap();
@@ -258,13 +298,13 @@ mod tests {
     fn category_deletion_survives_stale_edits_and_concurrent_ids_remain_distinct(){
         let base=vec![Bookmark::folder(10,"分类".into(),None),Bookmark::link(11,"保留".into(),ShellLocation::ThisPc,None)];
         let mut stale=base.clone();stale[0].collapsed=true;stale[1].display_name="已改名".into();
-        let merged=merge_bookmarks(&base,&stale,&base[1..],12);
+        let (merged,_)=merge_bookmarks(&base,&stale,&base[1..],12);
         assert_eq!(merged.len(),1);assert_eq!(merged[0].id,11);assert_eq!(merged[0].display_name,"已改名");
         let mut left=base.clone();left.push(Bookmark::folder(12,"左".into(),None));left.push(Bookmark::link(13,"子项".into(),ShellLocation::ThisPc,Some(12)));
         let mut right=base.clone();right.push(Bookmark::folder(12,"右".into(),None));
-        let merged=merge_bookmarks(&base,&left,&right,14);
+        let (merged,remap)=merge_bookmarks(&base,&left,&right,14);
         let left_id=merged.iter().find(|b|b.display_name=="左").unwrap().id;
-        assert_ne!(left_id,12);assert_eq!(merged.iter().find(|b|b.display_name=="子项").unwrap().parent_id,Some(left_id));
+        assert_eq!(remap.get(&12),Some(&left_id));assert_ne!(left_id,12);assert_eq!(merged.iter().find(|b|b.display_name=="子项").unwrap().parent_id,Some(left_id));
         assert_eq!(merged.iter().map(|b|b.id).collect::<std::collections::HashSet<_>>().len(),merged.len());
     }
     #[test]

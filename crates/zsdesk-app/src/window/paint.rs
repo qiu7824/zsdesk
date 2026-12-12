@@ -310,7 +310,7 @@ impl WindowState {
             let area=RectF::new(rect.x+self.sf(8.0),rect.y+(rect.h-icon)/2.0,icon,icon);
             cv.glyph(glyph::FOLDER,area,self.sf(14.0),c(p.text));
             let x=area.right()+self.sf(6.0);
-            cv.text(zsdesk_core::i18n::text("收藏夹"),RectF::new(x,rect.y,(rect.right()-x-self.sf(6.0)).max(0.0),rect.h),&self.ui_style(),c(p.text));
+            if r.width>self.s(36) { cv.text(zsdesk_core::i18n::text("收藏夹"),RectF::new(x,rect.y,(rect.right()-x-self.sf(6.0)).max(0.0),rect.h),&self.ui_style(),c(p.text)); }
         }
         // Address box.
         let address = rf(l.address);
@@ -449,7 +449,8 @@ impl WindowState {
         if self.session.bookmarks.is_empty() {
             let r = rf(l.bookmarks_row);
             let (text,y,h)=if l.bookmarks_vertical{(zsdesk_core::i18n::text("拖入文件夹或按 Ctrl+D"),l.bookmarks_title.bottom()as f32+self.sf(6.0),self.sf(32.0))}else{(zsdesk_core::i18n::text("将文件夹拖到这里，或按 Ctrl+D 收藏当前文件夹"),r.y,r.h)};
-            cv.text(text, RectF::new(r.x + self.sf(14.0), y, r.w - self.sf(28.0), h), &self.ui_style(), c(p.text_secondary));
+            let text=local_keys::bookmark_hint(text,&self.session.ui.local_shortcuts);
+            cv.text(&text, RectF::new(r.x + self.sf(14.0), y, r.w - self.sf(28.0), h), &self.ui_style(), c(p.text_secondary));
         }
         for (i, rect) in l.bookmarks.iter().enumerate() {
             let Some(index)=self.bookmark_index(i)else{continue;};
@@ -539,6 +540,10 @@ impl WindowState {
         let p = &self.palette;
         let l = &self.layout;
         let folder_progress=self.folder_sizes.progress();
+        let error = visible_status_is_error(
+            &self.status, self.search_progress.as_ref().map(|_| self.search_controls().error.is_some()),
+            folder_progress.as_deref(),
+        );
         if l.status.is_empty() {
             // Transient messages sit at the right end of the command bar.
             let message = if self.status.is_empty() {
@@ -550,7 +555,7 @@ impl WindowState {
             let left = l.commands.iter().filter(|(id, _)| !panes.contains(id)).map(|(_, r)| r.right()).max().unwrap_or(0) as f32 + self.sf(16.0);
             let right = l.commands.iter().filter(|(id, _)| panes.contains(id)).map(|(_, r)| r.x).min().map_or(row.right() - self.sf(12.0), |x| x as f32 - self.sf(12.0));
             cv.text(message, RectF::new(left, row.y, (right - left).max(0.0), row.h), &self.ui_style().align(Align::End),
-                c(if status_is_error(&self.status) { p.danger } else { p.text_secondary }));
+                c(if error { p.danger } else { p.text_secondary }));
             return;
         }
         let r = rf(l.status);
@@ -575,7 +580,7 @@ impl WindowState {
             let x = left + w + self.sf(24.0);
             let text=if self.status.is_empty(){self.search_progress.as_deref().or(folder_progress.as_deref()).unwrap_or("")}else{&self.status};
             cv.text(text, RectF::new(x, r.y, (l.status_columns.x as f32 - x - self.sf(8.0)).max(0.0), r.h), &style,
-                c(if status_is_error(&self.status) {p.danger} else {p.text_secondary}));
+                c(if error {p.danger} else {p.text_secondary}));
         }
         let (mode, _) = self.view_mode;
         for (rect, hit, g, on) in [(l.status_columns,Hit::StatusColumns,"",self.columns.active),(l.status_dual_pane,Hit::StatusDualPane,glyph::DUAL_PANE,self.session.ui.dual_pane),
@@ -621,7 +626,19 @@ impl WindowState {
         self.bookmark_widths = if self.session.ui.show_bookmarks && self.session.ui.bookmark_display == BookmarkDisplay::Dropdown {
             vec![width(zsdesk_core::i18n::text("收藏夹"))]
         } else {
-            self.bookmark_order.iter().map(|&i| width(&self.session.bookmarks[i].display_name)).collect()
+            let dpi=self.interface_dpi();
+            let mut cached=std::mem::take(&mut self.bookmark_measurements);
+            let mut current=HashMap::with_capacity(self.bookmark_order.len());
+            let mut widths=Vec::with_capacity(self.bookmark_order.len());
+            for &i in &self.bookmark_order {
+                let item=&self.session.bookmarks[i];
+                let entry=cached.remove(&item.id).filter(|(scale,name,_)|*scale==dpi && name==&item.display_name)
+                    .unwrap_or_else(||(dpi,item.display_name.clone(),width(&item.display_name)));
+                widths.push(entry.2);
+                current.insert(item.id,entry);
+            }
+            self.bookmark_measurements=current;
+            widths
         };
         // Custom command buttons: icon (8 + 20 + 6) + label + 10, at most 180 DIP.
         let padding = self.s(8 + 20 + 6 + 10);
@@ -814,6 +831,11 @@ mod icon_geometry_tests {
     }
 }
 
+fn visible_status_is_error(message: &str, search: Option<bool>, folder: Option<&str>) -> bool {
+    if !message.is_empty() { return status_is_error(message); }
+    search.unwrap_or_else(|| folder.is_some_and(status_is_error))
+}
+
 /// Status text that reports a failure is drawn in the critical color; progress
 /// and confirmations ("已复制 3 个路径") stay neutral.
 fn status_is_error(text: &str) -> bool {
@@ -825,6 +847,13 @@ fn status_is_error(text: &str) -> bool {
 
 #[cfg(test)]
 mod status_tests {
+    #[test]
+    fn search_error_uses_the_visible_message_priority() {
+        assert!(super::visible_status_is_error("",Some(true),None));
+        assert!(!super::visible_status_is_error("Copied",Some(true),None));
+        assert!(!super::visible_status_is_error("",Some(false),Some("error")));
+        assert!(super::visible_status_is_error("",None,Some("error")));
+    }
     #[test]
     fn confirmations_are_not_painted_as_errors() {
         assert!(!super::status_is_error("已复制 3 个路径"));

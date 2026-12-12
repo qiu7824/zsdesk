@@ -1,13 +1,13 @@
 use std::{borrow::Cow, path::PathBuf};
 
 use windows::{
-    core::{Error, HRESULT, Interface, Result, PCWSTR, PWSTR},
+    core::{Error, HRESULT, Result, PCWSTR, PWSTR},
     Win32::{
         Foundation::HWND,
         System::{Com::CoTaskMemFree, SystemServices::SFGAO_FOLDER},
         UI::{
             Shell::{
-                FOLDERID_ComputerFolder, IFolderView2, IShellItem, IShellView,
+                FOLDERID_ComputerFolder, IShellItem,
                 SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetKnownFolderItem, SHGetNameFromIDList,
                 ShellExecuteW, KF_FLAG_DEFAULT, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
                 SIGDN_NORMALDISPLAY,
@@ -86,13 +86,6 @@ pub fn is_recycle_bin_name(name:&str)->bool{
 }
 pub(crate) fn is_recycle_bin_item(item:&IShellItem)->bool{
     unsafe{item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)}.ok().is_some_and(|name|is_recycle_bin_name(&unsafe{take_pwstr(name)}))
-}
-
-pub unsafe fn selected_shell_item(view: &IShellView) -> Result<IShellItem> {
-    let folder_view: IFolderView2 = view.cast()?;
-    let selected = unsafe { folder_view.GetSelection(false)? };
-    if unsafe { selected.GetCount()? } == 0 { return Err(Error::from_hresult(HRESULT(1))); }
-    unsafe { selected.GetItemAt(0) }
 }
 
 pub unsafe fn is_folder(item: &IShellItem) -> bool {

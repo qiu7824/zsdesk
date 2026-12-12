@@ -6,7 +6,22 @@ use super::navigation::window_text;
 #[path="bookmark_import.rs"]
 mod bookmark_import;
 
-/// Local "2026-11-10 14:05" for default category names.
+pub(super) const FOLDER_TIMER: usize = 0x5b54;
+pub(super) fn valid_drop_count(count: usize) -> bool { (1..=32).contains(&count) }
+
+pub(super) struct FolderJob {
+    source: usize,
+    tab: u64,
+    epoch: u64,
+    result: std::sync::mpsc::Receiver<Vec<ShellLocation>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for FolderJob {
+    fn drop(&mut self) { self.cancel.store(true, std::sync::atomic::Ordering::Release); }
+}
+
+/// Local timestamp for default category names.
 fn chrono_like_now()->String{
     let time=unsafe{windows::Win32::System::SystemInformation::GetLocalTime()};
     format!("{:04}-{:02}-{:02} {:02}:{:02}",time.wYear,time.wMonth,time.wDay,time.wHour,time.wMinute)
@@ -66,7 +81,33 @@ impl WindowState {
         let target = self.current_location().clone();
         self.add_bookmark(target.title(), target);
     }
-    pub(super) fn add_bookmark_path(&mut self, path: PathBuf) { self.add_bookmark(path_title(&path), ShellLocation::Path(path)); }
+    pub(super) fn add_dropped_bookmarks(&mut self, paths: Vec<PathBuf>) {
+        let mut draft=self.session.clone();
+        for path in paths {
+            let location=ShellLocation::Path(path);
+            if draft.bookmarks.iter().any(|b|!b.is_folder && b.parent_id.is_none() && b.target==location) { continue; }
+            let id=draft.take_id();
+            draft.bookmarks.push(Bookmark::link(id,location.title(),location,None));
+        }
+        if draft.bookmarks.len()==self.session.bookmarks.len() {
+            self.show_message(zsdesk_core::i18n::text("这些项目已在收藏栏中").into());
+            return;
+        }
+        if let Err(e)=self.commit_bookmark_draft(draft) { self.show_message(e.to_string()); }
+    }
+
+    fn commit_bookmark_draft(&mut self, mut draft: ExplorerSession) -> anyhow::Result<storage::BookmarkRemap> {
+        anyhow::ensure!(self.picker.is_none(),"{}",zsdesk_core::i18n::text("请在文件管理窗口导入收藏"));
+        draft.ui.show_bookmarks=true;
+        let old=std::mem::replace(&mut self.session,draft);
+        match self.try_save() {
+            Ok(remap) => { unsafe { self.rebuild_bookmarks(); } Ok(remap) },
+            Err(error) => {
+                self.session=old;
+                Err(anyhow::anyhow!("{}",zsdesk_core::tr_format!("保存会话失败：{e}",e=error)))
+            }
+        }
+    }
     pub(super) fn add_bookmark(&mut self, name: String, target: ShellLocation) {
         self.add_bookmark_to(name,target,None);
     }
@@ -104,22 +145,74 @@ impl WindowState {
     /// file links are skipped so a category never launches programs.
     pub(super) unsafe fn open_bookmark_folder_tabs(&mut self,index:usize){
         let Some(bookmark)=self.session.bookmarks.get(index).cloned().filter(|b|b.is_folder)else{return;};
-        let targets:Vec<_>=self.session.bookmark_folder_links(bookmark.id).into_iter()
-            .filter(|target|target.as_path().is_none_or(|path|!path.is_file())).collect();
-        if targets.is_empty(){self.show_message(zsdesk_core::tr_format!("“{}”中没有可打开的文件夹", bookmark.display_name));return;}
-        let first=self.session.tabs.len();
-        for target in targets{unsafe{self.new_tab(target);}}
-        if first<self.session.tabs.len(){unsafe{self.select_tab(first);}}
+        let links=self.session.bookmark_folder_links(bookmark.id);
+        let (send,result)=std::sync::mpsc::sync_channel(1);
+        let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop=cancel.clone();
+        let worker=std::thread::Builder::new().name("zsdesk-bookmark-folders".into()).spawn(move || {
+            let mut targets=Vec::new();
+            for link in links {
+                if stop.load(std::sync::atomic::Ordering::Acquire) { return; }
+                if link.as_path().is_none_or(|path|path.is_dir()) { targets.push(link); }
+            }
+            let _=send.send(targets);
+        });
+        if let Err(e)=worker { self.show_message(e.to_string());return; }
+        self.bookmark_job=Some(FolderJob { source:self.browser_source,tab:self.session.active_tab().id,
+            epoch:self.navigation_epoch,result,cancel });
+        unsafe{SetTimer(Some(self.hwnd),FOLDER_TIMER,60,None);}
     }
+
+    pub(super) fn poll_bookmark_job(&mut self) {
+        let Some(job)=self.bookmark_job.take() else {return;};
+        let current=job.source==self.browser_source && job.tab==self.session.active_tab().id
+            && job.epoch==self.navigation_epoch && !self.destroyed;
+        let result=job.result.try_recv();
+        if current && matches!(result,Err(std::sync::mpsc::TryRecvError::Empty)) {
+            self.bookmark_job=Some(job);return;
+        }
+        let _=unsafe{KillTimer(Some(self.hwnd),FOLDER_TIMER)};
+        if !current {return;}
+        let Ok(targets)=result else {self.show_message(zsdesk_core::i18n::text("无法读取收藏分类").into());return;};
+        if targets.is_empty() {self.show_message(zsdesk_core::i18n::text("没有可打开的文件夹").into());return;}
+        unsafe {self.capture_active();}
+        let first=self.session.tabs.len();
+        for target in targets {
+            let id=self.session.take_id();
+            self.session.tabs.push(ExplorerTab::new(id,target));
+        }
+        self.session.active_tab=first;
+        unsafe {self.rebuild_tabs();self.navigate_current();}
+    }
+
     /// Keeps the open tabs for later: into an existing category or a new one.
     pub(super) unsafe fn save_tabs_to_category(&mut self,folder:Option<u64>){
         unsafe{self.capture_active();}
-        let tabs:Vec<_>=self.session.tabs.iter().map(|tab|tab.current().clone()).collect();
+        let mut draft=self.session.clone();
+        let mut tabs:Vec<_>=draft.tabs.iter().map(|tab|tab.current().clone()).collect();
+        if self.has_other_pane_tabs() {
+            let other=draft.secondary_pane.tabs.iter().map(|tab|tab.current().clone());
+            if self.active_pane_right {tabs.splice(0..0,other);} else {tabs.extend(other);}
+        }
         let name=zsdesk_core::tr_format!("标签页 {}", chrono_like_now());
-        let id=self.session.save_tabs_to_bookmarks(folder,&name,None,&tabs);
-        self.session.ui.show_bookmarks=true;self.save();unsafe{self.rebuild_bookmarks();}
-        if folder.is_none(){if let Some(index)=self.session.bookmarks.iter().position(|b|b.id==id){unsafe{self.start_bookmark_rename(index);}}}
-        else{self.show_message(zsdesk_core::tr_format!("已将 {} 个标签页保存到分类", tabs.len()));}
+        let before=draft.bookmarks.len();
+        let id=draft.save_tabs_to_bookmarks(folder,&name,None,&tabs);
+        let added=draft.bookmarks[before..].iter().filter(|b|!b.is_folder).count();
+        let skipped=tabs.len()-added;
+        if added==0 {
+            self.show_message(zsdesk_core::tr_format!("新增 {} 个收藏，跳过 {} 个重复项或搜索页",added,skipped));
+            return;
+        }
+        let remap=match self.commit_bookmark_draft(draft) {
+            Ok(map)=>map,Err(e)=>{self.show_message(e.to_string());return;}
+        };
+        let saved_id=remap.get(&id).copied().unwrap_or(id);
+        self.show_message(zsdesk_core::tr_format!("新增 {} 个收藏，跳过 {} 个重复项或搜索页",added,skipped));
+        if folder.is_none() {
+            if let Some(index)=self.session.bookmarks.iter().position(|b|b.id==saved_id && b.is_folder) {
+                unsafe{self.start_bookmark_rename(index);}
+            }
+        }
     }
     pub(super) unsafe fn bookmark_double_click(&mut self,slot:usize)->bool{
         let Some(index)=self.bookmark_index(slot)else{return false;};
@@ -178,7 +271,8 @@ impl WindowState {
     }
     unsafe fn bookmark_dropdown(&mut self,mut root:Option<u64>,anchor:LayoutRect){
         loop {
-            let spec=menu(dropdown_items(&self.session.bookmarks,root));
+            let mut spec=menu(dropdown_items(&self.session.bookmarks,root));
+            local_keys::update_menu(&mut spec,&self.session.ui.local_shortcuts);
             let Some(action)=input::popup(self.hwnd,&spec,Some(anchor))else{return;};
             let parse=|prefix:&str|action.strip_prefix(prefix).and_then(|n|n.parse::<u64>().ok());
             if let Some(id)=parse("level-"){root=Some(id);continue;}
@@ -211,7 +305,7 @@ impl WindowState {
         let mut items: Vec<MenuItemSpec> = self.bookmark_order.iter().copied().skip(hidden)
             .map(|i| submenu(&self.session.bookmarks[i].display_name.replace('&',"&&"),vec![
                 entry(zsdesk_core::i18n::text("打开 / 展开"),&format!("bm-{i}"),true,false),entry(zsdesk_core::i18n::text("管理收藏"),&format!("edit-{i}"),true,false)])).collect();
-        items.push(entry(zsdesk_core::i18n::text("收藏当前文件夹\tCtrl+D"), "add", true, false));
+        items.push(entry(&local_keys::hint(zsdesk_core::i18n::text("收藏当前文件夹\tCtrl+D"),&self.session.ui.local_shortcuts), "add", true, false));
         items.push(entry(zsdesk_core::i18n::text("新建分类目录"),"new-folder",true,false));
         items.push(entry(zsdesk_core::i18n::text("将所有标签页保存为新分类"),"save-tabs",true,false));
         items.push(bookmark_import::menu_item());
@@ -227,7 +321,7 @@ impl WindowState {
     }
     pub(super) unsafe fn bookmarks_bar_menu(&mut self) {
         let spec = menu(vec![
-            entry(zsdesk_core::i18n::text("收藏当前文件夹\tCtrl+D"), "add", true, false),
+            entry(&local_keys::hint(zsdesk_core::i18n::text("收藏当前文件夹\tCtrl+D"),&self.session.ui.local_shortcuts), "add", true, false),
             entry(zsdesk_core::i18n::text("新建分类目录"),"new-folder",true,false),
             entry(zsdesk_core::i18n::text("将所有标签页保存为新分类"),"save-tabs",true,false),
             bookmark_import::menu_item(),
@@ -245,11 +339,25 @@ impl WindowState {
     }
     unsafe fn new_bookmark_folder(&mut self,parent:Option<u64>){
         unsafe{self.commit_bookmark_rename();}
-        let id=self.session.take_id();let mut name=zsdesk_core::i18n::text("新建分类").to_string();let mut number=2;
-        while self.session.bookmarks.iter().any(|b|b.parent_id==parent&&b.display_name==name){name=zsdesk_core::tr_format!("新建分类 {number}", number=number);number+=1;}
-        self.session.bookmarks.push(Bookmark::folder(id,name,parent));self.session.ui.show_bookmarks=true;
-        if let Some(parent)=parent{if let Some(folder)=self.session.bookmarks.iter_mut().find(|b|b.id==parent){folder.collapsed=false;}}
-        self.save();unsafe{self.rebuild_bookmarks();self.start_bookmark_rename(self.session.bookmarks.len()-1);}
+        let mut draft=self.session.clone();
+        let id=draft.take_id();
+        let mut name=zsdesk_core::i18n::text("新建分类").to_string();
+        let mut number=2;
+        while draft.bookmarks.iter().any(|b|b.parent_id==parent&&b.display_name==name) {
+            name=zsdesk_core::tr_format!("新建分类 {number}", number=number);
+            number+=1;
+        }
+        draft.bookmarks.push(Bookmark::folder(id,name,parent));
+        if let Some(parent)=parent {
+            if let Some(folder)=draft.bookmarks.iter_mut().find(|b|b.id==parent){folder.collapsed=false;}
+        }
+        let remap=match self.commit_bookmark_draft(draft) {
+            Ok(map)=>map,Err(e)=>{self.show_message(e.to_string());return;}
+        };
+        let saved_id=remap.get(&id).copied().unwrap_or(id);
+        if let Some(index)=self.session.bookmarks.iter().position(|b|b.id==saved_id && b.is_folder) {
+            unsafe{self.start_bookmark_rename(index);}
+        }
     }
     unsafe fn start_bookmark_rename(&mut self, index: usize) {
         unsafe { self.commit_bookmark_rename(); }
@@ -316,6 +424,27 @@ impl WindowState {
 #[cfg(test)]
 mod dropdown_tests{
     use super::*;
+    #[test]
+    fn a_drop_is_accepted_or_rejected_as_a_whole() {
+        assert!(!valid_drop_count(0));
+        assert!(valid_drop_count(1) && valid_drop_count(32));
+        assert!(!valid_drop_count(33));
+    }
+    #[test]
+    fn failed_draft_does_not_replace_the_current_bookmarks() {
+        let file=std::env::temp_dir().join(format!("zsdesk-bad-draft-{}.json",std::process::id()));
+        let mut handle=std::fs::File::create_new(&file).unwrap();
+        std::io::Write::write_all(&mut handle,b"invalid").unwrap();
+        drop(handle);
+        let mut state=WindowState::new(ExplorerSession::default(),file.clone(),None,false);
+        let before=state.session.clone();
+        let mut draft=before.clone();
+        draft.bookmarks.push(Bookmark::folder(7,"later".into(),None));
+        assert!(state.commit_bookmark_draft(draft).is_err());
+        assert_eq!(state.session,before);
+        assert_eq!(std::fs::read(&file).unwrap(),b"invalid");
+        std::fs::remove_file(file).unwrap();
+    }
     #[test]
     fn dropdown_keeps_order_real_ids_and_collapsed_children(){
         let mut folder=Bookmark::folder(15,"A&B".into(),None);folder.collapsed=true;

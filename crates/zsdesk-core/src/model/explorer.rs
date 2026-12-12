@@ -692,13 +692,27 @@ impl ExplorerSession {
         }
     }
 
-    /// Visible source indices in sibling order; children follow expanded folders.
+    fn bookmark_children(&self) -> std::collections::HashMap<Option<u64>, Vec<usize>> {
+        let mut children = std::collections::HashMap::<_, Vec<_>>::new();
+        for (index,item) in self.bookmarks.iter().enumerate().rev() {
+            children.entry(item.parent_id).or_default().push(index);
+        }
+        children
+    }
+
+    /// Visible source indices in sibling order, with expanded children in place.
     pub fn visible_bookmarks(&self)->Vec<usize> {
-        let mut result=Vec::new();let mut visited=std::collections::HashSet::new();
-        let mut stack:Vec<usize>=self.bookmarks.iter().enumerate().filter(|(_,b)|b.parent_id.is_none()).map(|(i,_)|i).rev().collect();
-        while let Some(index)=stack.pop(){
-            let item=&self.bookmarks[index];if !visited.insert(item.id){continue;}result.push(index);
-            if item.is_folder&&!item.collapsed{stack.extend(self.bookmarks.iter().enumerate().filter(|(_,b)|b.parent_id==Some(item.id)).map(|(i,_)|i).rev());}
+        let mut children = self.bookmark_children();
+        let mut stack = children.remove(&None).unwrap_or_default();
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(index) = stack.pop() {
+            let item = &self.bookmarks[index];
+            if !seen.insert(item.id) { continue; }
+            result.push(index);
+            if item.is_folder && !item.collapsed {
+                if let Some(mut entries)=children.remove(&Some(item.id)) { stack.append(&mut entries); }
+            }
         }
         result
     }
@@ -733,11 +747,14 @@ impl ExplorerSession {
     /// Every link inside a category, nested categories included, in bar order.
     pub fn bookmark_folder_links(&self,folder:u64)->Vec<ShellLocation> {
         let mut result=Vec::new();let mut visited=std::collections::HashSet::from([folder]);
-        let mut stack:Vec<_>=self.bookmarks.iter().filter(|b|b.parent_id==Some(folder)).rev().collect();
-        while let Some(item)=stack.pop() {
-            if !visited.insert(item.id){continue;}
-            if item.is_folder {stack.extend(self.bookmarks.iter().filter(|b|b.parent_id==Some(item.id)).rev());}
-            else {result.push(item.target.clone());}
+        let mut children = self.bookmark_children();
+        let mut stack = children.remove(&Some(folder)).unwrap_or_default();
+        while let Some(index) = stack.pop() {
+            let item = &self.bookmarks[index];
+            if !visited.insert(item.id) { continue; }
+            if item.is_folder {
+                if let Some(mut entries)=children.remove(&Some(item.id)) { stack.append(&mut entries); }
+            } else { result.push(item.target.clone()); }
         }
         result
     }
@@ -979,6 +996,21 @@ mod tests {
         assert!(session.remove_bookmark(12));
         assert_eq!(session.bookmarks.iter().find(|b|b.id==13).unwrap().parent_id,Some(11));
         assert_eq!(session.bookmarks.iter().find(|b|b.id==13).unwrap().target.as_path(),Some(Path::new(r"E:\图纸.pdf")));
+    }
+
+    #[test]
+    fn large_bookmark_groups_preserve_sibling_order_and_visibility() {
+        let mut session = ExplorerSession::default();
+        for i in 0..10_000u64 {
+            let id = 2*i+2;
+            session.bookmarks.push(Bookmark::folder(id, i.to_string(), None));
+            session.bookmarks.push(Bookmark::link(id+1, i.to_string(), ShellLocation::ThisPc, Some(id)));
+        }
+        session.bookmarks[0].collapsed=true;
+        let visible=session.visible_bookmarks();
+        assert_eq!(visible.len(),19_999);
+        assert_eq!(&visible[..4], &[0,2,3,4]);
+        assert_eq!(session.bookmark_folder_links(2),vec![ShellLocation::ThisPc]);
     }
 
     #[test]

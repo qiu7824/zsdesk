@@ -33,6 +33,9 @@ pub(crate) fn help_with_bindings(body: &str, overrides: &BTreeMap<u16, String>) 
     if overrides.is_empty() {
         return body.to_owned();
     }
+    let overrides: BTreeMap<_,_> = overrides.iter().map(|(&id,key)| {
+        (id, if key.is_empty() {zsdesk_core::i18n::text("未绑定").to_string()} else {key.clone()})
+    }).collect();
     let mut file_window = true;
     body.lines()
         .map(|line| {
@@ -149,6 +152,59 @@ fn conflict(id: u16, key: Chord, bindings: &BTreeMap<u16, String>) -> bool {
         || key == (MOD_CONTROL.0, VK_G.0)
         || key == (MOD_CONTROL.0 | MOD_SHIFT.0, VK_F.0)
 }
+fn set_binding(bindings: &mut BTreeMap<u16,String>, id: u16, default: &str, key: Chord, value: String) -> anyhow::Result<()> {
+    anyhow::ensure!(!conflict(id,key,bindings), "{}", zsdesk_core::i18n::text("快捷键已被占用，请先解除原绑定"));
+    if chord(default)==Some(key) { bindings.remove(&id); }
+    else { bindings.insert(id,value); }
+    Ok(())
+}
+
+pub(super) fn hint(text: &str, bindings: &BTreeMap<u16,String>) -> String {
+    let Some((label, default))=text.rsplit_once('\t') else {return text.into()};
+    let Some(&(id,_,_))=ACTIONS.iter().find(|row| row.2==default) else {return text.into()};
+    match bindings.get(&id) {
+        Some(key) if key.is_empty() => label.into(),
+        Some(key) => format!("{label}\t{key}"),
+        None => text.into(),
+    }
+}
+
+pub(super) fn update_menu(spec: &mut menus::MenuSpec, bindings: &BTreeMap<u16,String>) {
+    if bindings.is_empty() {return;}
+    for entry in &mut spec.items {
+        match entry {
+            menus::MenuItemSpec::Command{label,..} => *label=hint(label,bindings),
+            menus::MenuItemSpec::Submenu{menu,..} => update_menu(menu,bindings),
+            _=>{}
+        }
+    }
+}
+
+pub(super) fn tooltip(hit: Hit, default: String, bindings: &BTreeMap<u16,String>) -> String {
+    use zsdesk_ui::chrome::CommandId as C;
+    let id=match hit {
+        Hit::TabClose(_) => 2002, Hit::NewTab => 2001, Hit::Back => 2005, Hit::Forward => 2006,
+        Hit::Up => 2007, Hit::Refresh => 2009, Hit::Search => 2012,
+        Hit::Command(C::Cut) => 2116, Hit::Command(C::Copy) => 2115, Hit::Command(C::Paste) => 2117,
+        Hit::Command(C::NewFolder) => 2013, Hit::Command(C::Delete) => 2190,
+        Hit::Command(C::PreviewPane) => 2015, Hit::Command(C::Rename) => RENAME,
+        Hit::BookmarkOverflow => return bookmark_hint(&default, bindings),
+        _ => return default,
+    };
+    if let (Some(key),Some((label,_)))=(bindings.get(&id),default.rsplit_once(" (")) {
+        return if key.is_empty() { label.into() } else { format!("{label} ({key})") };
+    }
+    default
+}
+
+pub(super) fn bookmark_hint(text: &str, bindings: &BTreeMap<u16,String>) -> String {
+    match bindings.get(&2010) {
+        Some(key) if key.is_empty() => zsdesk_core::i18n::text("拖入文件夹以添加收藏").into(),
+        Some(key) => text.replace("Ctrl+D",key),
+        None => text.into(),
+    }
+}
+
 impl WindowState {
     pub(super) fn edit_local_shortcuts(&mut self) -> anyhow::Result<()> {
         let mut items = Vec::new();
@@ -172,6 +228,7 @@ impl WindowState {
         if choice == "reset" {
             storage::update_shared_ui(&self.config_path, |ui| ui.local_shortcuts.clear())?;
             self.session.ui.local_shortcuts.clear();
+            self.publish_input_preferences();
             return Ok(());
         }
         let id = choice.parse::<u16>()?;
@@ -192,6 +249,7 @@ impl WindowState {
                 ui.local_shortcuts.insert(id, String::new());
                 ui.local_shortcuts.clone()
             })?;
+            self.publish_input_preferences();
             return Ok(());
         }
         let key = chord(&value).ok_or_else(|| {
@@ -204,27 +262,10 @@ impl WindowState {
             zsdesk_core::i18n::text("快捷键已被占用")
         );
         self.session.ui.local_shortcuts = storage::update_shared_ui(&self.config_path, |ui| {
-            let mut next = ui.local_shortcuts.clone();
-            if let Some(&(other, _, other_default)) = ACTIONS.iter().find(|(action, _, initial)| {
-                *action != id && chord(next.get(action).map_or(*initial, String::as_str)) == Some(key)
-            }) {
-                let previous = next.get(&id).map_or(default, String::as_str).to_owned();
-                if chord(&previous).is_some() && chord(&previous) == chord(other_default) { next.remove(&other); }
-                else { next.insert(other, previous); }
-            }
-            anyhow::ensure!(
-                !conflict(id, key, &next),
-                "{}",
-                zsdesk_core::i18n::text("快捷键已被占用")
-            );
-            if chord(default) == Some(key) {
-                next.remove(&id);
-            } else {
-                next.insert(id, value);
-            }
-            ui.local_shortcuts = next;
+            set_binding(&mut ui.local_shortcuts, id, default, key, value)?;
             Ok::<_, anyhow::Error>(ui.local_shortcuts.clone())
         })??;
+        self.publish_input_preferences();
         Ok(())
     }
 }
@@ -313,6 +354,24 @@ mod tests {
         assert!(help.contains("Ctrl+F7 重命名") && help.contains("Ctrl+F8 关闭标签"));
         assert!(help.ends_with("桌面格子\nF2 重命名"));
         assert!(!help.contains("Ctrl+F4"));
+    }
+    #[test]
+    fn assigning_a_used_key_never_rebinds_another_command() {
+        let mut map=BTreeMap::new();
+        for key in ["Del","Shift+Del","Ctrl+C"] {
+            assert!(set_binding(&mut map,2010,"Ctrl+D",chord(key).unwrap(),key.into()).is_err());
+            assert!(map.is_empty());
+        }
+        map.insert(2191,String::new());
+        set_binding(&mut map,2010,"Ctrl+D",chord("Shift+Del").unwrap(),"Shift+Del".into()).unwrap();
+        assert_eq!(hint("Bookmark\tCtrl+D",&map),"Bookmark\tShift+Del");
+        assert_eq!(map[&2191],"");
+        assert!(set_binding(&mut map,2191,"Shift+Del",chord("Shift+Del").unwrap(),"Shift+Del".into()).is_err());
+        map.insert(2010,String::new());
+        assert_eq!(hint("Bookmark\tCtrl+D",&map),"Bookmark");
+        assert!(!bookmark_hint("Press Ctrl+D",&map).contains("Ctrl+D"));
+        map.insert(2190,"Ctrl+F8".into());
+        assert_eq!(tooltip(Hit::Command(zsdesk_ui::chrome::CommandId::Delete),"Delete (Del)".into(),&map),"Delete (Ctrl+F8)");
     }
     #[test]
     fn deletion_bindings_keep_the_permanent_flag_and_accept_reassignment() {

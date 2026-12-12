@@ -1,4 +1,13 @@
 {
+  "新增 {} 个收藏，跳过 {} 个重复项或搜索页": "Added {} bookmarks, skipped {} duplicates or search tabs",
+  "快捷键已被占用，请先解除原绑定": "This shortcut is in use. Clear its current binding first.",
+  "打开请求过多，请稍后重试": "Too many open requests. Try again shortly.",
+  "一次可拖入 1 至 32 项，请分批操作": "Drop 1 to 32 items at a time.",
+  "这些项目已在收藏栏中": "These items are already bookmarked.",
+  "无法读取收藏分类": "Could not read this bookmark group.",
+  "没有可打开的文件夹": "No folders are available to open.",
+  "拖入文件夹以添加收藏": "Drop a folder here to bookmark it.",
+  "请在文件管理窗口导入收藏": "Import bookmarks in a file manager window.",
   "保存当前分组、查看和排序": "Save current grouping, view and sort order",
   "应用已保存的视图组合": "Apply saved view settings",
   "无法读取当前视图设置": "Could not read the current view settings",

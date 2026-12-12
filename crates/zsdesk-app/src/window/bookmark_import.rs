@@ -154,12 +154,7 @@ impl WindowState {
             ensure!(html.len()<=8*1024*1024,"收藏文件超过 8 MiB");
             let mut draft=self.session.clone();
             let added=import(&mut draft,&html)?;
-            if added!=0 {
-                self.session=draft;
-                self.session.ui.show_bookmarks=true;
-                self.save();
-                unsafe { self.rebuild_bookmarks(); }
-            }
+            if added!=0 { self.commit_bookmark_draft(draft)?; }
             Ok(Some(added))
         })();
         match result {
