@@ -40,7 +40,8 @@ use zsdesk_core::model::explorer::ShellLocation;
 use super::{
     events::{WM_SHELL_FOLDER_INVOKED, WM_SHELL_NAVIGATED, WM_SHELL_NAVIGATION_FAILED, WM_SHELL_SELECTION_CHANGED},
     shell_item::{
-        location_from_pidl, shell_item, selected_shell_item, is_folder, location_from_shell_item,
+        location_from_pidl, shell_item, is_folder, location_from_shell_item,
+        shortcut_folder_location,
     },
 };
 #[path="view_background.rs"]
@@ -818,6 +819,29 @@ struct BrowserSite {
     this_pc: Rc<Cell<bool>>,
 }
 
+impl BrowserSite {
+    /// Hands a container to the owning tab instead of letting the Shell launch
+    /// it as a separate window.
+    fn open_folder(&self, view: &IShellView, location: ShellLocation) -> Result<()> {
+        let capture = FOLDER_OPEN_CAPTURE.with(Cell::get);
+        let callback = if let Some(capture) = capture {
+            let window = unsafe { view.GetWindow()? };
+            match capture(HWND(self.hwnd as *mut _), self.source, window) {
+                Some(callback) => Some(callback),
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
+        if let Some(callback) = callback {
+            callback(location);
+        } else {
+            post_location(self.hwnd, self.source, WM_SHELL_FOLDER_INVOKED, location);
+        }
+        Ok(())
+    }
+}
+
 #[allow(non_snake_case)]
 impl IServiceProvider_Impl for BrowserSite_Impl {
     fn QueryService(
@@ -860,34 +884,27 @@ impl IExplorerPaneVisibility_Impl for BrowserSite_Impl {
 impl ICommDlgBrowser_Impl for BrowserSite_Impl {
     fn OnDefaultCommand(&self, view:Ref<IShellView>)->Result<()> {
         let Some(view)=view.as_ref() else{return Err(Error::from_hresult(E_NOINTERFACE));};
-        if self.picker.borrow().is_some(){
-            if let Some(target) = unsafe { selected_shell_item(view) }.ok()
-                .and_then(|item| super::file_transfer::item_path(&item).ok())
-                .and_then(|path| super::shortcut_folder(&path)) {
-                post_location(self.hwnd,self.source,WM_SHELL_FOLDER_INVOKED,target);
-                return Ok(());
-            }
-            if unsafe{selected_shell_item(view)}.is_ok_and(|item|!unsafe{is_folder(&item)}||unsafe{is_archive(&item)}){
-                let _=unsafe{PostMessageW(Some(HWND(self.hwnd as*mut _)),super::events::WM_SHELL_PICKER_ACCEPT,WPARAM(self.source),LPARAM(0))};return Ok(());
-            }
-        }
-        // A zip/cab is a folder that is also a file. With the user's choice, the
-        // Shell runs its default program instead of browsing it here.
-        if OPEN_ARCHIVES_EXTERNALLY.load(std::sync::atomic::Ordering::Relaxed)
-            && unsafe{selected_shell_item(view)}.is_ok_and(|item|unsafe{is_archive(&item)}) {return Err(Error::from_hresult(S_FALSE));}
-        let capture=FOLDER_OPEN_CAPTURE.with(Cell::get);
-        let callback=if let Some(capture)=capture {
-            let window=unsafe{view.GetWindow()?};
-            match capture(HWND(self.hwnd as *mut _),self.source,window){Some(callback)=>Some(callback),None=>return Ok(())}
-        }else{None};
         let use_shell_default = || Error::from_hresult(S_FALSE);
         let folder_view: IFolderView2 = view.cast().map_err(|_| use_shell_default())?;
         let selection = unsafe { folder_view.GetSelection(false) }.map_err(|_| use_shell_default())?;
+        let count = unsafe { selection.GetCount() }.map_err(|_| use_shell_default())?;
         let item = unsafe { selection.GetItemAt(0) }.map_err(|_| use_shell_default())?;
-        if !unsafe { is_folder(&item) } {
-            if self.picker.borrow().is_some() || unsafe { selection.GetCount() }.ok() != Some(1) {
-                return Err(use_shell_default());
+        if count == 1 {
+            if let Some(location) = unsafe { shortcut_folder_location(&item) } {
+                return self.open_folder(view, location);
             }
+        }
+        let folder = unsafe { is_folder(&item) };
+        let archive = unsafe { is_archive(&item) };
+        if self.picker.borrow().is_some() && (!folder || archive) {
+            unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), super::events::WM_SHELL_PICKER_ACCEPT, WPARAM(self.source), LPARAM(0)) }?;
+            return Ok(());
+        }
+        if archive && OPEN_ARCHIVES_EXTERNALLY.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(use_shell_default());
+        }
+        if count != 1 { return Err(use_shell_default()); }
+        if !folder {
             if let Ok(Some(path)) = filesystem_path(&item) {
                 if let Some(result) = super::try_open_program(&path, None) {
                     if let Err(error) = result {
@@ -902,8 +919,7 @@ impl ICommDlgBrowser_Impl for BrowserSite_Impl {
             return Err(use_shell_default());
         }
         let Some(location)=(unsafe {location_from_shell_item(&item)}) else{return Err(Error::from_hresult(S_FALSE));};
-        if let Some(callback)=callback{callback(location);}else{post_location(self.hwnd,self.source,WM_SHELL_FOLDER_INVOKED,location);}
-        Ok(())
+        self.open_folder(view,location)
     }
     fn OnStateChange(&self,_:Ref<IShellView>,change:u32)->Result<()>{
         if [windows::Win32::UI::Shell::CDBOSC_SELCHANGE,
