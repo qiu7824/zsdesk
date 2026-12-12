@@ -44,3 +44,4 @@ pub(crate) use shell_item::take_pwstr as take;
 mod view_drop;
 
 mod selection_extras;
+pub use selection_extras::shortcut_folder;

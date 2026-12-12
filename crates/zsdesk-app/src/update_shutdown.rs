@@ -4,7 +4,10 @@ use windows::{core::{w,BOOL},Win32::{Foundation::{CloseHandle,HANDLE,HWND,LPARAM
     System::Threading::{OpenProcess,QueryFullProcessImageNameW,PROCESS_NAME_WIN32,PROCESS_QUERY_LIMITED_INFORMATION},
     UI::WindowsAndMessaging::*}};
 
-pub fn message()->u32{unsafe{RegisterWindowMessageW(w!("ZSDesk.ShutdownForUpdate.v1"))}}
+pub fn message()->u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("ZSDesk.ShutdownForUpdate.v1")) })
+}
 fn closable_class(class:&str)->bool{
     matches!(class,"ZSDesk.Native.Explorer"|"ZSDesk.Native.DesktopHost"|"ZSDesk.SearchHotkey"|"ZSDesk.UtilityPanel"
         |"ZSDesk.FolderOccupancy"|"ZSDesk.Diagnostics.Window"|"ZSDesk.QuickPreview"|"ZsuiMainWindow")
@@ -28,7 +31,7 @@ pub fn request_windows(exe:&Path){
     for window in windows_for_executable(exe){
         let mut class=[0u16;128];let count=unsafe{GetClassNameW(window,&mut class)}.max(0)as usize;
         let class=String::from_utf16_lossy(&class[..count]);
-        let event=if class=="ZSDesk.Native.Runtime"{message()}else if closable_class(&class){WM_CLOSE}else{continue;};
+        let event=if matches!(class.as_str(),"ZSDesk.Native.Runtime"|"ZSDesk.Native.Explorer"|"ZSDesk.Native.DesktopHost"){message()}else if closable_class(&class){WM_CLOSE}else{continue;};
         let _=unsafe{PostMessageW(Some(window),event,WPARAM(0),LPARAM(0))};
     }
 }

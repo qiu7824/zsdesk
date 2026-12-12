@@ -249,12 +249,18 @@ impl WindowState {
         unsafe {self.rebuild_tabs();self.navigate_current();}
     }
     pub(super) unsafe fn close_tab(&mut self,index:usize) {
-        if index>=self.session.tabs.len() {return;}
-        if self.session.tabs[index].locked{self.show_message(zsdesk_core::i18n::text("此标签页已锁定，请先在右键菜单中解锁").into());return;}
-        if self.session.tabs.len()==1 && self.session.ui.close_window_on_last_tab {
-            if self.close_last_pane_tab() {return;}
-            post(self.hwnd,WM_CLOSE,0,0);return;
+        unsafe { self.remove_tab(index, false); }
+    }
+
+    pub(super) unsafe fn remove_tab(&mut self, index: usize, transferred: bool) {
+        let Some(tab) = self.session.tabs.get(index) else { return; };
+        if tab.locked{self.show_message(zsdesk_core::i18n::text("此标签页已锁定，请先在右键菜单中解锁").into());return;}
+        if self.is_last_window_tab(tab.id) {
+            post(self.hwnd, close_prompt::LAST_TAB, tab.id as usize, transferred as isize);
+            return;
         }
+        if !transferred && !self.allow_close(close_prompt::Action::Tabs(1)) { return; }
+        if self.session.tabs.len()==1 && self.session.ui.close_window_on_last_tab && self.close_last_pane_tab() {return;}
         unsafe {self.capture_active();}
         let active_id=self.session.active_tab().id;
         let removed=self.session.tabs.remove(index);

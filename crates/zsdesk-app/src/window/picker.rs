@@ -179,6 +179,13 @@ impl WindowState{
             else{self.browser.as_ref().map(|browser|browser.selection_paths_limit(257).into_iter().map(PathBuf::from).collect()).unwrap_or_default()};
         // Double clicking a folder still navigates through the ordinary Shell
         // view. Only the explicit footer action selects it in folder mode.
+        if paths.len() == 1 {
+            if let Some(target) = zsdesk_windows::shell::shortcut_folder(&paths[0]) {
+                if let Some(picker) = self.picker.as_mut() { picker.edited = false; }
+                unsafe { self.navigate_to(target); }
+                return;
+            }
+        }
         if !kind.folders()&&paths.len()==1&&paths[0].is_dir(){if let Some(picker)=self.picker.as_mut(){picker.edited=false;}unsafe{self.navigate_to(ShellLocation::Path(paths[0].clone()));}return;}
         if kind.folders()&&paths.is_empty(){if let Some(path)=self.current_location().as_path(){paths.push(path.to_path_buf());}}
         let Some(picker)=self.picker.as_ref()else{return;};

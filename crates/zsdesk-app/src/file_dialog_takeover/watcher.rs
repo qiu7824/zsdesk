@@ -14,7 +14,7 @@ struct Lease{source:guard::Identity,token:u64,style:u32,started:u64}
 #[derive(serde::Serialize,serde::Deserialize)]
 enum Event{Ready,Prepared(Lease),Hidden(Lease),Released(u64)}
 #[derive(serde::Serialize,serde::Deserialize)]
-enum Control{Enable(bool),Heartbeat,Hide(u64),Bind(u64,isize),Complete(u64),Restore(u64),Shutdown}
+enum Control{Enable(bool),Heartbeat,Hide(u64),Launching(u64),Bind(u64,isize),Complete(u64),Restore(u64),Shutdown}
 type Pipe=Arc<Mutex<Option<ChildStdin>>>;
 fn command(pipe:&Pipe,value:&Control)->Result<()>{
     let mut locked=pipe.lock().map_err(|_|anyhow::anyhow!("dialog guard lock"))?;
@@ -44,6 +44,7 @@ impl Claim{
     pub fn source(&self)->guard::Identity{self.lease.source.clone()}
     pub fn token(&self)->u64{self.lease.token}
     pub fn active(&self)->bool{marked(&self.lease)}
+    pub fn launching(&self)->Result<()>{command(&self.pipe,&Control::Launching(self.token()))}
     pub fn bind(&self,window:isize)->Result<()>{ensure!(self.active(),"原文件选择窗口已恢复");command(&self.pipe,&Control::Bind(self.token(),window))}
     pub fn complete(mut self)->Result<()>{ensure!(self.active(),"原文件选择窗口已恢复");command(&self.pipe,&Control::Complete(self.token()))?;self.transferred=true;Ok(())}
 }
@@ -92,7 +93,7 @@ impl Drop for Connection{fn drop(&mut self){
     if self.child.try_wait().ok().flatten().is_none(){let _=self.child.kill();let _=self.child.wait();}
     if let Some(reader)=self.reader.take(){let _=reader.join();}
 }}
-struct Entry{lease:Lease,hidden:bool,picker:Option<isize>,finishing:Option<u64>}
+struct Entry{lease:Lease,launch_started:Option<u64>,hidden:bool,picker:Option<isize>,finishing:Option<u64>}
 struct Watcher{parent:u32,target:Option<u32>,enabled:bool,heartbeat:u64,serial:u64,known:HashSet<isize>,pending:HashMap<isize,u64>,entries:HashMap<u64,Entry>,output:mpsc::SyncSender<Event>}
 thread_local!{
     static WATCHER:RefCell<Option<Watcher>>=const{RefCell::new(None)};
@@ -162,8 +163,6 @@ impl Watcher{
             || accept.starts_with("选择文件夹") || accept.starts_with("select folder"));
         if !provisional && (part.name.0.is_null() || dialog_kind(window, &part, None).is_none()) { return; }
 
-        self.pending.remove(&key);
-        self.known.insert(key);
         let Some(source) = guard::Identity::capture(window) else { return; };
         let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
         if style & WS_EX_LAYERED.0 != 0 || !unsafe { IsWindowEnabled(window) }.as_bool() { return; }
@@ -171,7 +170,9 @@ impl Watcher{
         let token = self.serial;
         let lease = Lease { source, token, style, started: now() };
         if self.output.try_send(Event::Prepared(lease.clone())).is_ok() {
-            self.entries.insert(token, Entry { lease, hidden: false, picker: None, finishing: None });
+            self.pending.remove(&key);
+            self.known.insert(key);
+            self.entries.insert(token, Entry { lease, launch_started:None, hidden: false, picker: None, finishing: None });
         }
     }
 
@@ -186,7 +187,7 @@ impl Watcher{
             // Validation can temporarily disable the caller. A live custom
             // picker remains the visible owner until acceptance or cancellation.
             if entry.finishing.is_some_and(|at|now().saturating_sub(at)>=COMPLETE_MS)
-                ||(entry.picker.is_none()&&entry.finishing.is_none()&&now().saturating_sub(entry.lease.started)>=MASKED_PREPARE_MS){expired.push(*token);}
+                ||(entry.picker.is_none()&&entry.finishing.is_none()&&now().saturating_sub(entry.launch_started.unwrap_or(entry.lease.started))>=MASKED_PREPARE_MS){expired.push(*token);}
         }
         for token in expired{self.release(token);}
         self.known.retain(|key|unsafe{IsWindow(Some(HWND(*key as*mut _)))}.as_bool());
@@ -201,6 +202,11 @@ impl Watcher{
         Control::Heartbeat=>self.heartbeat=now(),
         Control::Hide(token)=>{if let Some(entry)=self.entries.get_mut(&token){if !entry.hidden&&now().saturating_sub(entry.lease.started)<MASKED_PREPARE_MS&&mask(&entry.lease){
             entry.hidden=true;if self.output.try_send(Event::Hidden(entry.lease.clone())).is_ok(){return true;}}}self.release(token);},
+        Control::Launching(token)=>{
+            if let Some(entry)=self.entries.get_mut(&token).filter(|entry|entry.hidden && entry.picker.is_none()){
+                entry.launch_started.get_or_insert_with(now);
+            }
+        },
         Control::Bind(token,picker)=>{if let Some(entry)=self.entries.get_mut(&token){let window=HWND(picker as*mut _);let mut pid=0;unsafe{GetWindowThreadProcessId(window,Some(&mut pid));}
             if pid==self.parent&&unsafe{GetPropW(window,crate::window::picker::MARKER)}.0 as usize==token as usize{entry.picker=Some(picker);return true;}}self.release(token);},
         Control::Complete(token)=>{if let Some(entry)=self.entries.get_mut(&token){entry.finishing=Some(now());}},

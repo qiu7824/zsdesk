@@ -175,7 +175,8 @@ fn native_folder_location(browser:&IWebBrowser2,window:HWND)->windows::core::Res
     if pidl.is_null(){return Err(E_PENDING.into());}
     // An empty PIDL denotes the merged virtual desktop, not the user directory.
     let path=if unsafe{(*pidl).mkid.cb}==0 {Err(E_PENDING.into())}
-        else {unsafe{SHGetNameFromIDList(pidl,SIGDN_FILESYSPATH)}};
+        else {unsafe{SHGetNameFromIDList(pidl,SIGDN_FILESYSPATH)}.or_else(|_|
+            unsafe{SHGetNameFromIDList(pidl,windows::Win32::UI::Shell::SIGDN_DESKTOPABSOLUTEPARSING)})};
     unsafe{CoTaskMemFree(Some(pidl.cast()))};
     let path=path?;
     let folder=unsafe{path.to_string()}.map(PathBuf::from);
@@ -276,7 +277,13 @@ fn packet(snapshot:&Snapshot)->Result<Vec<u8>>{
 }
 pub(super) fn launch_arguments(profile:&Path,folder:&Path,selected:&[PathBuf],this_pc:bool)->Result<Vec<std::ffi::OsString>>{
     let mut args=vec!["--profile-dir".into(),profile.parent().context(zsdesk_core::i18n::text("配置目录缺失"))?.as_os_str().to_owned()];
-    if this_pc{
+    if zsdesk_windows::shell::is_recycle_bin_name(&folder.to_string_lossy()) {
+        ensure!(selected.is_empty(), "回收站接管不支持文件选择");
+        let location=zsdesk_core::model::explorer::ShellLocation::Shell {
+            parsing_name:"shell:RecycleBinFolder".into(), title:zsdesk_core::i18n::text("回收站").into(), pidl:None
+        };
+        return crate::app::new_window_arguments(profile.parent().context("配置目录缺失")?, &location);
+    } else if this_pc{
         args.push("--this-pc".into());
     }else{
         ensure!(selected.iter().all(|item|item.parent().is_some_and(|parent|same_path(parent,folder))),"定位文件不在请求的目录中");
@@ -357,7 +364,10 @@ fn update_candidate(profile:&Path,guard:&Connection,candidate:&mut Candidate,sna
         candidate.observed=Some((snapshot.clone(),stamp));
     }
     let stable=candidate.observed.as_ref().map_or(stamp,|(_,at)|*at);
-    if !can_deliver(stable,stamp,!snapshot.selected.is_empty())||candidate.committed{return Ok(());}
+    // Display an ordinary directory before waiting for a delayed /select item.
+    // Source closure still requires a stable, matching final view.
+    let display_ready = snapshot.folder.is_absolute() && stamp.saturating_sub(stable) >= 250;
+    if (!display_ready && !can_deliver(stable,stamp,!snapshot.selected.is_empty())) || candidate.committed {return Ok(());}
     // Verification must address the same file window that accepted this
     // request, including while Z-order changes during activation.
     let previous=candidate.sent.as_ref().map(|(receiver,_)|*receiver).filter(|receiver|receiver.still_registered(profile));
@@ -507,6 +517,11 @@ fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard
         assert!(!supported_source(folder,&[PathBuf::from(r"E:\Other\报告.pdf")]));
         assert!(!supported_source(Path::new("::{374DE290-123F-4565-9164-39C4925E467B}"),&[]));
         assert!(supported_source(Path::new("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),&[]));
+    }
+    #[test]fn cold_recycle_bin_uses_a_shell_location() {
+        let args=launch_arguments(Path::new(r"C:\profile\explorer-session.json"),Path::new("::{645FF040-5081-101B-9F08-00AA002F954E}"), &[], false).unwrap();
+        assert!(args.iter().any(|arg|arg=="--window-location"));
+        assert!(args.last().unwrap().to_string_lossy().contains("shell:RecycleBinFolder"));
     }
     #[test]fn destination_verification_leaves_time_for_close_within_the_same_lease(){
         assert_eq!(verification_budget(8000,6500),Some(350));

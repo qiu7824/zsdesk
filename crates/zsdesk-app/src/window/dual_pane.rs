@@ -248,8 +248,12 @@ impl WindowState {
 
     /// Closing the final tab of one pane retains the other pane as the single
     /// view; closing the window is reserved for its final visible tab.
+    pub(super) fn has_other_pane_tabs(&self) -> bool {
+        self.session.ui.dual_pane && self.other_pane.browser.is_some() && !self.session.secondary_pane.tabs.is_empty()
+    }
+
     pub(super) fn close_last_pane_tab(&mut self)->bool {
-        if !self.session.ui.dual_pane || self.other_pane.browser.is_none() || self.session.secondary_pane.tabs.is_empty(){return false;}
+        if !self.has_other_pane_tabs() {return false;}
         unsafe{self.capture_active();}
         let closed=self.session.active_tab().clone();
         self.folder_sizes.cancel();self.cancel_fast_search();self.browser=None;

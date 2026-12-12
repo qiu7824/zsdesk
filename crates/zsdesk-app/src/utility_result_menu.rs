@@ -27,6 +27,7 @@ impl Target {
 }
 pub(super) struct Session {
     client: AsyncClient,
+    extended: bool,
     targets: Vec<Target>,
 }
 impl Panel {
@@ -151,10 +152,11 @@ impl Panel {
             }
             (row, point)
         };
+        let extended = !keyboard && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         if self
             .result_menu
             .as_ref()
-            .is_some_and(|s| self.same_results(&s.targets))
+            .is_some_and(|s| s.extended == extended && self.same_results(&s.targets))
         {
             return Ok(());
         }
@@ -185,7 +187,6 @@ impl Panel {
         let preferences = crate::context_preferences::current(&self.profile)
             .map(Ok)
             .unwrap_or_else(|| crate::storage::load(&self.profile).map(|s| s.ui.context_menu))?;
-        let extended = !keyboard && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         let context = MenuViewContext {
             folder,
             results: true,
@@ -210,7 +211,7 @@ impl Panel {
             None,
             Some(context),
         )?;
-        self.result_menu = Some(Session { client, targets });
+        self.result_menu = Some(Session { client, targets, extended });
         unsafe {
             SetTimer(Some(self.hwnd), TIMER, 50, None);
         }
@@ -282,7 +283,7 @@ impl Panel {
                         Default::default(),
                         MenuMode::Paste,
                     )?;
-                    self.result_menu = Some(Session { client, targets });
+                    self.result_menu = Some(Session { client, targets, extended:false });
                     unsafe {
                         SetTimer(Some(self.hwnd), TIMER, 50, None);
                     }

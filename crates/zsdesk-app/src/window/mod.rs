@@ -9,6 +9,7 @@
 mod bookmarks;
 mod geometry;
 mod window_actions;
+mod close_prompt;
 mod tab_transfer;
 mod detail_columns;
 mod input;
@@ -1012,6 +1013,17 @@ impl WindowState {
             // Return while the UI is closing, before Shell COM teardown can
             // delay completion and cause the original caller to reappear.
             let _=picker.options.events.send(picker::Event::Finished{token:picker.options.token,result:Ok(picker.result.borrow().clone())});
+            if unsafe { GetForegroundWindow() } == self.hwnd {
+                if let Some((raw, expected)) = picker.options.owner {
+                    let caller = HWND(raw as *mut _);
+                    let mut pid = 0;
+                    unsafe { GetWindowThreadProcessId(caller, Some(&mut pid)); }
+                    if pid != 0 && pid == expected && unsafe { IsWindowVisible(caller) }.as_bool()
+                        && unsafe { IsWindowEnabled(caller) }.as_bool() {
+                        let _ = unsafe { SetForegroundWindow(caller) };
+                    }
+                }
+            }
             unsafe{let _=ShowWindow(self.hwnd,SW_HIDE);}
         }
         #[cfg(test)]println!("window teardown: registry");
@@ -1402,7 +1414,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     drop(slot);
     flush_deferred(hwnd,live);
     if take_deferred_paint(hwnd)&&live { let _ = unsafe { InvalidateRect(Some(hwnd), None, false) }; }
-    result.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+    result.unwrap_or_else(|| unsafe {
+        if msg == close_prompt::LAST_TAB { DefWindowProcW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) }
+        else { DefWindowProcW(hwnd, msg, wp, lp) }
+    })
 }
 
 /// Hover/press state of the caption buttons. Without Mica the strip is opaque and
@@ -1440,7 +1455,9 @@ fn track_caption_buttons(hwnd: HWND, msg: u32, wp: WPARAM) {
 /// Messages that arrive while a modal loop holds the state.
 unsafe fn reentrant(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        crate::language::CHANGED=>{defer_message(hwnd,msg,wp,lp);LRESULT(0)},
+        crate::language::CHANGED | WM_INPUT_PREFERENCES_CHANGED | close_prompt::LAST_TAB => {
+            defer_message(hwnd,msg,wp,lp); LRESULT(0)
+        }
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT && !text_input_window(HWND(wp.0 as *mut _)) => {
             if let Ok(cursor)=unsafe{LoadCursorW(None,IDC_ARROW)} {unsafe{SetCursor(Some(cursor));}}
             LRESULT(1)
@@ -1540,11 +1557,29 @@ impl WindowState {
         let point = || POINT { x: x_lparam(lp.0), y: y_lparam(lp.0) };
         match msg {
             picker::WM_NATIVE_REPLY=>{self.picker_native_reply(wp.0 as u64,lp.0);return Some(LRESULT(0));},
+            m if m != 0 && m == crate::update_shutdown::message() => {
+                self.session_ending = true;
+                post(self.hwnd, WM_CLOSE, 0, 0);
+                return Some(LRESULT(0));
+            },
             WM_QUERYENDSESSION=>return Some(LRESULT(1)),
             WM_ENDSESSION=>{self.session_ending=wp.0!=0;if self.session_ending{self.save();}return None;},
             // Release Shell hosts while the owner is still a live window.
             // WM_DESTROY is the fallback for direct/native destruction.
-            WM_CLOSE=>{if !self.session_ending&&self.picker_close_pending(){return Some(LRESULT(0));}unsafe{self.destroy();}return None;},
+            WM_CLOSE | close_prompt::LAST_TAB => {
+                if !self.session_ending {
+                    let action = if msg == close_prompt::LAST_TAB {
+                        // A navigation or another tab may have arrived before this posted request.
+                        if !self.is_last_window_tab(wp.0 as u64) { return Some(LRESULT(0)); }
+                        if lp.0 != 0 { close_prompt::Action::Transfer } else { close_prompt::Action::LastTab }
+                    } else {
+                        close_prompt::Action::Window
+                    };
+                    if self.picker_close_pending() || !self.allow_close(action) { return Some(LRESULT(0)); }
+                }
+                unsafe { self.destroy(); }
+                return None;
+            },
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = unsafe { BeginPaint(self.hwnd, &mut ps) };
@@ -1561,7 +1596,10 @@ impl WindowState {
                 let active = activation != WA_INACTIVE;
                 if active {
                     if let Ok(saved)=storage::load(&self.config_path) {
+                        self.session.ui.confirm_close_tab = saved.ui.confirm_close_tab;
+                        self.session.ui.confirm_close_window = saved.ui.confirm_close_window;
                         self.session.ui.local_shortcuts=saved.ui.local_shortcuts;
+                        self.session.ui.saved_view_preset=saved.ui.saved_view_preset;
                         self.session.ui.file_colors=saved.ui.file_colors;
                         self.session.ui.hide_file_colors=saved.ui.hide_file_colors;
                         self.session.ui.columns=saved.ui.columns;
@@ -1732,6 +1770,8 @@ impl WindowState {
                     self.rebuild_navigation_tree();
                 }
                 self.session.ui.right_click_close_tab = saved.ui.right_click_close_tab;
+                self.session.ui.confirm_close_tab = saved.ui.confirm_close_tab;
+                self.session.ui.confirm_close_window = saved.ui.confirm_close_window;
                 if self.session.ui.bookmark_display!=saved.ui.bookmark_display||self.session.ui.navigation_divider!=saved.ui.navigation_divider||self.session.ui.interface_text_percent!=saved.ui.interface_text_percent{
                     unsafe{self.commit_bookmark_rename();}self.session.ui.bookmark_display=saved.ui.bookmark_display;self.session.ui.navigation_divider=saved.ui.navigation_divider;
                     if self.session.ui.interface_text_percent!=saved.ui.interface_text_percent{self.set_text_percent(saved.ui.interface_text_percent);}

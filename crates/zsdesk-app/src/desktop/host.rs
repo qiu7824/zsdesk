@@ -109,8 +109,7 @@ impl ArrivalMonitor {
                     let h=(if f.collapsed {TITLE_H} else {p.height}).min(area.1);
                     let x=p.x.clamp(0,area.0-w);let y=p.y.clamp(0,(area.1-TITLE_H).max(0));
                     if f.collapsed||config.is_released(f.id){Bounds::new(x,p.y.clamp(0,area.1-h),w,h)}
-                    else{let (r,_)=expand_from_title(RECT{left:x,top:y,right:x+w,bottom:y+TITLE_H.min(h)},RECT{left:0,top:0,right:area.0,bottom:area.1},h);
-                        Bounds::new(x,r.top,w,r.bottom-r.top)}
+                    else{Bounds::new(x, y.min(area.1-h), w, h)}
                 }).collect();
             Self {monitor,grid:Default::default(),occupied}
         }).collect()
@@ -362,9 +361,9 @@ impl DesktopHost {
 
     // ---- lifecycle -------------------------------------------------------
 
-    pub fn start(&mut self) {
+    pub fn start(&mut self, show: bool) {
         self.add_tray();
-        self.bind_desktop_view();
+        if show { self.show_all(); } else { self.bind_desktop_view(); }
     }
 
     pub(super) fn bind_desktop_view(&mut self) {
@@ -686,6 +685,20 @@ impl DesktopHost {
         // With no fences and no tray icon nothing would be reachable.
         if self.config.fences.is_empty() && self.config.settings.hide_tray { self.show_tray(); }
         self.config.settings.hidden = false;
+        // A live host can have no windows after Explorer restarts or a failed
+        // creation. Explicit Show retries missing groups, without repeatedly
+        // displaying a failure dialog on desktop reorder notifications.
+        let view = super::layer::view();
+        if view.is_none() || self.desktop_view != view {
+            self.bind_desktop_view();
+        } else if self.config.fences.iter().any(|f| self.win_index(f.id).is_none())
+            || self.fences.iter().any(|w| !owns_fence(w.hwnd, w.id) || unsafe { GetParent(w.hwnd) }.ok() != view)
+        {
+            self.sync_windows();
+            self.redistribute_desktop_entries();
+        }
+        if self.desktop_view.is_none() { self.schedule_save(); return; }
+        self.order_fences();
         for f in &self.fences {
             if self.config.fence(f.id).is_some_and(Fence::is_hidden_tab) { continue; }
             super::show_in_place(f.hwnd);
@@ -734,7 +747,12 @@ impl DesktopHost {
         });
         let missing: Vec<u64> = ids.into_iter().filter(|id| !self.fences.iter().any(|w| w.id == *id)).collect();
         let mut failures=Vec::new();
-        for id in missing { if let Err(error)=self.create_window(id,false) {failures.push((id,error));break;} }
+        for id in missing {
+            if let Err(error) = self.create_window(id, false) {
+                if super::layer::view() != Some(view) { super::schedule_view_check(self.hwnd); return; }
+                failures.push((id, error));
+            }
+        }
         if !failures.is_empty() {
             if super::layer::view() != Some(view) { super::schedule_view_check(self.hwnd); return; }
             // A failed custom window must never leave its desktop items
@@ -975,7 +993,10 @@ impl DesktopHost {
         let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(|m| windows::Win32::Foundation::HINSTANCE(m.0));
         let view = super::layer::view().ok_or_else(|| zsdesk_core::i18n::text("系统桌面尚未就绪").to_string())?;
         let hwnd = super::layer::create_child(view, PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()),
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, rect, instance).map_err(|error| error.to_string())?;
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, rect, instance).map_err(|error| {
+                crate::window::diagnostics::record("desktop", "create-fence", Some(error.code().0));
+                error.to_string()
+            })?;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, id as isize); }
         let mut win = FenceWin::new(id);win.title_bottom=title_bottom;
         win.hwnd = hwnd;
@@ -1216,6 +1237,7 @@ impl DesktopHost {
                 "surface":win.surface.as_ref().map(|s|serde_json::json!({"width":s.width,"height":s.height,"pixel_bytes":s.pixel_bytes()}))})
         }).collect();
         serde_json::json!({"process_id":std::process::id(),"hidden":self.config.settings.hidden,"organize":self.config.settings.organize,
+            "configured_fences":self.config.fences.len(),"desktop_view_bound":self.desktop_view.is_some(),
             "fences":self.fences.len(),"windows":windows,"surface_pixel_bytes":self.fences.iter().filter_map(|w|w.surface.as_ref()).map(|s|s.pixel_bytes()).sum::<u64>(),
             "icon_batches":self.icon_batches,"icon_repaint_requests":self.icon_repaint_requests,"icon_entries":self.icons.len(),"icon_pixel_bytes":self.icons.values().map(IconSlot::pixel_bytes).sum::<u64>(),
             "visible_icon_keys":visible.len(),"cold_icon_entries":cold.len(),"cold_icon_pixel_bytes":cold.iter().map(|s|s.pixel_bytes()).sum::<u64>(),
@@ -1687,6 +1709,14 @@ impl DesktopHost {
         let win = &mut self.fences[index];
         let g = win.geometry(&fence);
         let hit = g.hit(point.x, point.y, win.dpi, fence.locked, win.collapsed(&fence));
+        if self.config.settings.hover_expand && hit != win.hover && win.peek {
+            if let FenceHit::Tab(i) = hit {
+                if let Some(tab) = win.tabs.get(i).map(|tab|tab.id).filter(|tab|*tab != id) {
+                    self.switch_tab(tab);
+                    return After::Nothing;
+                }
+            }
+        }
         if hit != win.hover { win.hover = hit; self.render(id); }
         After::Nothing
     }
@@ -1739,7 +1769,11 @@ impl DesktopHost {
         let win = &mut self.fences[index];
         if !fence.collapsed { win.peek = false; return; }
         if win.peek == open { return; }
-        let (rect,up)=screen_frame(&fence.placement,!open,false);
+        let (anchor,_) = screen_frame(&fence.placement,true,false);
+        let (rect,up) = if open {
+            let monitor = monitor_from_point(POINT { x: anchor.left, y: anchor.top });
+            expand_from_title(anchor, monitor.work, scale(fence.placement.height, monitor.dpi))
+        } else { (anchor,false) };
         win.peek=open;win.title_bottom=up;
         let hwnd=win.hwnd;
         let _=super::layer::move_child(hwnd, rect);
@@ -2963,7 +2997,10 @@ fn screen_frame(p:&Placement,collapsed:bool,item:bool)->(RECT,bool){
     let left=(m.work.left.saturating_add(s(p.x))).clamp(m.work.left,(m.work.right-width).max(m.work.left));
     let top=(m.work.top.saturating_add(s(p.y))).clamp(m.work.top,(m.work.bottom-title_h).max(m.work.top));
     let anchor=RECT{left,top,right:left+width,bottom:top+title_h};
-    if item||collapsed{(anchor,false)}else{expand_from_title(anchor,m.work,height)}
+    if item || collapsed { (anchor, false) } else {
+        let top = top.min(m.work.bottom - height);
+        (RECT { top, bottom: top + height, ..anchor }, false)
+    }
 }
 
 pub fn from_screen(rect: RECT, keep_height: Option<i32>) -> Placement {

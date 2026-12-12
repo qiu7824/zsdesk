@@ -999,7 +999,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             let effective=zsdesk_windows::shell::menu::context_menu_options();
             if effective.drawn { zsdesk_windows::shell::menu::prepare_drawn_runtime()?; }
             let legacy=zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build());
-            let warm_background=legacy && request.mode==Mode::PrepareBackground;
+            let warm_background=(legacy || !effective.drawn) && request.mode==Mode::PrepareBackground;
             let warm_extensions=effective.drawn && effective.native_first_page_apps.as_ref().is_some_and(|apps|!apps.is_empty());
             if request.folder.is_some() && (warm_background || warm_extensions) {
                 if let Some(folder)=request.view_context.as_ref().and_then(|context|context.folder.as_deref()) {
@@ -1072,11 +1072,8 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         let result_selection=request.view_context.as_ref().is_some_and(|source|source.results) && !is_background;
         // The full classic menu can bind directly to the selected objects. A hidden
         // duplicate folder view is unnecessary and can time out in large directories.
-        let direct_classic = (!effective_options.modern && !effective_options.drawn || classic_gesture)
-            && !is_background && request.mode == Mode::More
-            && request.pidls.iter().all(|id| zsdesk_windows::shell::pidl::item_from_pidl(id).is_ok_and(|item|
-                unsafe{item.GetParent().and_then(|p|p.GetAttributes(windows::Win32::System::SystemServices::SFGAO_FILESYSTEM))}
-                    .is_ok_and(|flags|flags.contains(windows::Win32::System::SystemServices::SFGAO_FILESYSTEM))));
+        let direct_classic = !is_background && request.mode == Mode::More
+            && (!effective_options.modern && !effective_options.drawn || classic_gesture);
         let classic_selection=(legacy_shell || result_selection || direct_classic)
             &&!request.pidls.is_empty()&&!is_background;
         let compact_selection=if classic_selection {None}else{background_view::compact_selection(window,&request,&effective_options)?};

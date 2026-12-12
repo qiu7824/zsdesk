@@ -153,7 +153,7 @@ impl WindowState {
         if tab.locked{self.show_message(zsdesk_core::i18n::text("已锁定的标签页不能拖出为新窗口").into());return;}
         let location=tab.current().clone();
         // Open first: if the new window cannot start, the tab stays here.
-        if self.open_in_new_window(&location){unsafe{self.close_tab(index);}}
+        if self.open_in_new_window(&location){unsafe{self.remove_tab(index, true);}}
     }
 }
 

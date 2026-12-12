@@ -285,14 +285,14 @@ fn run_host(config_path: PathBuf, explorer_config: PathBuf, command: DesktopComm
     let (family, _) = zsdesk_windows::gfx::system_ui_font(None);
     let gfx = Gfx::new(&family).context(zsdesk_core::i18n::text("Direct2D 初始化失败"))?;
     HOST.with(|h| *h.borrow_mut() = Some(DesktopHost::new(hwnd, config_path, explorer_config, config, gfx)));
-    with_host(|h| h.start());
+    with_host(|h| h.start(command == DesktopCommand::Show));
     let _clipboard=clipboard::Listener::new(hwnd).ok();
     with_host(|host|update_hook(host.config.settings.double_click_toggle,host.config.settings.organize));
     let view_hooks = [EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, EVENT_OBJECT_PARENTCHANGE].map(|event| unsafe {
         windows::Win32::UI::Accessibility::SetWinEventHook(event, event, None, Some(desktop_view_event),
             0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
     });
-    execute(command);
+    if command != DesktopCommand::Show { execute(command); }
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         note_selection_input(msg.hwnd,msg.message);
@@ -385,6 +385,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         with_host(|h| h.explorer_restarted());
         return LRESULT(0);
     }
+    if msg != 0 && msg == crate::update_shutdown::message() { execute(DesktopCommand::Quit); return LRESULT(0); }
     match msg {
         mouse_input::MESSAGE=>{process_mouse_input();return LRESULT(0);}
         outside_selection::MESSAGE=>{outside_selection::dispatch();return LRESULT(0);}
@@ -392,7 +393,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         external_drop::MESSAGE=>{external_drop::start();return LRESULT(0);}
         WM_TIMER if wp.0==external_drop::TIMER=>{external_drop::tick();return LRESULT(0);}
         WM_CANCELMODE=>{outside_selection::cancel();return unsafe{DefWindowProcW(hwnd,msg,wp,lp)};}
-        WM_CLOSE => { execute(DesktopCommand::Quit); return LRESULT(0); }
+        WM_CLOSE => return LRESULT(0),
         menu_worker::READY => { finish_menu_work(hwnd); return LRESULT(0); }
         WM_TIMER if wp.0 == protocol::HostTimer::MenuReady as usize => {
             let _ = unsafe { KillTimer(Some(hwnd), wp.0) };
@@ -512,6 +513,7 @@ fn fence_mouse_activation(event: u32) -> LRESULT {
 }
 
 unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CLOSE { return LRESULT(0); }
     if msg==WM_NCDESTROY{
         schedule_view_check(HWND(HOST_HWND.with(Cell::get) as *mut _));
         zsdesk_windows::shell::file_dialogs::release(hwnd);

@@ -49,7 +49,16 @@ fn main() {
     println!("cargo:rerun-if-changed=resources/zsdesk.rc");
     println!("cargo:rerun-if-changed=resources/zsdesk.ico");
     println!("cargo:rerun-if-changed=resources/zsdesk.exe.manifest");
+    // Make the compiled build script itself depend on the embedded manifest.
+    // This also rejects a stale or incomplete resource before the MSVC link.
+    let manifest = include_bytes!("resources/zsdesk.exe.manifest");
     embed_resource::compile("resources/zsdesk.rc", embed_resource::NONE)
         .manifest_required()
         .expect("failed to embed the Windows application manifest");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let resource = std::fs::read(out.join("zsdesk.lib")).expect("compiled Windows resources");
+        assert!(resource.windows(manifest.len()).any(|bytes| bytes == manifest),
+            "The compiled Windows resources do not contain the current manifest");
+    }
 }

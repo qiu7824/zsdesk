@@ -86,15 +86,22 @@ impl State{
     fn footer_height(&self)->i32{zsdesk_ui::chrome::scale(40,unsafe{windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd.get())}.max(96))}
     fn layout(&self){
         let rect=self.bounds();let height=(rect.bottom-self.footer_height()).max(1);
-        let _=unsafe{MoveWindow(self.video.get(),0,0,rect.right.max(1),height,true)};
-        if let Some(engine)=self.engine().and_then(|engine|engine.cast::<IMFMediaEngineEx>().ok()){
-            let (mut native_width, mut native_height) = (0, 0);
-            if unsafe { engine.GetVideoAspectRatio(Some(&mut native_width), Some(&mut native_height)) }.is_err()
-                || native_width == 0 || native_height == 0 {
-                let _ = unsafe { engine.GetNativeVideoSize(Some(&mut native_width), Some(&mut native_height)) };
-            }
-            let output=video_rect(rect.right.max(1),height,native_width,native_height);let border=MFARGB{rgbBlue:0,rgbGreen:0,rgbRed:0,rgbAlpha:255};
-            let _=unsafe{engine.UpdateVideoStream(None,Some(&output),Some(&border))};
+        let Some(engine) = self.engine() else { return; };
+        let (mut aspect_x, mut aspect_y) = (0, 0);
+        if unsafe { engine.GetVideoAspectRatio(Some(&mut aspect_x), Some(&mut aspect_y)) }.is_err()
+            || aspect_x == 0 || aspect_y == 0 {
+            let _ = unsafe { engine.GetNativeVideoSize(Some(&mut aspect_x), Some(&mut aspect_y)) };
+        }
+        let bounds = video_rect(rect.right.max(1), height, aspect_x, aspect_y);
+        let width = (bounds.right - bounds.left).max(1);
+        let height = (bounds.bottom - bounds.top).max(1);
+        // Some playback HWND renderers fill their entire client area.
+        // Give the HWND itself the display aspect ratio as well as the stream.
+        let _ = unsafe { MoveWindow(self.video.get(), bounds.left, bounds.top, width, height, true) };
+        if let Ok(extended) = engine.cast::<IMFMediaEngineEx>() {
+            let output = RECT { left: 0, top: 0, right: width, bottom: height };
+            let border = MFARGB { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbAlpha: 255 };
+            let _ = unsafe { extended.UpdateVideoStream(None, Some(&output), Some(&border)) };
         }
     }
     fn event(&self,event:u32){

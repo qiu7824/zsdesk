@@ -228,11 +228,11 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
     let view_context=crate::context_menu_process::MenuViewContext{folder:Some(source_folder),results,keyboard,
         f10:keyboard&&unsafe{GetKeyState(VK_F10.0 as i32)}<0};
     let file_actions=!new&&!catalog&&if pidls.is_empty(){file_transfer::filesystem_folder_path(view).ok().flatten().is_some()}else{true};
-    let client=Client::spawn_with_context(owner,point,targets,folder.clone(),options,MenuInterceptions{rename:true,open:true,file_actions},mode,unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0,layout,Some(view_context))
+    let client=Client::spawn_with_context(owner,point,targets,folder.clone(),options,MenuInterceptions{rename:true,open:true,file_actions},mode,extended,layout,Some(view_context))
         .map_err(|error|failure(&zsdesk_core::tr_format!("无法启动系统菜单：{error:#}", error=error)))?;
     if !current(owner,generation){return Ok(());}
     ACTIVE.with(|active|{active.borrow_mut().insert(owner.0 as isize,Session{generation,identity,view_window:window,foreground,view:view.clone(),pidls,folder,background,client,catalog,input,visual,invocation_authorized:false,point,started:std::time::Instant::now(),loading_notified:false,mode,extended});});
-    unsafe{SetTimer(Some(owner),TIMER,50,None)};Ok(())
+    unsafe{SetTimer(Some(owner),TIMER,16,None)};Ok(())
 }
 
 fn open_folder(owner:HWND,identity:super::pane_input::Identity,pidls:&[Vec<u8>])->bool{
@@ -270,7 +270,7 @@ pub(super) fn poll(owner:HWND){
     let preserve=||visual.as_ref().is_none_or(|saved|saved.restore_if_cleared(&view,pidls,&||{
         current(owner,generation)&&live_source(owner,window,identity)&&input.as_ref().is_some_and(|watch|!watch.changed())
     }));
-    if !*invocation_authorized&&!preserve(){return;}
+    if input.as_ref().is_some_and(|watch| watch.changed()) && !*invocation_authorized { return; }
     let worker=session.client.pid();
     let result=session.client.poll(&mut|before_invoke|{
         let source_valid=current(owner,generation)&&live_source(owner,window,identity);
@@ -289,7 +289,7 @@ pub(super) fn poll(owner:HWND){
     if session.loading_notified&&(result.is_some()||!session.client.preparing()){
         session.loading_notified=false;super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(String::new()));
     }
-    // Full PIDL enumeration belongs to validation barriers, not every 50 ms
+    // Full PIDL enumeration belongs to validation barriers, not every timer tick
     // while the user reads a menu. Native callbacks can be costly for multi-select.
     let layout=session.client.take_layout();
     let created=session.client.take_created();
@@ -337,7 +337,7 @@ pub(super) fn poll(owner:HWND){
                     (session.background.clone().into_iter().collect(),WorkerMode::PasteBackground)
                 }else{(session.pidls.clone(),WorkerMode::Paste)};
                 match Client::spawn(owner,POINT::default(),targets,session.folder.clone(),menu::context_menu_options(),MenuInterceptions::default(),mode){
-                    Ok(client)=>{session.client=client;ACTIVE.with(|active|{active.borrow_mut().insert(owner.0 as isize,session);});unsafe{SetTimer(Some(owner),TIMER,50,None);}},
+                    Ok(client)=>{session.client=client;ACTIVE.with(|active|{active.borrow_mut().insert(owner.0 as isize,session);});unsafe{SetTimer(Some(owner),TIMER,16,None);}},
                     Err(error)=>{super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(zsdesk_core::tr_format!("无法启动系统粘贴：{error:#}", error=error)));},
                 }
                 return;

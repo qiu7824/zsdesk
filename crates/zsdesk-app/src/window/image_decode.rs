@@ -26,7 +26,8 @@ pub(super) fn shell_thumbnail(path: &Path, width: i32, height: i32, background: 
     let item: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }?;
     struct Bitmap(HBITMAP);
     impl Drop for Bitmap {fn drop(&mut self) {unsafe {let _ = DeleteObject(self.0.into());}}}
-    let size = SIZE { cx: width.clamp(1, MAX_BITMAP_WIDTH as i32), cy: height.clamp(1, MAX_BITMAP_HEIGHT as i32) };
+    let edge = width.max(height).clamp(1, MAX_BITMAP_WIDTH.min(MAX_BITMAP_HEIGHT) as i32);
+    let size = SIZE { cx: edge, cy: edge };
     let bmp = Bitmap(unsafe { item.GetImage(size, SIIGBF_THUMBNAILONLY) }?);
     let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }?;
     let image = unsafe { factory.CreateBitmapFromHBITMAP(bmp.0, Default::default(), WICBitmapUseAlpha) }?;

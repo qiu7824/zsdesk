@@ -181,9 +181,12 @@ fn save_window_preferences(path:&Path,session:&ExplorerSession,secondary:bool,
         next.ui.startup_location=saved.ui.startup_location.clone();next.ui.new_tab_location=saved.ui.new_tab_location.clone();next.ui.context_menu=saved.ui.context_menu.clone();next.ui.forward_unhandled_windows=saved.ui.forward_unhandled_windows;next.ui.forward_while_running=saved.ui.forward_while_running;next.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;next.ui.tab_style=saved.ui.tab_style;
         next.ui.bookmark_display=saved.ui.bookmark_display;next.ui.navigation_divider=saved.ui.navigation_divider;next.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;next.ui.interface_text_percent=saved.ui.interface_text_percent;
         next.ui.right_click_close_tab=saved.ui.right_click_close_tab;
+        next.ui.confirm_close_tab=saved.ui.confirm_close_tab;
+        next.ui.confirm_close_window=saved.ui.confirm_close_window;
         next.ui.local_shortcuts.clone_from(&saved.ui.local_shortcuts);
         next.ui.file_colors.clone_from(&saved.ui.file_colors);
         next.ui.columns.clone_from(&saved.ui.columns);
+        next.ui.saved_view_preset.clone_from(&saved.ui.saved_view_preset);
         next.ui.hide_file_colors=saved.ui.hide_file_colors;
         next.ui.preview_width=saved.ui.preview_width;
         next.ui.single_click_blank_up=saved.ui.single_click_blank_up;
@@ -369,6 +372,26 @@ mod tests {
         let saved=load(&path).unwrap();assert!(!saved.ui.forward_unhandled_windows);assert!(saved.ui.forward_while_running);
         fs::remove_file(path).unwrap();fs::remove_dir(root).unwrap();
     }
+    #[test]
+    fn shared_close_prompts_survive_stale_primary_and_secondary_saves() {
+        let path = std::env::temp_dir().join(format!("zsdesk-close-{}-{}.json",
+            std::process::id(), SAVE_SERIAL.fetch_add(1, Ordering::Relaxed)));
+        let stale = default_session();
+        save(&path, &stale).unwrap();
+        assert!(toggle_tab_preference(&path, |ui| &mut ui.confirm_close_tab).unwrap());
+        for secondary in [true, false] {
+            save_window_with_search(&path, &stale, secondary, &stale.ui.search_preferences()).unwrap();
+            let ui = load(&path).unwrap().ui;
+            assert!(ui.confirm_close_tab && !ui.confirm_close_window);
+        }
+        assert!(toggle_tab_preference(&path, |ui| &mut ui.confirm_close_window).unwrap());
+        assert!(!toggle_tab_preference(&path, |ui| &mut ui.confirm_close_tab).unwrap());
+        save_window_with_search(&path, &stale, false, &stale.ui.search_preferences()).unwrap();
+        let ui = load(&path).unwrap().ui;
+        assert!(!ui.confirm_close_tab && ui.confirm_close_window);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn tab_contrast_opt_in_survives_stale_window_save_and_can_be_disabled(){
         let root=std::env::temp_dir().join(format!("zsdesk-tab-emphasis-{}-{}",std::process::id(),SAVE_SERIAL.fetch_add(1,Ordering::Relaxed)));

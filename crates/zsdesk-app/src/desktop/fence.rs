@@ -541,7 +541,9 @@ impl FenceWin {
             let drop_all = self.drop_hover == Some(usize::MAX);
             let hovered = !matches!(self.hover, FenceHit::None);
             if !self.standalone {
-            cv.round(outer, radius, col(palette.background));
+            let mut background = palette.background;
+            if self.peek { background.a = background.a.max(232); }
+            cv.round(outer, radius, col(background));
             // Title bar.
             let title=rf(g.title);
             cv.push_clip(title);
@@ -689,7 +691,10 @@ impl FenceWin {
             let border = if highlight { col(palette.accent) } else { col(palette.border) };
             if !self.standalone { cv.stroke_round(outer, radius, border, if highlight { sf(2.0) } else { 1.0 }); }
         });
-        if drawn.is_err() { return false; }
+        if let Err(error) = drawn {
+            crate::window::diagnostics::record("desktop", "draw-fence", Some(error.code().0));
+            return false;
+        }
         let screen = unsafe { GetDC(None) };
         let alpha = if self.ghost { 150 } else { 255 };
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
@@ -698,7 +703,11 @@ impl FenceWin {
         let shown = unsafe { UpdateLayeredWindow(self.hwnd, Some(screen), None, Some(&size), Some(surface.dc), Some(&origin),
             Default::default(), Some(&blend), ULW_ALPHA) };
         unsafe { ReleaseDC(None, screen); }
-        shown.is_ok()
+        if let Err(error) = shown {
+            crate::window::diagnostics::record("desktop", "present-fence", Some(error.code().0));
+            return false;
+        }
+        true
     }
 }
 

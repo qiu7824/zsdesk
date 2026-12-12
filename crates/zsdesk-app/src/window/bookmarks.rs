@@ -3,6 +3,8 @@ use zsdesk_core::model::explorer::{Bookmark, BookmarkDisplay, path_title};
 use zsdesk_ui::menus::{entry, menu, submenu, MenuItemSpec};
 use zsdesk_windows::shell::open_path;
 use super::navigation::window_text;
+#[path="bookmark_import.rs"]
+mod bookmark_import;
 
 /// Local "2026-11-10 14:05" for default category names.
 fn chrono_like_now()->String{
@@ -32,6 +34,7 @@ fn dropdown_items(bookmarks:&[Bookmark],root:Option<u64>)->Vec<MenuItemSpec>{
             items.push(entry(zsdesk_core::i18n::text("收藏当前文件夹\tCtrl+D"),"add",true,false));
             items.push(entry(zsdesk_core::i18n::text("新建分类目录"),"new-folder",true,false));
             items.push(entry(zsdesk_core::i18n::text("将所有标签页保存为新分类"),"save-tabs",true,false));
+            items.push(bookmark_import::menu_item());
         }
         if children.get(&parent).is_some_and(|c|!c.is_empty()){
             items.push(entry(zsdesk_core::i18n::text("管理收藏项"),&parent.map_or_else(||"manage".into(),|id|format!("manage-{id}")),true,false));
@@ -195,6 +198,7 @@ impl WindowState {
                     let target=self.current_location().clone();self.add_bookmark_to(target.title(),target,Some(id));
                 }
             }else{match action.as_str(){
+                "import-html"=>self.import_bookmarks(),
                 "add"=>self.add_current_bookmark(),"new-folder"=>unsafe{self.new_bookmark_folder(None)},
                 "save-tabs"=>unsafe{self.save_tabs_to_category(None)},_=>{}
             }}
@@ -210,9 +214,11 @@ impl WindowState {
         items.push(entry(zsdesk_core::i18n::text("收藏当前文件夹\tCtrl+D"), "add", true, false));
         items.push(entry(zsdesk_core::i18n::text("新建分类目录"),"new-folder",true,false));
         items.push(entry(zsdesk_core::i18n::text("将所有标签页保存为新分类"),"save-tabs",true,false));
+        items.push(bookmark_import::menu_item());
         match input::popup(self.hwnd, &menu(items), Some(self.layout.bookmark_overflow)).as_deref() {
             Some("add") => self.add_current_bookmark(),
             Some("new-folder")=>unsafe{self.new_bookmark_folder(None);},
+            Some("import-html")=>self.import_bookmarks(),
             Some("save-tabs")=>unsafe{self.save_tabs_to_category(None);},
             Some(id) => if let Some(i) = id.strip_prefix("bm-").and_then(|n| n.parse().ok()) { unsafe { self.open_bookmark_index(i, false); } }
                 else if let Some(i)=id.strip_prefix("edit-").and_then(|n|n.parse().ok()){unsafe{self.bookmark_menu_index(i);}},
@@ -224,12 +230,14 @@ impl WindowState {
             entry(zsdesk_core::i18n::text("收藏当前文件夹\tCtrl+D"), "add", true, false),
             entry(zsdesk_core::i18n::text("新建分类目录"),"new-folder",true,false),
             entry(zsdesk_core::i18n::text("将所有标签页保存为新分类"),"save-tabs",true,false),
+            bookmark_import::menu_item(),
             MenuItemSpec::Separator,
             entry(zsdesk_core::i18n::text("显示收藏栏"), "toggle", true, self.session.ui.show_bookmarks),
         ]);
         match input::popup(self.hwnd, &spec, None).as_deref() {
             Some("add") => self.add_current_bookmark(),
             Some("new-folder")=>unsafe{self.new_bookmark_folder(None);},
+            Some("import-html")=>self.import_bookmarks(),
             Some("save-tabs")=>unsafe{self.save_tabs_to_category(None);},
             Some("toggle") => { self.session.ui.show_bookmarks = !self.session.ui.show_bookmarks; self.save(); unsafe { self.rebuild_bookmarks(); } }
             _ => {}

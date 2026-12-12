@@ -287,6 +287,8 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
         MenuItemSpec::Separator,
         entry(zsdesk_core::i18n::text("双击关闭标签页"), "double-click-close-tab", true, ui.double_click_close_tab),
         entry(zsdesk_core::i18n::text("右键直接关闭标签页"), "right-click-close-tab", true, ui.right_click_close_tab),
+        entry(zsdesk_core::i18n::text("关闭标签页提示"), "confirm-close-tab", true, ui.confirm_close_tab),
+        entry(zsdesk_core::i18n::text("关闭窗口提示"), "confirm-close-window", true, ui.confirm_close_window),
         submenu(zsdesk_core::i18n::text("新标签页打开位置"),vec![
             entry(zsdesk_core::i18n::text("此电脑"),"new-tab-this-pc",true,matches!(ui.new_tab_location,zsdesk_core::model::explorer::NewTabLocation::ThisPc)),
             entry(zsdesk_core::i18n::text("当前文件夹"),"new-tab-current",true,matches!(ui.new_tab_location,zsdesk_core::model::explorer::NewTabLocation::CurrentFolder)),
@@ -401,6 +403,8 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "dual-pane" => ui.dual_pane = !ui.dual_pane,
         "double-click-close-tab" => ui.double_click_close_tab = !ui.double_click_close_tab,
         "right-click-close-tab" => ui.right_click_close_tab = !ui.right_click_close_tab,
+        "confirm-close-tab" => ui.confirm_close_tab = !ui.confirm_close_tab,
+        "confirm-close-window" => ui.confirm_close_window = !ui.confirm_close_window,
         "double-click-blank-up"=>{
             ui.double_click_blank_up = !ui.double_click_blank_up;
             if ui.double_click_blank_up { ui.single_click_blank_up = false; }
@@ -805,6 +809,25 @@ mod tests {
         assert!(apply_interface_setting(&mut ui,"tab-selection-emphasis"));assert!(ui.tab_selection_emphasis);
         assert!(apply_interface_setting(&mut ui,"tab-selection-emphasis"));assert_eq!(ui,original);
     }
+    #[test]
+    fn close_prompts_are_independent_and_off_by_default() {
+        let mut ui = ExplorerUi::default();
+        let original = ui.clone();
+        let ids = nested_ids(&menu(vec![tab_settings(&ui)]));
+        for id in ["confirm-close-tab", "confirm-close-window"] {
+            assert!(ids.contains(&id.to_owned()) && !interface_action(id));
+        }
+        assert!(!ui.confirm_close_tab && !ui.confirm_close_window);
+        for (id, tab, window) in [
+            ("confirm-close-tab", true, false), ("confirm-close-window", true, true),
+            ("confirm-close-tab", false, true), ("confirm-close-window", false, false),
+        ] {
+            assert!(apply_interface_setting(&mut ui, id));
+            assert_eq!((ui.confirm_close_tab, ui.confirm_close_window), (tab, window));
+        }
+        assert_eq!(ui, original);
+    }
+
     #[test]
     fn right_click_close_is_an_opt_in_tab_setting() {
         let mut ui = ExplorerUi::default();

@@ -72,7 +72,7 @@ impl WindowState {
         };
         if sent.0 != 0 && accepted == 1 {
             unsafe {
-                self.close_tab(index);
+                self.remove_tab(index, true);
             }
             crate::instance::request_activation(target);
         }

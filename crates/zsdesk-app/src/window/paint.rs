@@ -682,8 +682,11 @@ fn resolve_icon(location: &ShellLocation, px: i32) -> Option<icons::OwnedIcon> {
             return icons::system_icon(index, px).map(icons::OwnedIcon);
         }
     }
-    let pidl = pidl::location_pidl(location)?;
-    icons::pidl_icon(&pidl, px)
+    pidl::location_pidl(location).and_then(|pidl| icons::pidl_icon(&pidl, px)).or_else(|| {
+        location.as_path()?;
+        let index = icons::icon_index_for_name("folder", true)?;
+        icons::system_icon(index, px).map(icons::OwnedIcon)
+    })
 }
 
 #[cfg(test)]

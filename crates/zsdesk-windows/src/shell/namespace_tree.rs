@@ -174,11 +174,10 @@ impl NamespaceTreeHost {
         let hwnd = unsafe { tree.cast::<IOleWindow>().and_then(|w| w.GetWindow()).unwrap_or_default() };
 
         if let Ok(extended) = tree.cast::<INameSpaceTreeControl2>() {
-            // A bare namespace control has no root separation by default.
-            // Ask the Shell to supply its own group padding instead of adding
-            // application-owned blank rows or pixel offsets between roots.
-            let styles = NSTCS2_INTERRUPTNOTIFICATIONS | NTSCS2_NOSINGLETONAUTOEXPAND | NSTCS2_DISPLAYPADDING;
-            let _ = unsafe { extended.SetControlStyle2(styles, styles) };
+            let base = NSTCS2_INTERRUPTNOTIFICATIONS | NTSCS2_NOSINGLETONAUTOEXPAND;
+            let mask = base | NSTCS2_DISPLAYPADDING;
+            let styles = if crate::theme::windows10_shell(crate::theme::os_build()) { base } else { mask };
+            let _ = unsafe { extended.SetControlStyle2(mask, styles) };
         }
 
         let filter: IShellItemFilter = FolderFilter.into();
@@ -967,7 +966,7 @@ mod tests {
             assert!(actual_metrics[0]>=scale(24,unsafe{GetDpiForWindow(actual)})as isize,"Windows 11 reverted to bare TreeView density");
         }
         let padding=unsafe{host.tree.cast::<INameSpaceTreeControl2>()?.GetControlStyle2(NSTCS2_DISPLAYPADDING)?};
-        assert_eq!(padding,NSTCS2_DISPLAYPADDING,"Shell root separation was not enabled");
+        assert_eq!(padding.0 != 0, !crate::theme::windows10_shell(crate::theme::os_build()));
         for dark in [false,true,false] {
             crate::theme::theme_control(raw,dark);crate::theme::theme_control(baseline,dark);
             host.apply_theme(dark,0xffffff,0);unsafe{host.resize(rect);}

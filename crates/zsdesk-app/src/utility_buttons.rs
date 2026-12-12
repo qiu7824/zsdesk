@@ -10,7 +10,7 @@ pub(super) fn owns(id: i32) -> bool {
     matches!(id, 12 | 16 | 17 | 18) || (FIRST_FILTER..FIRST_FILTER + FILTERS.len() as i32).contains(&id)
 }
 
-pub(super) struct Buttons {
+pub(crate) struct Buttons {
     pub selected: Cell<usize>,
     theme: Cell<Palette>,
     dpi: Cell<u32>,
@@ -140,7 +140,11 @@ impl Face {
             }
             plan
         } else {
-            let mut button = zsui::button::<()>(&key.label).enabled(key.enabled);
+            let mut button = if self.id == IDOK.0 {
+                zsui::primary_button::<()>(&key.label)
+            } else {
+                zsui::button::<()>(&key.label)
+            }.enabled(key.enabled);
             button.layout(&mut ViewLayoutCx::new(bounds, dpi));
             let mut cx = ViewPaintCx::new(dpi);
             button.paint(&mut cx);

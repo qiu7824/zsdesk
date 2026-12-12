@@ -254,6 +254,33 @@ fn edition_arguments(mut args:Vec<OsString>)->Result<Vec<OsString>>{
     if options.mode==Mode::Explorer{args.push("--desktop".into());}
     Ok(args)
 }
+// Inspect the linked resource, since a reused target can hold an older .res
+// with the same product version. Layered desktop children require Windows 8+.
+fn verify_desktop_manifest() -> Result<()> {
+    use windows::{core::PCWSTR, Win32::{
+        System::LibraryLoader::{FindResourceW, LoadResource, LockResource, SizeofResource},
+        UI::WindowsAndMessaging::RT_MANIFEST,
+    }};
+    let resource = unsafe { FindResourceW(None, PCWSTR(1 as *const u16), RT_MANIFEST) };
+    anyhow::ensure!(!resource.is_invalid(), "Missing application manifest");
+    let handle = unsafe { LoadResource(None, resource)? };
+    let ptr = unsafe { LockResource(handle) }.cast::<u8>();
+    let size = unsafe { SizeofResource(None, resource) } as usize;
+    anyhow::ensure!(!ptr.is_null() && size > 0, "Empty application manifest");
+    // Resource memory belongs to the current process module for its lifetime.
+    let manifest = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, size) })?;
+    let xml = roxmltree::Document::parse(manifest)?;
+    const NS: &str = "urn:schemas-microsoft-com:compatibility.v1";
+    let supported = xml.descendants().any(|node| {
+        node.has_tag_name((NS, "supportedOS"))
+            && node.attribute("Id").is_some_and(|id| id.eq_ignore_ascii_case("{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"))
+            && node.parent().is_some_and(|p| p.has_tag_name((NS, "application"))
+                && p.parent().is_some_and(|c| c.has_tag_name((NS, "compatibility"))))
+    });
+    anyhow::ensure!(supported, "Missing layered child window compatibility in executable manifest");
+    Ok(())
+}
+
 pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     if args.first().is_some_and(|arg|arg=="--active-folder") {
         let profile=match &args[1..] {
@@ -266,6 +293,7 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "--build-info") {
         if args.len() != 1 { bail!("--build-info 不能与其他参数混用"); }
+        if crate::edition::DESKTOP { verify_desktop_manifest()?; }
         println!("{}", serde_json::json!({"product":"ZSDesk", "version":env!("CARGO_PKG_VERSION"),
             "edition":crate::edition::key(), "edition_name":crate::edition::name(),
             "network":crate::edition::NETWORK, "desktop":crate::edition::DESKTOP, "themed":crate::edition::THEMED,"desktop_only":crate::edition::DESKTOP_ONLY,"platform":"windows-x64"}));
@@ -494,6 +522,10 @@ mod tests {
         let opts = parse(["--select", "--classic-menu", r"C:\工作 文件\图纸.pdf"].map(OsString::from)).unwrap();
         assert!(opts.select && opts.classic);
         assert_eq!(opts.target.unwrap(), r"C:\工作 文件\图纸.pdf");
+    }
+    #[test]
+    fn desktop_binary_declares_layered_child_support() {
+        verify_desktop_manifest().unwrap();
     }
     #[test]
     fn desktop_modes_parse() {

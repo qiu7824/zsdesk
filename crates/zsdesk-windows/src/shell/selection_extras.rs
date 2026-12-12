@@ -159,7 +159,12 @@ impl ExtraCommands {
         {
             Command::Reveal(path) => {
                 let target = shortcut_target(path)?;
-                unsafe { SHOpenFolderAndSelectItems(target.as_ptr().cast(), None, 0) }
+                let item = super::pidl::item_from_pidl(&target)?;
+                let parent = unsafe { item.GetParent() }?;
+                let parent = super::pidl::item_pidl(&parent).ok_or(E_INVALIDARG)?;
+                let child = unsafe { windows::Win32::UI::Shell::ILFindLastID(target.as_ptr().cast()) };
+                if child.is_null() { return Err(E_INVALIDARG.into()); }
+                unsafe { SHOpenFolderAndSelectItems(parent.as_ptr().cast(), Some(&[child]), 0) }
             }
             Command::Send(destination) => {
                 let data = desktop::data_object(owner, pidls)?;
@@ -174,6 +179,15 @@ impl ExtraCommands {
             }
         }
     }
+}
+
+pub fn shortcut_folder(path: &std::path::Path) -> Option<zsdesk_core::model::explorer::ShellLocation> {
+    if !path.extension()?.eq_ignore_ascii_case("lnk") { return None; }
+    let id = shortcut_target(path).ok()?;
+    let item = super::pidl::item_from_pidl(&id).ok()?;
+    let flag = windows::Win32::System::SystemServices::SFGAO_FOLDER;
+    if !unsafe { item.GetAttributes(flag) }.ok()?.contains(flag) { return None; }
+    unsafe { super::location_from_shell_item(&item) }
 }
 
 fn shortcut_target(path: &std::path::Path) -> Result<Vec<u8>> {
@@ -263,6 +277,13 @@ mod tests {
         let resolved = super::super::file_transfer::paths_from_pidls(&[pidl])?;
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].canonicalize()?, target.canonicalize()?);
+        assert!(shortcut_folder(&shortcut).is_none());
+        unsafe {
+            link.SetPath(PCWSTR(wide_path(&target_dir).as_ptr()))?;
+            link.cast::<IPersistFile>()?.Save(PCWSTR(wide_path(&shortcut).as_ptr()), true)?;
+        }
+        let folder = shortcut_folder(&shortcut).expect("folder link");
+        assert_eq!(folder.as_path().unwrap().canonicalize()?, target_dir.canonicalize()?);
         Ok(())
     }
 }

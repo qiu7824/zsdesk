@@ -861,6 +861,12 @@ impl ICommDlgBrowser_Impl for BrowserSite_Impl {
     fn OnDefaultCommand(&self, view:Ref<IShellView>)->Result<()> {
         let Some(view)=view.as_ref() else{return Err(Error::from_hresult(E_NOINTERFACE));};
         if self.picker.borrow().is_some(){
+            if let Some(target) = unsafe { selected_shell_item(view) }.ok()
+                .and_then(|item| super::file_transfer::item_path(&item).ok())
+                .and_then(|path| super::shortcut_folder(&path)) {
+                post_location(self.hwnd,self.source,WM_SHELL_FOLDER_INVOKED,target);
+                return Ok(());
+            }
             if unsafe{selected_shell_item(view)}.is_ok_and(|item|!unsafe{is_folder(&item)}||unsafe{is_archive(&item)}){
                 let _=unsafe{PostMessageW(Some(HWND(self.hwnd as*mut _)),super::events::WM_SHELL_PICKER_ACCEPT,WPARAM(self.source),LPARAM(0))};return Ok(());
             }
@@ -926,6 +932,7 @@ impl ICommDlgBrowser_Impl for BrowserSite_Impl {
             .and_then(|folder|unsafe{SHCreateItemWithParent::<_,IShellItem>(None,&folder,child)}.ok());
         if let (Some((pattern,_,folders_only)),Some(item))=(self.picker.borrow().as_ref(),item.as_ref()){
             if !unsafe{is_folder(item)}||unsafe{is_archive(item)}{
+                if super::file_transfer::item_path(item).ok().and_then(|path|super::shortcut_folder(&path)).is_some() { return Ok(()); }
                 if *folders_only{return Err(Error::from_hresult(S_FALSE));}
                 let shown=unsafe{super::shell_item::location_from_shell_item(item)}.and_then(|location|location.as_path().map(|p|p.to_owned()))
                     .and_then(|path|path.file_name().map(|name|name.to_string_lossy().into_owned()))

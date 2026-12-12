@@ -35,7 +35,9 @@ fn selection_input(message:u32)->bool{
 unsafe extern "system" fn search_input_hook(code:i32,wp:WPARAM,lp:LPARAM)->LRESULT{
     if code>=0 && lp.0!=0 {
         let message=unsafe{&*(lp.0 as *const MSG)};
-        if selection_input(message.message){
+        let modifier = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) &&
+            matches!(message.wParam.0, 0x10..=0x12 | 0xa0..=0xa5);
+        if !modifier && selection_input(message.message){
             INPUT_WATCH.with(|slot|{if let Ok(slot)=slot.try_borrow(){for (_,flag) in slot.iter(){
                 if let Some(flag)=flag.upgrade(){
                     #[cfg(test)]if !flag.get(){eprintln!("search restore input observed: message=0x{:04X}",message.message);}
@@ -322,11 +324,10 @@ impl WindowState{
     pub(super) fn poll_fast_search(&mut self){
         if self.fast_generation==0 || !matches!(self.current_location(),ShellLocation::Search{..}){
             let events=self.fast_search.as_ref().map(|engine|engine.poll()).unwrap_or_default();
-            if let Some(event)=events.last(){
-                if event.finished{self.show_message(event.error.as_ref().map_or_else(||zsdesk_core::i18n::text("自带索引已就绪").to_owned(),|error|zsdesk_core::tr_format!("索引未完成：{error}", error=error)));}
-                else if event.phase==crate::fast_search::IndexPhase::Snapshot{self.show_message(zsdesk_core::i18n::text("正在读取已有索引…").into());}
-                else if event.scanning{self.show_message(zsdesk_core::tr_format!("正在更新自带索引，已处理 {} 项", event.scanned));}
-            }return;
+            if let Some(error) = events.iter().rev().find_map(|event| event.error.as_ref()) {
+                self.show_message(zsdesk_core::tr_format!("索引未完成：{error}", error=error));
+            }
+            return;
         }
         if self.fast_events.is_empty(){if let Some(engine)=&self.fast_search{self.fast_events.extend(engine.poll());}}
         let Some(mut event)=self.fast_events.pop_front()else{self.restore_fast_selection();return;};
@@ -371,10 +372,13 @@ impl WindowState{
                     }
             }
             self.restore_fast_selection();
-            self.search_progress=Some(progress_text(&event,self.fast_found));
             self.record_search_progress(&event);
-            self.refresh_status();self.relayout();self.position_children();
-            self.invalidate_rect(if self.layout.status.is_empty() { self.layout.command_row } else { self.layout.status });
+            let progress = progress_text(&event, self.fast_found);
+            if self.search_progress.as_deref() != Some(progress.as_str()) || !event.paths.is_empty() || event.finished {
+                self.search_progress = Some(progress);
+                self.refresh_status();
+                self.invalidate_rect(if self.layout.status.is_empty() { self.layout.command_row } else { self.layout.status });
+            }
         }
         // Drain small batches after yielding to keyboard, painting and menus.
         if !self.fast_events.is_empty(){post(self.hwnd,WM_FAST_SEARCH,0,0);}
@@ -382,43 +386,16 @@ impl WindowState{
     }
 }
 fn progress_text(event:&crate::fast_search::SearchEvent,found:usize)->String{
-    use crate::fast_search::BackendKind;
-    if event.backend==BackendKind::Everything{
-        if event.scanning&&!event.finished&&event.error.is_none(){return zsdesk_core::i18n::text("Everything 正在准备文件名索引，完成后自动显示结果…").into();}
-        return event.error.as_ref().map_or_else(||zsdesk_core::tr_format!("共 {} 项 · 当前页 {found} 项 · Everything", event.indexed, found=found),|error|zsdesk_core::tr_format!("搜索未完成：{error}", error=error));
+    if let Some(error) = &event.error {
+        return zsdesk_core::tr_format!("搜索未完成：{error}", error=error);
     }
-    if !event.scanning&&event.error.is_none(){
-        let mut text=zsdesk_core::tr_format!("共 {} 项 · 当前页 {found} 项 · 自带搜索", event.indexed, found=found);
-        if let Some(warning)=event.volumes.iter().find_map(|v|v.warning.as_ref()){text.push_str(" · ");text.extend(warning.chars().take(72));}return text;
+    if !event.scanning && event.finished {
+        return zsdesk_core::tr_format!("共 {} 项 · 当前页 {found} 项", event.indexed, found=found);
     }
-    let backend=match event.backend{BackendKind::NativeNtfs=>zsdesk_core::i18n::text("NTFS 元数据"),BackendKind::DirectoryScan=>zsdesk_core::i18n::text("目录索引"),BackendKind::Mixed=>zsdesk_core::i18n::text("NTFS + 目录补全"),BackendKind::Everything=>"Everything"};
-    let mut text=if let Some(error)=&event.error{zsdesk_core::tr_format!("搜索未完成：{error}", error=error)}
-        else if event.truncated{zsdesk_core::tr_format!("已显示前 {found} 条结果，请补充关键字", found=found)}
-        else{zsdesk_core::tr_format!("找到 {found} 条", found=found)};
-    text.push_str(&zsdesk_core::tr_format!(" · {backend} · {} · {} 条索引记录", phase_text(event.phase), event.indexed, backend=backend));
-    if event.scanning{text.push_str(&zsdesk_core::tr_format!("（已处理 {} 条）", event.scanned));}
-    if event.read_only{text.push_str(zsdesk_core::i18n::text(" · 共享索引，只读查询"));}
-    if !event.volumes.is_empty(){
-        let volumes=event.volumes.iter().take(8).map(|volume|{
-            let root=volume.root.to_string_lossy();let root=root.trim_end_matches(['\\','/']);
-            let mode=if volume.backend==BackendKind::DirectoryScan{zsdesk_core::i18n::text("目录")}else{"NTFS"};
-            format!("{root} {mode}/{}",phase_text(volume.phase))
-        }).collect::<Vec<_>>().join("、");
-        text.push_str(&format!(" · {volumes}"));
-        if event.volumes.len()>8{text.push_str(&zsdesk_core::tr_format!(" 等 {} 卷", event.volumes.len()));}
-        if let Some(warning)=event.volumes.iter().find_map(|volume|volume.warning.as_ref()){
-            let short:String=warning.chars().take(72).collect();text.push_str(&format!(" · {short}"));
-            if warning.chars().count()>72{text.push('…');}
-        }
+    if event.truncated {
+        return zsdesk_core::tr_format!("已显示前 {found} 条结果，请补充关键字", found=found);
     }
-    if event.denied>0{text.push_str(&zsdesk_core::tr_format!(" · 跳过 {} 次读取", event.denied));}
-    if event.skipped_reparse>0{text.push_str(&zsdesk_core::tr_format!(" · {} 处目录链接未跟随", event.skipped_reparse));}
-    text
-}
-fn phase_text(phase:crate::fast_search::IndexPhase)->&'static str{
-    use crate::fast_search::IndexPhase;
-    match phase{IndexPhase::Starting=>zsdesk_core::i18n::text("准备中"),IndexPhase::Snapshot=>zsdesk_core::i18n::text("读取已有索引"),IndexPhase::CatchingUp=>zsdesk_core::i18n::text("同步文件变更"),
-        IndexPhase::Scanning=>zsdesk_core::i18n::text("目录补全"),IndexPhase::Attributes=>zsdesk_core::i18n::text("读取匹配项属性"),IndexPhase::Ready=>zsdesk_core::i18n::text("就绪"),IndexPhase::Paused=>zsdesk_core::i18n::text("已暂停")}
+    zsdesk_core::tr_format!("找到 {found} 条", found=found)
 }
 
 #[cfg(test)]mod tests{
@@ -460,13 +437,12 @@ fn phase_text(phase:crate::fast_search::IndexPhase)->&'static str{
         assert!(!plan.wait_allowed(now+std::time::Duration::from_secs(2)));
         plan.cleared(2);assert!(plan.wait_allowed(now+std::time::Duration::from_secs(3)));
     }
-    #[test]fn progress_identifies_backend_phase_shared_role_and_index_records(){
+    #[test]fn progress_shows_results_without_background_index_details(){
         use crate::fast_search::{BackendKind,IndexPhase,SearchEvent,VolumeStatus};
         let event=SearchEvent{generation:1,paths:Vec::new(),scanned:12,indexed:25,denied:0,skipped_reparse:0,
             scanning:true,finished:false,truncated:false,error:None,reset:true,backend:BackendKind::Mixed,
             phase:IndexPhase::CatchingUp,volumes:vec![VolumeStatus{root:PathBuf::from(r"C:\"),backend:BackendKind::NativeNtfs,
                 phase:IndexPhase::Ready,indexed:20,checkpoint:Some(10),warning:None}],read_only:true};
-        let text=progress_text(&event,2);for part in ["NTFS","同步文件变更","只读","索引记录","C:"]{assert!(text.contains(part));}
-        assert!(!text.contains("唯一文件"));
+        assert_eq!(progress_text(&event,2),zsdesk_core::tr_format!("找到 {found} 条", found=2));
     }
 }

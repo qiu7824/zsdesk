@@ -699,9 +699,35 @@ impl WindowState {
         let mut spec=menus::sort_menu(current.map(|(c, a)| (to_key(c), a)), group);
         spec.items.push(MenuItemSpec::Separator);
         let ordinary=self.current_location().as_path().is_some()&&self.pending.is_none();
+        let saved_view = self.session.ui.saved_view_preset.clone();
+        spec.items.push(menus::entry(zsdesk_core::i18n::text("保存当前分组、查看和排序"), "save-view-preset", ordinary, false));
+        spec.items.push(menus::entry(zsdesk_core::i18n::text("应用已保存的视图组合"), "apply-view-preset", ordinary && saved_view.is_some(), false));
+        spec.items.push(menus::entry(zsdesk_core::i18n::text("设计目录（类型分组、修改日期降序、大图标）"), "design-view", ordinary, false));
         spec.items.push(menus::entry(zsdesk_core::i18n::text("计算并按总大小排序"),"folder-size-sort",ordinary,false));
         spec.items.push(menus::entry(zsdesk_core::i18n::text("文件夹大小概览…"),"folder-size-ranking",ordinary,false));
         let choice = popup(self.hwnd, &spec, anchor);
+        if choice.as_deref() == Some("save-view-preset") {
+            let layout = self.browser.as_ref().and_then(|b|unsafe { b.current_view() }.ok())
+                .and_then(|view|zsdesk_windows::shell::capture_view_layout(&view));
+            if let Some(layout)=layout {
+                match storage::update_shared_ui(&self.config_path, |ui| ui.saved_view_preset=Some(layout.clone())) {
+                    Ok(()) => self.session.ui.saved_view_preset=Some(layout),
+                    Err(error) => self.show_message(error.to_string()),
+                }
+            } else { self.show_message(zsdesk_core::i18n::text("无法读取当前视图设置").into()); }
+            return;
+        }
+        if choice.as_deref() == Some("apply-view-preset") {
+            if let (Some(layout),Some(view))=(saved_view, self.browser.as_ref().and_then(|b|unsafe { b.current_view() }.ok())) {
+                if zsdesk_windows::shell::valid_menu_layout(&layout) {
+                    zsdesk_windows::shell::restore_view_layout(&view,&layout);
+                    unsafe { self.capture_active(); }
+                    self.save();
+                    self.refresh_status();
+                }
+            }
+            return;
+        }
         if choice.as_deref()==Some("folder-size-sort"){
             if !self.session.ui.everything_folder_sizes{self.session.ui.everything_folder_sizes=true;if !self.persist_search_preferences(){return;}self.cancel_folder_sizes();}
             let result=self.browser.as_ref().map(|browser|{browser.set_view_mode(4,16)?;zsdesk_windows::shell::folder_totals::ensure_size_visible(&unsafe{browser.current_view()}?) });
@@ -719,6 +745,9 @@ impl WindowState {
         let Some(browser) = &self.browser else { return };
         let (column, ascending) = current.unwrap_or((Column::Name, true));
         let result = match choice.as_deref() {
+            Some("design-view") => browser.set_view_mode(windows::Win32::UI::Shell::FVM_ICON.0, 96)
+                .and_then(|_| browser.set_group(Some(Column::Type)))
+                .and_then(|_| browser.set_sort(Column::Modified, false)),
             Some("sort-asc") => browser.set_sort(column, true),
             Some("sort-desc") => browser.set_sort(column, false),
             Some("group-none") => browser.set_group(None),
@@ -726,6 +755,10 @@ impl WindowState {
             Some(id) => match menus::sort_key(id) { Some(key) => browser.set_sort(to_column(key), ascending), None => Ok(()) },
             None => Ok(()),
         };
+        if choice.as_deref()==Some("design-view") && result.is_ok() {
+            unsafe { self.capture_active(); }
+            self.save();
+        }
         self.shell_result(Some(result));
     }
 
@@ -855,6 +888,8 @@ impl WindowState {
     unsafe fn app_menu(&mut self) {
         self.sync_search_preferences();
         if let Ok(saved)=storage::load(&self.config_path){self.session.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;self.session.ui.tab_style=saved.ui.tab_style;self.session.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;self.session.ui.right_click_close_tab=saved.ui.right_click_close_tab;self.session.ui.startup_location=saved.ui.startup_location;
+            self.session.ui.confirm_close_tab=saved.ui.confirm_close_tab;
+            self.session.ui.confirm_close_window=saved.ui.confirm_close_window;
             self.session.ui.single_click_blank_up=saved.ui.single_click_blank_up;
             self.session.ui.double_click_blank_up=saved.ui.double_click_blank_up;
             self.session.ui.context_menu=saved.ui.context_menu;crate::context_preferences::publish(&self.config_path,&self.session.ui.context_menu);}
@@ -1082,9 +1117,13 @@ impl WindowState {
             }
             return;
         }
-        if matches!(id, "tab-selection-emphasis" | "right-click-close-tab") {
-            let field: fn(&mut zsdesk_core::model::explorer::ExplorerUi) -> &mut bool =
-                if id == "right-click-close-tab" { |ui| &mut ui.right_click_close_tab } else { |ui| &mut ui.tab_selection_emphasis };
+        if matches!(id, "tab-selection-emphasis" | "right-click-close-tab" | "confirm-close-tab" | "confirm-close-window") {
+            let field: fn(&mut zsdesk_core::model::explorer::ExplorerUi) -> &mut bool = match id {
+                "right-click-close-tab" => |ui| &mut ui.right_click_close_tab,
+                "confirm-close-tab" => |ui| &mut ui.confirm_close_tab,
+                "confirm-close-window" => |ui| &mut ui.confirm_close_window,
+                _ => |ui| &mut ui.tab_selection_emphasis,
+            };
             match storage::toggle_tab_preference(&self.config_path, field) {
                 Ok(enabled) => { *field(&mut self.session.ui) = enabled; self.invalidate(); self.publish_input_preferences(); },
                 Err(error)=>self.show_message(zsdesk_core::tr_format!("无法保存标签显示设置：{error:#}", error=error)),
@@ -1206,6 +1245,7 @@ impl WindowState {
         let keep = self.session.tabs[index].id;
         let old = self.session.active_tab().id;
         let closable:std::collections::HashSet<_>=self.session.closable_tab_group(index,right_only).into_iter().collect();
+        if closable.is_empty() || !self.allow_close(close_prompt::Action::Tabs(closable.len())) { return; }
         unsafe { self.capture_active(); }
         self.session.tabs.retain(|tab| {
             let remove = closable.contains(&tab.id);

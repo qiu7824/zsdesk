@@ -6,6 +6,8 @@ use zsdesk_ui::menus;
 const RENAME: u16 = 2100;
 const ACTIONS: &[(u16, &str, &str)] = &[
     (RENAME, "重命名", "F2"),
+    (2190, "删除", "Del"),
+    (2191, "永久删除", "Shift+Del"),
     (2115, "复制", "Ctrl+C"),
     (2116, "剪切", "Ctrl+X"),
     (2117, "粘贴", "Ctrl+V"),
@@ -88,6 +90,11 @@ pub(crate) fn help_with_bindings(body: &str, overrides: &BTreeMap<u16, String>) 
         .join("\n")
 }
 fn chord(value: &str) -> Option<Chord> {
+    match value.to_ascii_lowercase().as_str() {
+        "delete" | "del" => return Some((0, VK_DELETE.0)),
+        "shift+delete" | "shift+del" => return Some((MOD_SHIFT.0, VK_DELETE.0)),
+        _ => {}
+    }
     let (mods, key) = control::native_hotkey(value).ok()?;
     (!mods.contains(MOD_WIN)).then_some((mods.0 & !MOD_NOREPEAT.0, key as u16))
 }
@@ -112,12 +119,14 @@ fn file_binding(action: keyboard::FileShortcut) -> Option<u16> {
         Cut => Some(2116),
         Paste => Some(2117),
         Rename => Some(RENAME),
+        Delete { permanent: false } => Some(2190),
+        Delete { permanent: true } => Some(2191),
         _ => None,
     }
 }
 fn bound_file_action(id: u16) -> Option<keyboard::FileShortcut> {
     use keyboard::FileShortcut::*;
-    [Copy, Cut, Paste, Rename]
+    [Copy, Cut, Paste, Rename, Delete { permanent: false }, Delete { permanent: true }]
         .into_iter()
         .find(|a| file_binding(*a) == Some(id))
 }
@@ -146,6 +155,7 @@ impl WindowState {
         let mut current = storage::load(&self.config_path)?.ui.local_shortcuts;
         for &(id, label, default) in ACTIONS {
             let key = current.get(&id).map_or(default, String::as_str);
+            let key = if key.is_empty() { zsdesk_core::i18n::text("未绑定") } else { key };
             items.push(menus::item(
                 &format!("{}    {key}", zsdesk_core::i18n::text(label)),
                 &id.to_string(),
@@ -177,6 +187,13 @@ impl WindowState {
         else {
             return Ok(());
         };
+        if value.is_empty() {
+            self.session.ui.local_shortcuts = storage::update_shared_ui(&self.config_path, |ui| {
+                ui.local_shortcuts.insert(id, String::new());
+                ui.local_shortcuts.clone()
+            })?;
+            return Ok(());
+        }
         let key = chord(&value).ok_or_else(|| {
             anyhow::anyhow!("{}", zsdesk_core::i18n::text("请选择文件窗口可用的快捷键"))
         })?;
@@ -187,16 +204,25 @@ impl WindowState {
             zsdesk_core::i18n::text("快捷键已被占用")
         );
         self.session.ui.local_shortcuts = storage::update_shared_ui(&self.config_path, |ui| {
+            let mut next = ui.local_shortcuts.clone();
+            if let Some(&(other, _, other_default)) = ACTIONS.iter().find(|(action, _, initial)| {
+                *action != id && chord(next.get(action).map_or(*initial, String::as_str)) == Some(key)
+            }) {
+                let previous = next.get(&id).map_or(default, String::as_str).to_owned();
+                if chord(&previous).is_some() && chord(&previous) == chord(other_default) { next.remove(&other); }
+                else { next.insert(other, previous); }
+            }
             anyhow::ensure!(
-                !conflict(id, key, &ui.local_shortcuts),
+                !conflict(id, key, &next),
                 "{}",
                 zsdesk_core::i18n::text("快捷键已被占用")
             );
             if chord(default) == Some(key) {
-                ui.local_shortcuts.remove(&id);
+                next.remove(&id);
             } else {
-                ui.local_shortcuts.insert(id, value);
+                next.insert(id, value);
             }
+            ui.local_shortcuts = next;
             Ok::<_, anyhow::Error>(ui.local_shortcuts.clone())
         })??;
         Ok(())
@@ -205,8 +231,7 @@ impl WindowState {
 pub(super) fn rename_binding(ui: &zsdesk_core::model::explorer::ExplorerUi) -> (u32, u16) {
     ui.local_shortcuts
         .get(&RENAME)
-        .and_then(|v| chord(v))
-        .unwrap_or((0, VK_F2.0))
+        .map_or((0, VK_F2.0), |value| chord(value).unwrap_or((0, 0)))
 }
 pub(super) fn rename_key(
     ui: &zsdesk_core::model::explorer::ExplorerUi,
@@ -288,6 +313,20 @@ mod tests {
         assert!(help.contains("Ctrl+F7 重命名") && help.contains("Ctrl+F8 关闭标签"));
         assert!(help.ends_with("桌面格子\nF2 重命名"));
         assert!(!help.contains("Ctrl+F4"));
+    }
+    #[test]
+    fn deletion_bindings_keep_the_permanent_flag_and_accept_reassignment() {
+        let remove=bound_file_action(2190);
+        let permanent=bound_file_action(2191);
+        assert_eq!(remove,Some(keyboard::FileShortcut::Delete{permanent:false}));
+        assert_eq!(permanent,Some(keyboard::FileShortcut::Delete{permanent:true}));
+        let mut current=BTreeMap::new();
+        assert!(!conflict(2190,chord("Del").unwrap(),&current));
+        assert!(!conflict(2191,chord("Shift+Del").unwrap(),&current));
+        assert!(conflict(2190,chord("Ctrl+D").unwrap(),&current));
+        current.insert(2010, "Del".into());
+        assert!(!conflict(2190,chord("Ctrl+D").unwrap(),&current));
+        assert_eq!(chord(""),None);
     }
     #[test]
     fn custom_shortcuts_keep_text_commands_and_published_bindings_distinct() {

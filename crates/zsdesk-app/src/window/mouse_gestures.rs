@@ -31,6 +31,7 @@ impl MouseGestures {
             let consume=msg.message==WM_KEYDOWN;self.cancel(hwnd);return consume;
         }
         if msg.message==WM_RBUTTONDOWN && self.drag.is_none() {
+            if msg.wParam.0 & 4 != 0 { return false; } // MK_SHIFT requests the extended Shell menu.
             let context=slot.try_borrow().ok().and_then(|slot|slot.as_ref().and_then(|state|{
                 let(view,source)=state.file_view_for_input(msg.hwnd)?;
                 (state.session.ui.mouse_gestures&&!text_input_window(msg.hwnd)

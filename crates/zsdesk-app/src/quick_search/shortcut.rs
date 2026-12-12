@@ -177,6 +177,10 @@ unsafe extern "system" fn field(
             }
         }
         if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && !navigation(wp.0) {
+            if unsafe { (*state).local_label.is_some() } && !ctrl && !alt && !win && wp.0 == VK_DELETE.0 as usize {
+                label(owner, FIELD, if shift { "Shift+Del" } else { "Del" });
+                return LRESULT(0);
+            }
             if let Some(result) = recorded_key(wp.0 as u32, ctrl, alt, shift, win) {
                 match result {
                     Ok(chord) => {
@@ -290,7 +294,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if state.local_label.is_some() {
                     let mut value=[0u16;129];
                     let len=unsafe{GetDlgItemTextW(hwnd,FIELD,&mut value)} as usize;
-                    match control::validate_hotkey(&String::from_utf16_lossy(&value[..len])) {
+                    let text = String::from_utf16_lossy(&value[..len]);
+                    let normalized = match text.trim().to_ascii_lowercase().as_str() {
+                        "" => Ok(String::new()),
+                        "del" | "delete" => Ok("Del".into()),
+                        "shift+del" | "shift+delete" => Ok("Shift+Del".into()),
+                        _ => control::validate_hotkey(&text),
+                    };
+                    match normalized {
                         Ok(value)=>{state.result.replace(Some(value));unsafe{let _=EndDialog(hwnd,1);}},
                         Err(error)=>label(hwnd,HINT,&error.to_string()),
                     }

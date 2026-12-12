@@ -297,7 +297,8 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
     let mut preserved_native=0u64;let mut last_preservation=None::<&'static str>;
     while !stop.load(Ordering::Acquire){
         if refresh.elapsed()>=Duration::from_secs(1){
-            enabled=crate::storage::load(profile).is_ok_and(|session|session.ui.file_dialog_takeover);refresh=Instant::now();
+            if let Ok(session)=crate::storage::load(profile){ enabled=session.ui.file_dialog_takeover; }
+            refresh=Instant::now();
             if watcher.as_mut().is_some_and(watcher::Connection::exited){watcher.take();preparing.clear();}
             if enabled&&watcher.is_none(){match watcher::Connection::spawn(){Ok(value)=>watcher=Some(value),Err(error)=>last_error=Some(error.to_string())}}
             if let Some(watcher)=&watcher{let _=watcher.enable(enabled);let _=watcher.heartbeat();}
@@ -408,6 +409,12 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                 let entry=contracts.entry(token).or_default();
                 if entry.last_probe.is_some_and(|at|at.elapsed()<Duration::from_millis(35)){index+=1;continue;}
                 let now=Instant::now();entry.last_probe=Some(now);let first_probe=*entry.first_probe.get_or_insert(now);
+                // Re-inspect the complete contract after settling; avoid repeated
+                // cross-process reads while the minimum stable interval is running.
+                if entry.observed.as_ref().is_some_and(|(_, since)| since.elapsed() < Duration::from_millis(150)) {
+                    index += 1;
+                    continue;
+                }
                 let part=parts(dialog);
                 let Some(kind)=(part.shell&&control_visible(part.name))
                     .then(||dialog_kind(dialog,&part,automation.as_ref())).flatten()
@@ -453,13 +460,15 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                         contracts.remove(&token);drop(preparing.remove(index));
                         preserved_native+=1;last_preservation=Some(reason.key());last_kind=Some("native");last_confirmation=None;continue;
                     }
-                    if !preparing[index].active(){index+=1;continue;}
+                    if !preparing[index].active() || preparing[index].launching().is_err() {
+                        drop(preparing.remove(index)); contracts.remove(&token); continue;
+                    }
                     trace(format!("TRACE start-picker token={token}"));
                     contracts.remove(&token);let early=preparing.remove(index);let(types,filter)=types(file_types);
                     let initial_name=if kind.folders(){String::new()}else{text(part.name).filter(|name|!name.contains(['*','?'])).unwrap_or_default()};
                     let owner=unsafe {GetWindow(dialog,GW_OWNER)}.ok().and_then(|window|{
                         let mut pid=0;unsafe{GetWindowThreadProcessId(window,Some(&mut pid));}
-                        (pid==source.pid).then_some((window.0 as isize,pid))
+                        (pid != 0).then_some((window.0 as isize,pid))
                     });
                     let options=Options{owner,token,title:kind.title().into(),initial,multiple,kind,initial_name,types,filter,events:tx.clone()};
                     let config=profile.to_path_buf();let report=tx.clone();
