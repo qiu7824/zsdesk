@@ -1,9 +1,9 @@
 //! Desktop fences (桌面格子).
 //!
 //! Runs as a single-instance desktop component for each profile with a
-//! tray icon. Fences are top-level layered windows owned by `Progman`, so they
-//! stay on the desktop layer and survive "显示桌面". Organize mode hides
-//! Explorer's desktop icons through the Shell view only after a watchdog
+//! tray icon. Fences are top-level layered windows that track the Shell
+//! desktop's z-order. Organize mode hides Explorer's desktop icons through
+//! the Shell view only after a watchdog
 //! process (`--desktop-guard`) confirmed it will restore them if the host
 //! process or its desktop thread exits unexpectedly.
 
@@ -599,6 +599,15 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn point_of(lp: LPARAM) -> POINT { POINT { x: (lp.0 as i16) as i32, y: ((lp.0 >> 16) as i16) as i32 } }
 
+fn fence_mouse_activation(event: u32) -> LRESULT {
+    if matches!(event, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
+        | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_XBUTTONDOWN | WM_XBUTTONDBLCLK) {
+        LRESULT(MA_ACTIVATE as isize)
+    } else {
+        LRESULT(MA_NOACTIVATE as isize)
+    }
+}
+
 unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg==WM_NCDESTROY{
         zsdesk_windows::shell::file_dialogs::release(hwnd);
@@ -616,6 +625,11 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     if id == 0 { return unsafe { DefWindowProcW(hwnd, msg, wp, lp) }; }
     note_selection_input(hwnd,msg);
     if msg==zsdesk_windows::shell::file_transfer::result_message(){file_operation_finished(id,hwnd,wp.0 as u32,lp.0 as usize);return LRESULT(0);}
+    // A direct click still enables keyboard selection and shortcuts even when
+    // Windows skips mouse activation for a NOACTIVATE window.
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN) && unsafe { GetForegroundWindow() } != hwnd {
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+    }
     match msg {
         WM_MOUSEMOVE => {
             // Every fence gesture is a held left button. If its WM_LBUTTONUP was
@@ -736,7 +750,8 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if let Some(a) = with_host(|h| h.finish_rename(id, wp.0 != 0)) { run_after(a); }
             return LRESULT(0);
         }
-        WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
+        WM_MOUSEACTIVATE => return fence_mouse_activation(((lp.0 as usize >> 16) & 0xffff) as u32),
+        WM_SYSCOMMAND if (wp.0 & 0xfff0) == SC_MINIMIZE as usize => return LRESULT(0),
         // Resizes happen inside host calls, so the shape is kept here, outside the host borrow.
         WM_SIZE => fence::shape_window(hwnd),
         _ => {}
@@ -1526,6 +1541,14 @@ fn class_name(hwnd: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn passive_hover_does_not_activate_a_fence() {
+        assert_eq!(fence_mouse_activation(WM_MOUSEMOVE), LRESULT(MA_NOACTIVATE as isize));
+        for click in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONDOWN] {
+            assert_eq!(fence_mouse_activation(click), LRESULT(MA_ACTIVATE as isize));
+        }
+    }
+
     #[test]
     fn background_reorders_do_not_end_show_desktop() {
         for event in [EVENT_OBJECT_REORDER,EVENT_OBJECT_HIDE,EVENT_OBJECT_CLOAKED,EVENT_SYSTEM_MINIMIZESTART] {

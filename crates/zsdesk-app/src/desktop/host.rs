@@ -531,18 +531,18 @@ impl DesktopHost {
 
     pub(super) fn restore_tray_focus(&self){if self.tray{let data=tray_data(self.hwnd);let _=unsafe{Shell_NotifyIconW(NIM_SETFOCUS,&data)};}}
 
-    /// Explorer restarted: owned fence windows were destroyed with Progman.
+    /// Rebind the tray and desktop layer after Explorer restarts.
     pub fn explorer_restarted(&mut self) {
         self.desktop_anchor = None;
+        self.desktop_exposed = false;
         self.tray = false;
         self.tray_version4=false;
         self.add_tray();
-        for fence in &mut self.fences { fence.drop = None; fence.hwnd = HWND::default(); }
-        self.fences.clear();
         if self.config.settings.organize { desktop::set_icons_visible(false); }
         self.register_desktop_notify();
         self.refresh_desktop();
         self.sync_windows();
+        self.repair_layer();
         for id in self.config.fences.iter().filter(|f| !f.is_desktop()).map(|f| f.id).collect::<Vec<_>>() { self.queue_inventory(Some(id)); }
         self.render_all();
     }
@@ -998,10 +998,13 @@ impl DesktopHost {
         let (rect,title_bottom)=screen_frame(&fence.placement,fence.collapsed,self.config.is_released(id));
         let class: Vec<u16> = FENCE_CLASS.encode_utf16().chain(Some(0)).collect();
         let title: Vec<u16> = fence.title.encode_utf16().chain(Some(0)).collect();
-        let owner = desktop::progman();
         let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(|m| windows::Win32::Foundation::HINSTANCE(m.0));
-        let hwnd = unsafe { CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP,
-            rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, owner, None, instance, None) }.map_err(|error|error.to_string())?;
+        // Explorer can raise Progman during a taskbar/menu transition. An
+        // owned popup must follow its owner, regardless of our z-order rules.
+        // NOACTIVATE also keeps a fence out of Windows' focus fallback when
+        // an application or dialog closes.
+        let hwnd = unsafe { CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP,
+            rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, None, None, instance, None) }.map_err(|error|error.to_string())?;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, id as isize); }
         let mut win = FenceWin::new(id);win.title_bottom=title_bottom;
         win.hwnd = hwnd;
@@ -1022,11 +1025,11 @@ impl DesktopHost {
         let handler = std::rc::Rc::new(super::FenceDrop { fence: id });
         win.drop = unsafe { zsdesk_windows::ole::DropRegistration::register(hwnd, handler) }.ok();
         self.fences.push(win);
-        super::set_z(hwnd, HWND_BOTTOM);
         if !self.render(id) {
             if let Some(index)=self.win_index(id) {let mut failed=self.fences.remove(index);failed.drop=None;failed.notify=None;}
             let _=unsafe{DestroyWindow(hwnd)};return Err(zsdesk_core::i18n::text("桌面图标绘制资源不足").into());
         }
+        self.repair_layer();
         if (!self.config.settings.hidden || self.config.is_released(id)) && !fence_hidden_tab(&self.config, id) { super::show_in_place(hwnd); }
         Ok(())
     }
@@ -1056,6 +1059,15 @@ impl DesktopHost {
             return;
         }
         let desktop = anchor.hwnd;
+        // Some Show Desktop implementations minimize even tool windows.
+        // Restore those that were visible before recalculating the band.
+        if self.desktop_exposed {
+            for fence in &self.fences {
+                if unsafe { IsWindowVisible(fence.hwnd) }.as_bool() && unsafe { IsIconic(fence.hwnd) }.as_bool() {
+                    let _ = unsafe { ShowWindow(fence.hwnd, SW_SHOWNOACTIVATE) };
+                }
+            }
+        }
         let mut after = unsafe { GetWindow(desktop, GW_HWNDPREV) }.unwrap_or_default();
         // The return-to-desktop surface must stay below fences. Using it as
         // the insertion predecessor puts every fence behind its OLE target.
@@ -1103,11 +1115,9 @@ impl DesktopHost {
         // must never turn a background desktop into the exposed desktop.
         if self.desktop_exposed&&transient {
             if let Some(anchor)=anchor {
-                // During overlay dismissal the Shell transiently reorders its owner.
-                // Retain the existing band until an actual desktop/fence takes focus.
-                if foreground == anchor.hwnd {
-                    self.place_above_desktop(anchor.hwnd);
-                }
+                // The Shell can lower the desktop while a popup or taskbar
+                // surface has focus. Our independent windows must follow it.
+                self.place_above_desktop(anchor.hwnd);
                 return;
             }
         }
@@ -1161,8 +1171,7 @@ impl DesktopHost {
         self.place_fence_band(after);
     }
 
-    /// Owner activation and popup menus can reorder Progman's owned windows
-    /// without a foreground event from another application.
+    /// Shell and application windows can change order without taking focus.
     pub fn repair_layer(&mut self) {
         let anchor = self.desktop_anchor.filter(|value| value.valid())
             .or_else(DesktopAnchor::current);
