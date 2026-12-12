@@ -1,13 +1,13 @@
 //! Desktop fences (桌面格子).
 //!
 //! Runs as a single-instance desktop component for each profile with a
-//! tray icon. Fences are top-level layered windows that track the Shell
-//! desktop's z-order. Organize mode hides Explorer's desktop icons through
-//! the Shell view only after a watchdog
+//! tray icon. Fences are layered children of the Shell desktop view. Organize
+//! mode hides Explorer's desktop icons through the Shell view after a watchdog
 //! process (`--desktop-guard`) confirmed it will restore them if the host
 //! process or its desktop thread exits unexpectedly.
 
 mod fence;
+mod layer;
 mod inventory;
 mod host;
 mod menu_worker;
@@ -151,11 +151,7 @@ const HOST_CLASS: &str = "ZSDesk.Native.DesktopHost";
 const DESKTOP_MAGIC: usize = 0x5A53_4443;
 const WM_COMMAND_REQUEST: u32 = protocol::Message::CommandRequest as u32;
 const WM_RENAME_REQUEST: u32 = protocol::Message::RenameRequest as u32;
-const WM_FOREGROUND: u32 = protocol::Message::Foreground as u32;
-const WM_REPAIR_LAYER: u32 = protocol::Message::RepairLayer as u32;
-const TIMER_RAISE: usize = protocol::HostTimer::Raise as usize;
-const TIMER_REPAIR_LAYER: usize = protocol::HostTimer::RepairLayer as usize;
-const TIMER_FOREGROUND: usize = protocol::HostTimer::Foreground as usize;
+const TIMER_DESKTOP_VIEW: usize = protocol::HostTimer::DesktopView as usize;
 const TIMER_CANCEL_INTERACTION:usize=protocol::FenceTimer::CancelInteraction as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,11 +169,6 @@ thread_local! {
     static LAST_CLICK: Cell<Option<DesktopClick>> = const { Cell::new(None) };
     /// Only explicit desktop-layer updates may change a fence's z-order.
     static ALLOW_Z: Cell<bool> = const { Cell::new(false) };
-    static LAYER_EVENTS: RefCell<std::collections::VecDeque<(u64, HWND, u32, u32)>> = const { RefCell::new(std::collections::VecDeque::new()) };
-    static NEXT_LAYER_EVENT: Cell<u64> = const { Cell::new(1) };
-    static RAISE_CANDIDATE: Cell<Option<(isize,std::time::Instant)>> = const { Cell::new(None) };
-    static LAYER_SETTLE_UNTIL: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
-    static LAYER_REPAIR_POSTED: Cell<bool> = const { Cell::new(false) };
     static MENU_WORKER: RefCell<Option<menu_worker::Worker>> = const { RefCell::new(None) };
     static DEFERRED_QUIT: Cell<bool> = const { Cell::new(false) };
     static SELECTION_INPUT_GENERATION:Cell<u64>=const{Cell::new(1)};
@@ -200,88 +191,29 @@ fn note_selection_input(hwnd:HWND,message:u32){
     }
 }
 
-fn queue_foreground(host: HWND, window: HWND) {
-    if !unsafe { IsWindow(Some(window)) }.as_bool() {request_layer_repair();return;}
-    let mut process = 0;
-    let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
-    let sequence = NEXT_LAYER_EVENT.with(|next| { let value=next.get(); next.set(value.wrapping_add(1)); value });
-    LAYER_EVENTS.with(|events| {
-        let mut events=events.borrow_mut();
-        if events.back().is_some_and(|event| event.1==window && event.2==process && event.3==thread) { return; }
-        if events.len()==32 { events.pop_front(); }
-        events.push_back((sequence,window,process,thread));
-    });
-    flush_foreground(host);
-}
-
-fn flush_foreground(host: HWND) {
-    let events:Vec<_>=LAYER_EVENTS.with(|events| events.borrow().iter().copied().collect());
-    if events.is_empty() { let _=unsafe { KillTimer(Some(host),TIMER_FOREGROUND) }; return; }
-    if with_host(|desktop| {
-        // Delayed WinEvents describe history. Reconcile the current foreground
-        // once instead of replaying stale screenshot/menu HWNDs in order.
-        desktop.repair_layer();
-    }).is_some() {
-        let last=events.last().unwrap().0;
-        LAYER_EVENTS.with(|queue| queue.borrow_mut().retain(|event|event.0>last));
-    }
-    if LAYER_EVENTS.with(|events|!events.borrow().is_empty()) { unsafe { SetTimer(Some(host),TIMER_FOREGROUND,30,None); } }
-    else { let _=unsafe { KillTimer(Some(host),TIMER_FOREGROUND) }; }
-}
-
 /// Reveal a pre-positioned fence without touching activation or z-order.
 pub(super) fn show_in_place(hwnd:HWND){
     let _=unsafe {SetWindowPos(hwnd,None,0,0,0,0,SWP_SHOWWINDOW|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_NOACTIVATE)};
 }
 pub(super) fn set_z(hwnd: HWND, after: HWND) {
-    if unsafe{GetWindow(hwnd,GW_HWNDPREV)}.ok()==Some(after){return;}
+    let Some(parent) = (unsafe { GetParent(hwnd) }).ok() else { return; };
+    if unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CHILD.0 == 0
+        || (after != HWND_TOP && unsafe { GetParent(after) }.ok() != Some(parent)) { return; }
+    if unsafe { GetWindow(hwnd, GW_HWNDPREV) }.unwrap_or_default() == after { return; }
     let previous = ALLOW_Z.with(|z| z.replace(true));
     let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER) };
     ALLOW_Z.with(|z| z.set(previous));
 }
 
-fn request_layer_repair() {
-    let host = HOST_HWND.with(Cell::get);
-    if host!=0 && !LAYER_REPAIR_POSTED.with(|pending|pending.replace(true)) {
-        if unsafe{PostMessageW(Some(HWND(host as *mut _)),WM_REPAIR_LAYER,WPARAM(0),LPARAM(0))}.is_err() {
-            LAYER_REPAIR_POSTED.with(|pending|pending.set(false));
-        }
+fn schedule_view_check(host: HWND) {
+    if !host.is_invalid() { unsafe { SetTimer(Some(host), TIMER_DESKTOP_VIEW, 250, None); } }
+}
+
+unsafe extern "system" fn desktop_view_event(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object == 0 && child == 0 && !hwnd.is_invalid() && class_name(hwnd) == "SHELLDLL_DefView" {
+        schedule_view_check(HWND(HOST_HWND.with(Cell::get) as *mut _));
     }
-}
-fn settle_layer(host:HWND){
-    LAYER_SETTLE_UNTIL.with(|until|until.set(Some(std::time::Instant::now()+std::time::Duration::from_millis(800))));
-    unsafe{SetTimer(Some(host),TIMER_REPAIR_LAYER,100,None);}
-}
-fn observe_desktop_foreground(host: HWND, window: HWND) {
-    let _ = unsafe { KillTimer(Some(host), TIMER_RAISE) };
-    let desktop = unsafe { GetForegroundWindow() } == window
-        && matches!(class_name(window).as_str(), "WorkerW" | "Progman");
-    RAISE_CANDIDATE.with(|candidate| candidate.set(desktop.then(|| (window.0 as isize, std::time::Instant::now()))));
-    if desktop { unsafe { SetTimer(Some(host), TIMER_RAISE, 180, None); } }
-}
-
-struct MenuLayerRepair;
-impl Drop for MenuLayerRepair { fn drop(&mut self) { request_layer_repair(); } }
-
-/// Foreground changes: "显示桌面" raises a WorkerW above every window, so fences
-/// follow the desktop window instead of staying pinned beneath it.
-unsafe extern "system" fn foreground_hook(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
-    let host = HOST_HWND.with(Cell::get);
-    let _ = unsafe { PostMessageW(Some(HWND(host as *mut _)), WM_FOREGROUND, WPARAM(0), LPARAM(hwnd.0 as isize)) };
-}
-unsafe extern "system" fn layer_window_hook(_:windows::Win32::UI::Accessibility::HWINEVENTHOOK,event:u32,hwnd:HWND,object:i32,child:i32,_:u32,_:u32){
-    if object!=0||child!=0||hwnd.0.is_null()||unsafe{GetAncestor(hwnd,GA_ROOT)}!=hwnd{return;}
-    if desktop_layer_class(&class_name(hwnd)){return;}
-    if !may_reveal_application(event) { request_layer_repair(); return; }
-    let host=HOST_HWND.with(Cell::get);if host!=0{let _=unsafe{PostMessageW(Some(HWND(host as*mut _)),WM_REPAIR_LAYER,WPARAM(event as usize),LPARAM(hwnd.0 as isize))};}
-}
-
-fn may_reveal_application(event:u32)->bool {
-    matches!(event,EVENT_OBJECT_SHOW|EVENT_SYSTEM_MINIMIZEEND|EVENT_OBJECT_UNCLOAKED)
-}
-
-fn desktop_layer_class(class:&str)->bool{
-    matches!(class,host::FENCE_CLASS|HOST_CLASS|return_to_desktop::DROP_CLASS)
 }
 
 /// Runs `f` on the host unless it is already borrowed by an outer call.
@@ -356,12 +288,10 @@ fn run_host(config_path: PathBuf, explorer_config: PathBuf, command: DesktopComm
     with_host(|h| h.start());
     let _clipboard=clipboard::Listener::new(hwnd).ok();
     with_host(|host|update_hook(host.config.settings.double_click_toggle,host.config.settings.organize));
-    let foreground = unsafe { windows::Win32::UI::Accessibility::SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None,
-        Some(foreground_hook), 0, 0, WINEVENT_OUTOFCONTEXT) };
-    let layer_hooks=[(EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE),(EVENT_OBJECT_REORDER,EVENT_OBJECT_REORDER),
-        (EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND),(EVENT_OBJECT_CLOAKED,EVENT_OBJECT_UNCLOAKED)]
-        .map(|(first,last)|unsafe{windows::Win32::UI::Accessibility::SetWinEventHook(first,last,None,Some(layer_window_hook),0,0,WINEVENT_OUTOFCONTEXT)});
-    observe_desktop_foreground(hwnd, unsafe { GetForegroundWindow() });
+    let view_hooks = [EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, EVENT_OBJECT_PARENTCHANGE].map(|event| unsafe {
+        windows::Win32::UI::Accessibility::SetWinEventHook(event, event, None, Some(desktop_view_event),
+            0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+    });
     execute(command);
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
@@ -370,11 +300,9 @@ fn run_host(config_path: PathBuf, explorer_config: PathBuf, command: DesktopComm
     }
     update_hook(false,false);
     external_drop::shutdown();
-    if !foreground.is_invalid() { let _ = unsafe { windows::Win32::UI::Accessibility::UnhookWinEvent(foreground) }; }
-    for hook in layer_hooks{if !hook.is_invalid(){let _=unsafe{windows::Win32::UI::Accessibility::UnhookWinEvent(hook)};}}
-    RAISE_CANDIDATE.with(|candidate|candidate.set(None));
-    LAYER_SETTLE_UNTIL.with(|until|until.set(None));
-    LAYER_REPAIR_POSTED.with(|pending|pending.set(false));
+    for hook in view_hooks {
+        if !hook.is_invalid() { let _ = unsafe { windows::Win32::UI::Accessibility::UnhookWinEvent(hook) }; }
+    }
     if let Some(mut host) = HOST.with(|h| h.borrow_mut().take()) { host.shutdown(); }
     let menu = MENU_WORKER.with(|worker| worker.borrow_mut().take());
     drop(menu);
@@ -504,30 +432,13 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             unsafe { SetTimer(Some(hwnd), TIMER_DESKTOP, 250, None); }
             return LRESULT(0);
         }
-        WM_TIMER if wp.0 == TIMER_RAISE => {
-            let window = unsafe { GetForegroundWindow() };
-            if let Some((expected, since)) = RAISE_CANDIDATE.with(Cell::get) {
-                if window.0 as isize == expected && (since.elapsed() < std::time::Duration::from_millis(180)
-                    || with_host(|host| host.raise_above(window)).is_none()) { return LRESULT(0); }
-            }
-            RAISE_CANDIDATE.with(|candidate| candidate.set(None));
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_RAISE) };
+        WM_TIMER if wp.0 == TIMER_DESKTOP_VIEW => {
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_DESKTOP_VIEW) };
+            if with_host(DesktopHost::bind_desktop_view).is_none() { schedule_view_check(hwnd); }
             return LRESULT(0);
         }
-        WM_TIMER if wp.0 == TIMER_FOREGROUND => { flush_foreground(hwnd); return LRESULT(0); }
         WM_CLIPBOARDUPDATE => { clipboard::refresh(hwnd);return LRESULT(0); }
         WM_TIMER if wp.0 == clipboard::TIMER => { clipboard::refresh(hwnd);return LRESULT(0); }
-        WM_REPAIR_LAYER | WM_TIMER if msg == WM_REPAIR_LAYER || wp.0 == TIMER_REPAIR_LAYER => {
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_REPAIR_LAYER) };
-            if msg==WM_REPAIR_LAYER && wp.0==0 { LAYER_REPAIR_POSTED.with(|pending|pending.set(false)); }
-            let event=msg==WM_REPAIR_LAYER&&wp.0!=0;
-            if event{settle_layer(hwnd);}
-            let busy=with_host(|h| if event&&may_reveal_application(wp.0 as u32){h.reconcile_layer_event(HWND(lp.0 as*mut _));}else{h.repair_layer();}).is_none();
-            let settling=LAYER_SETTLE_UNTIL.with(|until|until.get().is_some_and(|end|std::time::Instant::now()<end));
-            if busy||settling{unsafe{SetTimer(Some(hwnd),TIMER_REPAIR_LAYER,if busy{30}else{100},None);}}
-            else{LAYER_SETTLE_UNTIL.with(|until|until.set(None));}
-            return LRESULT(0);
-        }
         WM_TIMER => {
             let done = with_host(|h| {
                 if wp.0 == protocol::HostTimer::PaintIdle as usize {
@@ -562,13 +473,6 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             return LRESULT(0);
         }
-        WM_FOREGROUND => {
-            let window = HWND(lp.0 as *mut _);
-            queue_foreground(hwnd,window);
-            if unsafe{GetForegroundWindow()}==window { observe_desktop_foreground(hwnd,window); }
-            settle_layer(hwnd);
-            return LRESULT(0);
-        }
         crate::language::CHANGED=>{with_host(|host|host.render_all());return LRESULT(0);}
         WM_DISPLAYCHANGE => { outside_selection::cancel();with_host(|h| h.place_all()); return LRESULT(0); }
         WM_THEMECHANGED|WM_DWMCOMPOSITIONCHANGED|WM_SYSCOLORCHANGE => {
@@ -586,8 +490,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_DESTROY => {
             outside_selection::cancel();
             MENU_WORKER.with(|worker| { if let Some(worker)=worker.borrow().as_ref(){worker.stop();} });
-            LAYER_EVENTS.with(|events| events.borrow_mut().clear());
-            let _=unsafe { KillTimer(Some(hwnd),TIMER_FOREGROUND) };
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_DESKTOP_VIEW) };
             with_host(|h| h.shutdown());
             unsafe { PostQuitMessage(0); }
             return LRESULT(0);
@@ -610,6 +513,7 @@ fn fence_mouse_activation(event: u32) -> LRESULT {
 
 unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg==WM_NCDESTROY{
+        schedule_view_check(HWND(HOST_HWND.with(Cell::get) as *mut _));
         zsdesk_windows::shell::file_dialogs::release(hwnd);
         FENCE_PRESS.with(|map|map.borrow_mut().remove(&(hwnd.0 as isize)));
         PENDING_CANCEL.with(|map|map.borrow_mut().remove(&(hwnd.0 as isize)));
@@ -617,7 +521,6 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     if msg != 0 && msg == zsdesk_windows::shell::menu::failure_message() {
         let text = wide(&zsdesk_core::tr_format!("右键菜单加载失败（0x{:08X}），隐藏设置仍保留。" , wp.0 as u32));
         unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), windows::core::PCWSTR(zsdesk_core::i18n::wide("ZSDesk 桌面格子").as_ptr()), MB_OK | MB_ICONWARNING); }
-        request_layer_repair();
         return LRESULT(0);
     }
     if let Some(result) = forward_menu_message(msg, wp, lp) { return result; }
@@ -625,10 +528,8 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     if id == 0 { return unsafe { DefWindowProcW(hwnd, msg, wp, lp) }; }
     note_selection_input(hwnd,msg);
     if msg==zsdesk_windows::shell::file_transfer::result_message(){file_operation_finished(id,hwnd,wp.0 as u32,lp.0 as usize);return LRESULT(0);}
-    // A direct click still enables keyboard selection and shortcuts even when
-    // Windows skips mouse activation for a NOACTIVATE window.
-    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN) && unsafe { GetForegroundWindow() } != hwnd {
-        let _ = unsafe { SetForegroundWindow(hwnd) };
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN) {
+        layer::focus(hwnd);
     }
     match msg {
         WM_MOUSEMOVE => {
@@ -642,7 +543,6 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }) { run_after(a); }
             return LRESULT(0);
         }
-        WM_ACTIVATE | WM_SETFOCUS | WM_ENTERMENULOOP | WM_EXITMENULOOP => { request_layer_repair(); }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             note_fence_press(hwnd);
             let double=fence_double_click(hwnd,msg==WM_LBUTTONDBLCLK);
@@ -697,9 +597,7 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
         }
         WM_WINDOWPOSCHANGING if lp.0 != 0 => {
-            // Preserve the current desktop layer during hover resizing, drawing,
-            // and activation. HWND_BOTTOM would put a fence behind the WorkerW
-            // raised by Show Desktop, making it disappear as soon as it expands.
+            // Only the fence ordering code moves siblings within the desktop view.
             let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
             if !ALLOW_Z.with(Cell::get) {
                 pos.flags |= SWP_NOZORDER | SWP_NOOWNERZORDER;
@@ -708,7 +606,7 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_DPICHANGED => {
             with_host(|h| if let Some(i) = h.win_index(id) {
-                h.fences[i].dpi = (wp.0 & 0xFFFF) as u32;
+                h.fences[i].dpi = host::fence_dpi(hwnd);
                 if h.fences[i].interaction.is_none() { h.place_all(); } else { h.render(id); }
             });
             return LRESULT(0);
@@ -751,7 +649,6 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return fence_mouse_activation(((lp.0 as usize >> 16) & 0xffff) as u32),
-        WM_SYSCOMMAND if (wp.0 & 0xfff0) == SC_MINIMIZE as usize => return LRESULT(0),
         // Resizes happen inside host calls, so the shape is kept here, outside the host borrow.
         WM_SIZE => fence::shape_window(hwnd),
         _ => {}
@@ -933,14 +830,13 @@ fn queue_menu(mut request:menu_worker::Request){
     if matches!(request.target,menu_worker::Target::Background{..})&&request.mode==crate::context_menu_process::Mode::More{request.layout=with_host(|host|host.menu_layout(fence)).flatten();}else{request.layout=None;}
     let owner=HWND(request.owner as*mut _);
     let Some(host)=with_host(|host|{host.clear_other_menu_highlights(request.highlight);host.hwnd})else{return;};
-    let _=unsafe{SetForegroundWindow(owner)};
+    layer::focus(owner);
     request.foreground=unsafe{GetForegroundWindow()}.0 as isize;
     let result=MENU_WORKER.with(|worker|->anyhow::Result<()>{
         let mut worker=worker.borrow_mut();if worker.is_none(){*worker=Some(menu_worker::Worker::new(host)?);}
         let generation=worker.as_ref().unwrap().submit(request);with_host(|host|host.menu_started(fence,generation));Ok(())
     });
     if let Err(error)=result{with_host(|host|host.menu_cancelled());file_action_error(owner,&windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),error.to_string()));}
-    request_layer_repair();
 }
 
 fn menu_target_current(request:&menu_worker::Request)->bool{
@@ -1004,7 +900,6 @@ fn finish_menu_work(hwnd: HWND){
                     }
                 });
             }
-            let _layer=MenuLayerRepair;
             let owner=HWND(request.owner as*mut _);
             // Shell commands already ran against their captured PIDLs. Only
             // application actions require the current selection to still match.
@@ -1118,10 +1013,8 @@ fn folder_system_menu(fence:u64,point:POINT){
 /// Small ZSUI menus anchored under a title-bar button ("+", "⌄ N").
 fn tab_popup(fence: u64, point: POINT, spec: impl FnOnce(&DesktopHost) -> MenuSpec) {
     let _hold=FenceModal::begin(fence);
-    let _layer = MenuLayerRepair;
     let Some((hwnd, spec)) = with_host(|h| h.win_index(fence).map(|i| (h.fences[i].hwnd, spec(h)))).flatten() else { return };
-    let _ = unsafe { SetForegroundWindow(hwnd) };
-    request_layer_repair();
+    layer::focus(hwnd);
     if let Some(id) = popup(hwnd, &spec, point) {
         if let Some(a) = with_host(|h| h.menu_command(Some(fence), &id, point)) { run_after(a); }
     }
@@ -1200,7 +1093,7 @@ fn drag(fence: u64) {
     drop(surfaces);
     with_host(|h| h.end_internal_drag());
     if let Err(error) = result { file_action_error(owner, &error); }
-    with_host(|host| { host.sync_windows(); if returned { host.repair_layer(); } });
+    with_host(|host| { host.sync_windows(); if returned { host.order_fences(); } });
     refresh_fence(fence);
     finish_deferred_quit();
 }
@@ -1434,7 +1327,7 @@ pub fn update_hook(double_click: bool, organize:bool) {
 // remains in the asynchronously posted host message.
 fn desktop_click_root(point: POINT) -> Option<HWND> {
     let window = unsafe { WindowFromPoint(point) };
-    if window.0.is_null() { return None; }
+    if !matches!(class_name(window).as_str(), "SysListView32" | "SHELLDLL_DefView" | "WorkerW" | "Progman") { return None; }
     let root = unsafe { GetAncestor(window, GA_ROOT) };
     matches!(class_name(root).as_str(), "WorkerW" | "Progman").then_some(root)
 }
@@ -1466,7 +1359,7 @@ fn process_mouse_input(){
         // The foreground or a hover-expanded fence can move before the STA
         // drains this event. Never reinterpret such a press as a desktop gesture.
         if info.message==WM_LBUTTONDOWN {
-            let current=unsafe{GetAncestor(WindowFromPoint(info.point),GA_ROOT)}.0 as isize;
+            let current=layer::press_target(info.point).0 as isize;
             if info.press_root==0 || info.press_root!=current { reset_observed_gesture(); continue; }
         }
         let mut double=false;
@@ -1549,15 +1442,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn background_reorders_do_not_end_show_desktop() {
-        for event in [EVENT_OBJECT_REORDER,EVENT_OBJECT_HIDE,EVENT_OBJECT_CLOAKED,EVENT_SYSTEM_MINIMIZESTART] {
-            assert!(!may_reveal_application(event));
-        }
-        for event in [EVENT_OBJECT_SHOW,EVENT_OBJECT_UNCLOAKED,EVENT_SYSTEM_MINIMIZEEND] {
-            assert!(may_reveal_application(event));
-        }
-    }
     #[test]
     fn desktop_double_click_requires_two_clicks_on_the_same_desktop_root() {
         let first = DesktopClick { root: 1, time: 100, x: 500, y: 300 };

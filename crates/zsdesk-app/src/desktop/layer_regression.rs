@@ -1,111 +1,115 @@
-//! Reproduce screenshot/topmost-overlay transitions without using real hotkeys.
+//! Check native hit testing at the moment the desktop or a dialog changes order.
 use super::*;
 use anyhow::{Context,Result,ensure};
 use std::{ffi::c_void,thread,fs};
-use windows::{core::w,Win32::{Foundation::{HINSTANCE,LRESULT},System::{LibraryLoader::GetModuleHandleW,Ole::{OleInitialize,OleUninitialize}}}};
+use windows::{core::w,Win32::{Foundation::HINSTANCE,System::{LibraryLoader::GetModuleHandleW,Ole::{OleInitialize,OleUninitialize}}}};
+use super::super::layer;
 
 #[link(name="user32")]unsafe extern "system"{
     fn CreateDesktopW(name:*const u16,device:*const u16,mode:*const c_void,flags:u32,access:u32,attributes:*const c_void)->*mut c_void;
     fn SetThreadDesktop(desktop:*mut c_void)->i32;
     fn CloseDesktop(desktop:*mut c_void)->i32;
 }
-unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{unsafe{DefWindowProcW(hwnd,msg,wp,lp)}}
-struct Windows(Vec<HWND>);impl Drop for Windows{fn drop(&mut self){for hwnd in self.0.iter().rev(){let _=unsafe{DestroyWindow(*hwnd)};}}}
-fn show(class:PCWSTR,style:WINDOW_EX_STYLE,instance:HINSTANCE,windows:&mut Windows)->Result<HWND>{
-    let hwnd=unsafe{CreateWindowExW(style,class,w!("Layer regression"),WS_POPUP,20,20,400,300,None,None,Some(instance),None)}?;
-    windows.0.push(hwnd);let _=unsafe{ShowWindow(hwnd,SW_SHOWNOACTIVATE)};Ok(hwnd)
+
+struct Window(HWND);
+impl Drop for Window { fn drop(&mut self) { let _ = unsafe { DestroyWindow(self.0) }; } }
+fn app_window(instance: HINSTANCE, owner: Option<HWND>, rect: RECT) -> Result<Window> {
+    let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, w!("ZSDesk.Layer.Application"), None,
+        WS_POPUP, rect.left, rect.top, rect.right-rect.left, rect.bottom-rect.top,
+        owner, None, Some(instance), None) }?;
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    Ok(Window(hwnd))
 }
-fn exercise(root:&PathBuf)->Result<serde_json::Value>{
-    unsafe{OleInitialize(None)?;}
-    struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}let _apartment=Apartment;
-    let instance=HINSTANCE(unsafe{GetModuleHandleW(None)?}.0);let mut windows=Windows(Vec::new());
-    for class in [w!("WorkerW"),w!("SHELLDLL_DefView"),w!("ZSDesk.Layer.Normal"),w!("ZSDesk.Layer.Overlay")] {
-        unsafe{RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});}
-    }
+
+fn exercise(root: &Path) -> Result<serde_json::Value> {
+    unsafe { OleInitialize(None)?; }
+    struct Apartment;
+    impl Drop for Apartment { fn drop(&mut self) { unsafe { OleUninitialize(); } } }
+    let _apartment = Apartment;
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
+    let mut shell = layer::fixture::Desktop::new()?;
     let fence_class: Vec<u16> = FENCE_CLASS.encode_utf16().chain(Some(0)).collect();
-    unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(crate::desktop::fence_proc),
-        hInstance: instance, lpszClassName: PCWSTR(fence_class.as_ptr()), ..Default::default() }); }
-    let desktop=show(w!("WorkerW"),WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,instance,&mut windows)?;
-    let view=unsafe{CreateWindowExW(WINDOW_EX_STYLE::default(),w!("SHELLDLL_DefView"),w!("Owned desktop view"),WS_CHILD|WS_VISIBLE,0,0,400,300,Some(desktop),None,Some(instance),None)}?;
-    windows.0.push(view);
-    let first=show(w!("ZSDesk.Layer.Normal"),WS_EX_NOACTIVATE,instance,&mut windows)?;
-    let second=show(w!("ZSDesk.Layer.Normal"),WS_EX_NOACTIVATE,instance,&mut windows)?;
-    let mut config=DesktopConfig::default();config.settings.organize=false;config.settings.icons_hidden_by_zsdesk=false;config.settings.hide_tray=true;
-    config.fences.push(Fence::new(1, "Layer regression", FenceSource::Desktop, Placement::default()));
-    let mut host=DesktopHost::new(HWND::default(),root.join("profile/desktop-fences.json"),root.join("profile/explorer-session.json"),config,Gfx::new("Segoe UI")?);
-    host.create_window(1, false).map_err(anyhow::Error::msg)?;
-    let fence = host.fences[0].hwnd;
-    windows.0.push(fence);
-    ensure!(unsafe { GetWindow(fence, GW_OWNER) }.is_err(), "Explorer can still raise fences through window ownership");
-    ensure!(unsafe { GetWindowLongPtrW(fence, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0 != 0,
-        "Windows could choose the fence when an active dialog closes");
-    crate::desktop::set_z(desktop,HWND_BOTTOM);host.raise_above(desktop);host.lower_all(first);
-    ensure!(window_precedes(first,fence)&&window_precedes(second,fence),"fence did not remain below both normal applications");
-    // A retained desktop anchor can temporarily sit above normal windows while
-    // a screenshot/task-switch overlay owns the foreground. It is not a Show
-    // Desktop request and must not promote the fences into that gap.
-    crate::desktop::set_z(desktop,HWND_TOP);
-    ensure!(window_precedes(first, fence) && window_precedes(second, fence), "Shell reorder carried the fence over an application before repair");
-    let overlay=show(w!("ZSDesk.Layer.Overlay"),WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,instance,&mut windows)?;
-    host.lower_all(overlay);
-    ensure!(!host.desktop_exposed&&window_precedes(first,fence)&&window_precedes(second,fence),"topmost overlay promoted background fences");
-    ensure!(unsafe{GetWindowLongPtrW(fence,GWL_EXSTYLE)}as u32&WS_EX_TOPMOST.0==0,"fence entered the topmost band");
-    let _=unsafe{DestroyWindow(overlay)};
-    host.lower_all(HWND::default());host.lower_all(first);
-    ensure!(window_precedes(first,fence)&&window_precedes(second,fence),"overlay cancellation left fences covering an application");
-    // Explicit stable Show Desktop still works, including the subsequent
-    // activation of a fence and a transient topmost capture surface.
-    host.raise_above(desktop);ensure!(window_precedes(fence,desktop),"explicit desktop activation hid its fence");
-    host.lower_all(fence);ensure!(host.desktop_exposed&&window_precedes(fence,desktop),"fence activation lost exposed desktop layer");
-    let overlay=show(w!("ZSDesk.Layer.Overlay"),WS_EX_TOPMOST|WS_EX_NOACTIVATE,instance,&mut windows)?;
-    host.lower_all(overlay);ensure!(host.desktop_exposed&&window_precedes(overlay,fence)&&window_precedes(fence,desktop),"capture from exposed desktop changed the desktop band");
-    crate::desktop::set_z(desktop, HWND_BOTTOM);
-    host.lower_all(overlay);
-    ensure!(window_precedes(first, fence) && window_precedes(second, fence) && window_precedes(fence, desktop),
-        "restoring applications through a transient taskbar window left the fence raised");
-    host.lower_all(second);ensure!(!host.desktop_exposed&&window_precedes(first,fence)&&window_precedes(second,fence),"switching back to an application retained raised fences");
-    // A visible desktop-class window between applications that does not cover
-    // them (a leftover Show Desktop surface, a small Shell helper) is not the
-    // desktop on screen. Activating it, directly or as a retained anchor when
-    // the real desktop is clicked, must not show the fences over `first`.
-    let helper=show(w!("WorkerW"),WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,instance,&mut windows)?;
-    let _=unsafe{SetWindowPos(helper,None,30,30,120,40,SWP_NOZORDER|SWP_NOACTIVATE)};
-    crate::desktop::set_z(desktop,HWND_BOTTOM);crate::desktop::set_z(second,HWND_TOP);crate::desktop::set_z(helper,second);crate::desktop::set_z(first,helper);
-    ensure!(window_precedes(second,helper)&&window_precedes(helper,first)&&window_precedes(first,desktop),"helper fixture order");
-    host.raise_above(helper);
-    ensure!(!host.desktop_exposed&&window_precedes(first,fence)&&window_precedes(second,fence),"a non-covering desktop helper raised fences over an application");
-    host.raise_above(desktop);
-    ensure!(window_precedes(first,fence)&&window_precedes(second,fence)&&window_precedes(fence,desktop),"a retained non-covering anchor raised fences over an application");
-    // A full-size helper passes geometric coverage, but is still not the
-    // desktop. Esc/menu dismissal may leave such a WorkerW activated.
-    let _=unsafe{SetWindowPos(helper,None,20,20,400,300,SWP_NOZORDER|SWP_NOACTIVATE)};
-    crate::desktop::set_z(helper,HWND_TOP);
-    ensure!(host.covers_applications_below(helper),"full-size helper fixture must pass the former geometry check");
-    host.raise_above(helper);
-    ensure!(!host.desktop_exposed&&window_precedes(first,fence)&&window_precedes(second,fence),"full-size WorkerW helper was mistaken for exposed desktop");
-    // When Explorer reparents the desktop view, the old HWND remains valid
-    // and full-screen. It must no longer be eligible as a retained anchor.
-    crate::desktop::set_z(desktop,HWND_TOP);host.raise_above(desktop);
-    let old=host.desktop_anchor.context("old desktop anchor")?;
-    let _=unsafe{SetParent(view,Some(helper))}?;
-    ensure!(!old.valid(),"reparented desktop view retained its obsolete anchor");
-    crate::desktop::set_z(helper,HWND_BOTTOM);host.lower_all(HWND::default());
-    ensure!(window_precedes(first,fence)&&window_precedes(second,fence),"obsolete desktop anchor covered applications after cancellation");
-    let restored=show(w!("ZSDesk.Layer.Normal"),WS_EX_NOACTIVATE,instance,&mut windows)?;
-    crate::desktop::set_z(helper,HWND_TOP);host.raise_above(helper);crate::desktop::set_z(restored,fence);
-    host.reconcile_layer_event(restored);
-    ensure!(window_precedes(restored,fence)&&!host.desktop_exposed,"a shown application without foreground activation remained under fences");
-    let offscreen=show(w!("ZSDesk.Layer.Normal"),WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,instance,&mut windows)?;
-    unsafe{SetWindowPos(offscreen,None,-32000,-32000,20,20,SWP_NOZORDER|SWP_NOACTIVATE)?;}
-    ensure!(host.application_window(offscreen).is_none(),"off-screen helper defined the visible application band");
-    host.fences.clear();host.loader.shutdown();host.gfx.release_device_resources();
-    Ok(serde_json::json!({"topmost_overlay_cannot_raise_background_fences":true,"cancel_without_foreground_is_safe":true,
-        "all_normal_apps_remain_above_fences":true,"show_desktop_preserved":true,"capture_on_exposed_desktop_preserved":true,
-        "own_app_switch_restores_application_priority":true,"full_size_helper_rejected":true,"reparented_anchor_rejected":true,
-        "shown_application_reconciled_without_foreground":true,"offscreen_helpers_excluded":true,
-        "shell_reorder_keeps_fences_below_apps":true,"fences_excluded_from_focus_fallback":true,
-        "taskbar_transition_lowers_fences":true,
-        "specific_hotkey_not_required":true,"real_desktop_modified":false}))
+    unsafe {
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(crate::desktop::fence_proc), hInstance:instance,
+            lpszClassName: PCWSTR(fence_class.as_ptr()), ..Default::default() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(layer::fixture::procedure), hInstance:instance,
+            lpszClassName: w!("ZSDesk.Layer.Application"), ..Default::default() });
+    }
+    let mut config = DesktopConfig::default();
+    config.settings.organize = false;
+    config.settings.icons_hidden_by_zsdesk = false;
+    config.settings.hide_tray = true;
+    let mut group = Fence::new(1, "Group", FenceSource::Desktop,
+        Placement { x: 72, y: 64, width: 260, height: 180, ..Default::default() });
+    group.collapsed = true;
+    let initial = to_screen(&group.placement, true);
+    config.fences.push(group);
+    let mut host = DesktopHost::new(HWND::default(),root.join("profile/desktop-fences.json"),
+        root.join("profile/explorer-session.json"),config,Gfx::new("Segoe UI")?);
+    host.desktop_test_entries = Some(Vec::new());
+    host.bind_desktop_view();
+    let fence = host.fences[host.win_index(1).context("initial fence")?].hwnd;
+    let point = POINT { x: initial.left+40, y: initial.top+14 };
+    ensure!(unsafe { GetParent(fence) }? == shell.view && unsafe { GetAncestor(fence, GA_ROOT) } == shell.root,
+        "painted fence escaped the Shell subtree");
+    ensure!(host.fences[0].window_rect() == initial, "nonzero parent origin displaced the fence");
+    ensure!(layer::under_pointer(fence, point), "visible layered child did not receive hit testing");
+    let application = app_window(instance, None, initial)?;
+    let hit = || unsafe { WindowFromPoint(point) };
+    ensure!(hit() == application.0 && !layer::under_pointer(fence, point), "application did not cover the fence");
+
+    // Inspect the transition itself without pumping a single host event.
+    // Moving the desktop back must expose the app in the very first hit test.
+    unsafe { SetWindowPos(shell.root, Some(HWND_TOP), 0,0,0,0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?; }
+    ensure!(hit() == fence, "Show Desktop did not carry the interactive fence");
+    unsafe { SetWindowPos(shell.root, Some(HWND_BOTTOM), 0,0,0,0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?; }
+    ensure!(hit() == application.0, "fence covered the application before desktop event processing");
+    let about = app_window(instance, Some(application.0), initial)?;
+    ensure!(hit() == about.0, "owned dialog did not cover its application");
+    drop(about);
+    ensure!(hit() == application.0, "dialog dismissal exposed a fence");
+    let partial = RECT { left: initial.left + 100, ..initial };
+    let peer = app_window(instance, None, partial)?;
+    let covered = POINT { x: partial.left + 12, y: point.y };
+    let covered_hit = || unsafe { WindowFromPoint(covered) };
+    // Returning to another app, a topmost overlay, a minimized peer, or a
+    // still-visible strip of desktop must obey the same containment rule.
+    for _ in 0..8 {
+        unsafe { SetWindowPos(peer.0, Some(HWND_TOPMOST), 0,0,0,0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?; }
+        ensure!(covered_hit() == peer.0 && hit() == application.0, "topmost overlay exposed a covered fence");
+        let _ = unsafe { ShowWindow(peer.0, SW_HIDE) };
+        ensure!(covered_hit() == application.0, "overlay dismissal exposed a covered fence");
+        unsafe { SetWindowPos(peer.0, Some(HWND_NOTOPMOST), 0,0,0,0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)?; }
+        let _ = unsafe { ShowWindow(application.0, SW_SHOWMINNOACTIVE) };
+        ensure!(hit() == fence && covered_hit() == peer.0, "partly exposed desktop lost local occlusion");
+        let _ = unsafe { ShowWindow(application.0, SW_SHOWNOACTIVATE) };
+        ensure!(hit() == application.0, "application restore exposed the fence before any host event");
+    }
+    drop(peer);
+    host.peek(1, true);
+    ensure!(hit() == application.0 && host.fences[0].peek, "hover expansion escaped the desktop subtree");
+    host.peek_check_observed(1,point,false);
+    ensure!(!host.fences[0].peek, "covered fence retained a hover preview");
+    drop(application);
+    ensure!(hit() == fence && host.fences[0].window_rect() == initial, "fence hit position drifted after repaint");
+
+    host.toggle_hidden();
+    unsafe { DestroyWindow(shell.view)?; }
+    host.bind_desktop_view();
+    ensure!(!unsafe { IsWindow(Some(fence)) }.as_bool() && host.create_window(1,false).is_err(),
+        "fence survived its parent or fell back to a top-level popup");
+    shell.replace_view()?;
+    host.bind_desktop_view();
+    let rebuilt = &host.fences[host.win_index(1).context("rebuilt fence")?];
+    ensure!(unsafe { GetParent(rebuilt.hwnd) }? == shell.view && !unsafe { IsWindowVisible(rebuilt.hwnd) }.as_bool(),
+        "replacement view lost the saved hidden state");
+    host.toggle_hidden();
+    ensure!(hit() == host.fences[0].hwnd && host.fences[0].window_rect() == initial, "replacement view lost placement");
+    host.shutdown();
+    Ok(serde_json::json!({"child_of_desktop_view":true, "immediate_taskbar_restore":true,
+        "immediate_owned_dialog_close":true, "show_desktop_hit":true, "covered_hover_collapses":true,
+        "offset_parent_geometry":true, "shell_view_recreated":true, "hidden_state_preserved":true,
+        "partial_desktop_occlusion":true, "minimize_restore_and_overlay_cycles":8}))
 }
 
 #[test]

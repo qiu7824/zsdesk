@@ -12,10 +12,10 @@ use super::super::{HOST,HOST_HWND,MENU_WORKER,with_host,menu_worker,FenceDrop};
     fn CloseDesktop(desktop:*mut c_void)->i32;
 }
 struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}
-struct Fixture(HWND);impl Drop for Fixture{fn drop(&mut self){
+struct Fixture { hwnd: HWND, _desktop: super::super::layer::fixture::Desktop }impl Drop for Fixture{fn drop(&mut self){
     let worker=MENU_WORKER.with(|slot|slot.borrow_mut().take());drop(worker);
     if let Some(mut host)=HOST.with(|slot|slot.borrow_mut().take()){host.config.settings.icons_hidden_by_zsdesk=false;host.shutdown();}
-    HOST_HWND.with(|slot|slot.set(0));let _=unsafe{DestroyWindow(self.0)};
+    HOST_HWND.with(|slot|slot.set(0));let _=unsafe{DestroyWindow(self.hwnd)};
 }}
 fn pump(ms:u64){let deadline=Instant::now()+Duration::from_millis(ms);while Instant::now()<deadline{
     let mut message=MSG::default();for _ in 0..128{if !unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){break;}
@@ -29,7 +29,7 @@ fn setup(root:&Path)->Result<(Fixture,Vec<PathBuf>)>{
     unsafe{RegisterClassW(&WNDCLASSW{hInstance:instance,lpfnWndProc:Some(super::super::host_proc),lpszClassName:w!("ZSDesk.FenceLifecycle.Host"),..Default::default()});
         RegisterClassW(&WNDCLASSW{hInstance:instance,lpfnWndProc:Some(super::super::fence_proc),lpszClassName:w!("ZSDesk.Native.Fence"),..Default::default()});}
     let hwnd=unsafe{CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,w!("ZSDesk.FenceLifecycle.Host"),w!("Lifecycle fixture"),WS_POPUP,0,0,0,0,None,None,Some(instance),None)}?;
-    let owned=Fixture(hwnd);let mut config=DesktopConfig::default();config.settings.hide_tray=true;config.settings.double_click_toggle=false;config.next_id=4;
+    let owned = Fixture { hwnd, _desktop: super::super::layer::fixture::Desktop::new()? };let mut config=DesktopConfig::default();config.settings.hide_tray=true;config.settings.double_click_toggle=false;config.next_id=4;
     for id in 1..=3{
         let source=if id==3{FenceSource::Folder{root:mapped.clone()}}else{FenceSource::Desktop};
         let mut fence=Fence::new(id,format!("Fixture {id}"),source,Placement{x:60+(id as i32-1)*380,y:100,width:340,height:260,..Default::default()});

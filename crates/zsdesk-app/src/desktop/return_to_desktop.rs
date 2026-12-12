@@ -236,21 +236,21 @@ impl DesktopDropSurfaces {
         let mut surfaces=Self { windows:Vec::new(),completed:completed.clone() };
         let enabled=with_host(|host|host.config.settings.organize).unwrap_or(false);
         if !enabled { return surfaces; }
-        let Some(desktop)=desktop::desktop_defview().map(|view|unsafe { GetAncestor(view,GA_ROOT) }).filter(|root|!root.0.is_null()) else { return surfaces; };
+        let Some(view) = super::layer::view() else { return surfaces; };
         let class_name:Vec<u16>=DROP_CLASS.encode_utf16().chain(Some(0)).collect();let class=PCWSTR(class_name.as_ptr());
         let instance=unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(|value|windows::Win32::Foundation::HINSTANCE(value.0));
         unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc:Some(surface_proc),hInstance:instance.unwrap_or_default(),lpszClassName:class,..Default::default() }); }
         for monitor in host::monitors() {
             let rect=monitor.work;
-            let Ok(window)=(unsafe { CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,class,PCWSTR::null(),WS_POPUP,
-                rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,Some(desktop),None,instance,None) }) else { continue; };
+            let Ok(window) = super::layer::create_child(view, class, PCWSTR::null(),
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, rect, instance) else { continue; };
             let registration=unsafe { DropRegistration::register(window,handler.clone()) }.ok();
             if registration.is_none() { let _=unsafe { DestroyWindow(window) }; continue; }
             let _=unsafe { SetLayeredWindowAttributes(window,Default::default(),1,LWA_ALPHA) };
-            let above=unsafe { GetWindow(desktop,GW_HWNDPREV) }.unwrap_or(HWND_TOP);
-            let _=unsafe { SetWindowPos(window,Some(above),rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOACTIVATE|SWP_SHOWWINDOW) };
             surfaces.windows.push((window,registration));
         }
+        with_host(|host| host.order_fences());
+        for (window, _) in &surfaces.windows { super::show_in_place(*window); }
         surfaces
     }
     pub(super) fn completed(&self)->bool { *self.completed.borrow() }

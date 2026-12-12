@@ -10,11 +10,11 @@ use windows::Win32::System::Ole::{OleInitialize,OleUninitialize};
 }
 struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}
 struct OwnedWindow(HWND);impl Drop for OwnedWindow{fn drop(&mut self){let _=unsafe{DestroyWindow(self.0)};}}
-struct Fixture{desktop:HWND,host:HWND}
+struct Fixture{desktop:HWND,host:HWND,shell:layer::fixture::Desktop}
 impl Drop for Fixture{fn drop(&mut self){
     super::super::update_hook(false,false);
     if let Some(mut host)=HOST.with(|slot|slot.borrow_mut().take()){host.config.settings.icons_hidden_by_zsdesk=false;host.config.settings.organize=false;host.shutdown();}
-    HOST_HWND.with(|slot|slot.set(0));let _=unsafe{DestroyWindow(self.host)};let _=unsafe{DestroyWindow(self.desktop)};
+    HOST_HWND.with(|slot|slot.set(0));let _=unsafe{DestroyWindow(self.host)};
 }}
 unsafe extern "system" fn background_proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESULT{unsafe{DefWindowProcW(hwnd,message,wp,lp)}}
 fn setup(root:&Path)->Result<(Fixture,Vec<PathBuf>)>{
@@ -27,9 +27,10 @@ fn setup(root:&Path)->Result<(Fixture,Vec<PathBuf>)>{
         RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(background_proc),hInstance:instance,lpszClassName:w!("ZSDesk.OutsideNormalApplication"),..Default::default()});
         RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(super::super::host_proc),hInstance:instance,lpszClassName:w!("ZSDesk.OutsideSelectionHost"),..Default::default()});
         RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(super::super::fence_proc),hInstance:instance,lpszClassName:w!("ZSDesk.OutsideSelectionItem"),..Default::default()});}
-    let desktop=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,w!("WorkerW"),w!("Owned desktop"),WS_POPUP,-400,0,1600,1000,None,None,Some(instance),None)}?;
+    let shell = layer::fixture::Desktop::new()?;
+    let desktop = shell.root;
     let hwnd=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,w!("ZSDesk.OutsideSelectionHost"),PCWSTR::null(),WS_POPUP,0,0,0,0,None,None,Some(instance),None)}?;
-    let fixture=Fixture{desktop,host:hwnd};let _=unsafe{ShowWindow(desktop,SW_SHOWNOACTIVATE)};
+    let fixture=Fixture{desktop,host:hwnd,shell};
     let mut config=DesktopConfig::default();config.settings.organize=true;config.settings.icons_hidden_by_zsdesk=true;config.settings.hide_tray=true;config.settings.double_click_toggle=false;config.next_id=4;
     for id in 1..=3{
         let source=if id<3{FenceSource::Desktop}else{FenceSource::Folder{root:files.clone()}};
@@ -39,7 +40,9 @@ fn setup(root:&Path)->Result<(Fixture,Vec<PathBuf>)>{
     }
     let mut host=DesktopHost::new(hwnd,root.join("profile/desktop-fences.json"),root.join("profile/explorer-session.json"),config,zsdesk_windows::gfx::Gfx::new("Segoe UI")?);
     for id in 1..=3{
-        let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_LAYERED,w!("ZSDesk.OutsideSelectionItem"),PCWSTR::null(),WS_POPUP,100+(id as i32-1)*160,100,96,104,Some(desktop),None,Some(instance),None)}?;
+        let left = 100 + (id as i32 - 1) * 160;
+        let window = layer::create_child(fixture.shell.view, w!("ZSDesk.OutsideSelectionItem"), PCWSTR::null(),
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED, RECT { left, top:100, right:left+96, bottom:204 }, Some(instance))?;
         unsafe{SetWindowLongPtrW(window,GWLP_USERDATA,id as isize);}
         let mut state=super::super::fence::FenceWin::new(id);state.hwnd=window;state.standalone=id<3;
         state.entries=vec![entries.iter().find(|entry|entry.path.as_ref()==Some(&paths[id as usize-1])).unwrap().clone()];

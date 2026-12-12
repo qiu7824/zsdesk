@@ -39,7 +39,7 @@ pub fn shape_window(hwnd: HWND) {
     }
     let mut r = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut r) }.is_err(){return;}
-    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
+    let dpi = super::host::fence_dpi(hwnd);
     let diameter = scale(20, dpi);
     // The system owns the region after SetWindowRgn succeeds.
     let region = unsafe { CreateRoundRectRgn(0, 0, r.right - r.left + 1, r.bottom - r.top + 1, diameter, diameter) };
@@ -693,10 +693,9 @@ impl FenceWin {
         let screen = unsafe { GetDC(None) };
         let alpha = if self.ghost { 150 } else { 255 };
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let position = POINT { x: rect.left, y: rect.top };
         let size = SIZE { cx: w, cy: h };
         let origin = POINT::default();
-        let shown = unsafe { UpdateLayeredWindow(self.hwnd, Some(screen), Some(&position), Some(&size), Some(surface.dc), Some(&origin),
+        let shown = unsafe { UpdateLayeredWindow(self.hwnd, Some(screen), None, Some(&size), Some(surface.dc), Some(&origin),
             Default::default(), Some(&blend), ULW_ALPHA) };
         unsafe { ReleaseDC(None, screen); }
         shown.is_ok()

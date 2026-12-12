@@ -14,7 +14,7 @@ struct Observation{generation:u64,desktop:HWND,start:POINT,current:POINT,control
 #[derive(Clone)]
 struct Original{selection:HashSet<String>,focus:Option<String>,anchor:Option<String>}
 struct Gesture{generation:u64,desktop:HWND,start:POINT,control:bool,shift:bool,original:HashMap<u64,Original>,dragged:bool,overlay:Option<Overlay>}
-struct Overlay{desktop:HWND,segments:Vec<(HWND,Option<Surface>)>}
+struct Overlay{segments:Vec<(HWND,Option<Surface>)>}
 impl Drop for Overlay{fn drop(&mut self){for (window,_) in &self.segments{let _=unsafe{DestroyWindow(*window)};}}}
 thread_local!{
     static ENABLED:Cell<bool>=const{Cell::new(false)};
@@ -173,15 +173,10 @@ pub(super) fn dispatch(){
         // selecting an icon by clicking it does. The marquee never activates.
         if gesture.dragged&&desktop_foreground(gesture.desktop){
             let selected=with_host(|host|{
-                host.raise_above(gesture.desktop);
                 host.fences.iter().find(|window|window.standalone&&!window.selection.is_empty()).map(|window|window.hwnd)
             }).flatten();
             if let Some(window)=selected{
-                let _=unsafe{SetForegroundWindow(window)};
-                // A denied activation must not be followed by SetFocus, which
-                // can reorder an owned icon behind its desktop owner.
-                if unsafe{GetForegroundWindow()}==window{let _=unsafe{windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(window))};}
-                with_host(|host|host.repair_layer());
+                super::layer::focus(window);
             }
         }
     }else{GESTURE.with(|slot|*slot.borrow_mut()=Some(gesture));}
@@ -228,11 +223,14 @@ impl Overlay{
     fn new(desktop:HWND)->Option<Self>{
         let instance=HINSTANCE(unsafe{GetModuleHandleW(None)}.ok()?.0);
         unsafe{RegisterClassW(&WNDCLASSW{hInstance:instance,lpfnWndProc:Some(overlay_proc),lpszClassName:CLASS,..Default::default()});}
-        let mut overlay=Self{desktop,segments:Vec::new()};
+        let view = super::layer::view()?;
+        if unsafe { GetAncestor(view, GA_ROOT) } != desktop { return None; }
+        let mut overlay=Self{segments:Vec::new()};
         for _ in 0..4{
-            let hwnd=unsafe{CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,CLASS,PCWSTR::null(),WS_POPUP,0,0,1,1,Some(desktop),None,Some(instance),None)}.ok()?;
+            let hwnd = super::layer::create_child(view, CLASS, PCWSTR::null(),
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                RECT { left: 0, top: 0, right: 1, bottom: 1 }, Some(instance)).ok()?;
             overlay.segments.push((hwnd,None));
-            place_border(hwnd,desktop,false);
         }Some(overlay)
     }
     fn draw(&mut self,start:POINT,current:POINT){
@@ -248,20 +246,13 @@ impl Overlay{
                 canvas.fill(RectF::new(0.0,0.0,width as f32,height as f32),Color::rgba8(0,120,215,230));
             }).is_ok()).unwrap_or(false);
             if !drawn{continue;}
-            let screen=unsafe{GetDC(None)};let size=SIZE{cx:width,cy:height};let origin=POINT::default();let position=POINT{x,y};
+            let screen=unsafe{GetDC(None)};let size=SIZE{cx:width,cy:height};let origin=POINT::default();let rect=RECT { left:x, top:y, right:x+width, bottom:y+height };
             let blend=BLENDFUNCTION{BlendOp:AC_SRC_OVER as u8,BlendFlags:0,SourceConstantAlpha:255,AlphaFormat:AC_SRC_ALPHA as u8};
-            let _=unsafe{UpdateLayeredWindow(*window,Some(screen),Some(&position),Some(&size),Some(surface.dc),Some(&origin),Default::default(),Some(&blend),ULW_ALPHA)};
-            unsafe{ReleaseDC(None,screen);}place_border(*window,self.desktop,true);
+            let positioned=super::layer::move_child(*window,rect).is_ok();
+            let rendered=unsafe{UpdateLayeredWindow(*window,Some(screen),None,Some(&size),Some(surface.dc),Some(&origin),Default::default(),Some(&blend),ULW_ALPHA)};
+            unsafe { ReleaseDC(None, screen); }
+            if positioned && rendered.is_ok() { super::show_in_place(*window); }
         }
     }
 }
-fn place_border(window:HWND,desktop:HWND,show:bool){
-    let mut preceding=unsafe{GetWindow(desktop,GW_HWNDPREV)}.unwrap_or(HWND_TOP);
-    while !preceding.0.is_null()&&class_name(preceding)=="ZSDesk.DesktopSelection"{
-        preceding=unsafe{GetWindow(preceding,GW_HWNDPREV)}.unwrap_or(HWND_TOP);
-    }
-    let flags=SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE|if show{SWP_SHOWWINDOW}else{SET_WINDOW_POS_FLAGS(0)};
-    let _=unsafe{SetWindowPos(window,Some(preceding),0,0,0,0,flags)};
-}
-
 #[cfg(test)]#[path="outside_selection_tests.rs"]mod tests;

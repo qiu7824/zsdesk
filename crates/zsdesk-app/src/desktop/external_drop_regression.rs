@@ -21,11 +21,13 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
     unsafe{RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(super::super::host_proc),hInstance:instance,lpszClassName:windows::core::w!("ZSDesk.ExternalDrop.Fixture"),..Default::default()});
         RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(super::super::fence_proc),hInstance:instance,lpszClassName:windows::core::w!("ZSDesk.Native.Fence"),..Default::default()});}
     let hwnd=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,windows::core::w!("ZSDesk.ExternalDrop.Fixture"),None,WS_POPUP,0,0,1,1,None,None,Some(instance),None)}?;
+    let _desktop = super::super::layer::fixture::Desktop::new()?;
     let _fixture=Fixture(hwnd);
     let mut config=DesktopConfig::default();config.settings.organize=true;config.settings.icons_hidden_by_zsdesk=false;config.settings.hide_tray=true;
     let mut catch_all=Fence::new(1,"Collection",FenceSource::Desktop,Placement{x:10,y:10,width:200,height:180,..Default::default()});catch_all.catch_all=true;
     config.fences.push(catch_all);config.next_id=2;
     let mut host=host::DesktopHost::new(hwnd,root.join("profile/desktop-fences.json"),root.join("profile/explorer-session.json"),config,Gfx::new("Segoe UI")?);
+    host.desktop_test_grid = Some(desktop::DesktopIconGrid { flags:0, spacing:POINT { x:96, y:104 }, origin:POINT::default(), dpi:96 });
     host.desktop_test_entries=Some(Vec::new());host.sync_windows();host.refresh_desktop();
     HOST.with(|slot|*slot.borrow_mut()=Some(host));HOST_HWND.with(|slot|slot.set(hwnd.0 as isize));TEST_DESKTOP.with(|slot|*slot.borrow_mut()=Some(target.clone()));
     let drop=ExternalDrop{owner:hwnd,delegate:RefCell::new(None),on_desktop:std::cell::Cell::new(false)};

@@ -54,7 +54,7 @@ unsafe extern "system" fn callback(code:i32,wp:WPARAM,lp:LPARAM)->LRESULT{
         ROUTE.with(|slot|if let Some(shared)=slot.borrow().as_ref(){
             if shared.owner.load(Ordering::Relaxed)!=0&&!shared.stopping.load(Ordering::Relaxed)&&shared.interested(wp.0 as u32){
                 let press_root=if wp.0 as u32==WM_LBUTTONDOWN {
-                    unsafe{GetAncestor(WindowFromPoint(raw.pt),GA_ROOT)}.0 as isize
+                    super::layer::press_target(raw.pt).0 as isize
                 } else { 0 };
                 shared.push(Event{message:wp.0 as u32,point:raw.pt,time:raw.time,press_root,
                     control:unsafe{GetAsyncKeyState(VK_CONTROL.0 as i32)}<0,shift:unsafe{GetAsyncKeyState(VK_SHIFT.0 as i32)}<0});

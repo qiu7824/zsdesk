@@ -270,61 +270,16 @@ fn retain_decoded_icons(icons:&mut HashMap<IconKey,IconSlot>){
 #[derive(Clone)]
 pub struct Monitor { pub name: String, pub work: RECT, pub dpi: u32, pub primary: bool }
 
-#[derive(Clone, Copy)]
-struct DesktopAnchor { hwnd: HWND, process: u32, thread: u32 }
-impl DesktopAnchor {
-    fn current() -> Option<Self> {
-        let view = desktop::desktop_defview()?;
-        Self::capture(unsafe { GetAncestor(view, GA_ROOT) })
-    }
-    fn capture(hwnd: HWND) -> Option<Self> {
-        if !unsafe { IsWindow(Some(hwnd)) }.as_bool()
-            || !unsafe { IsWindowVisible(hwnd) }.as_bool()
-            || is_cloaked(hwnd)
-            || !matches!(super::class_name(hwnd).as_str(), "WorkerW" | "Progman") { return None; }
-        // WorkerW is also used by Shell helpers inside ordinary applications.
-        // Only the window currently hosting the desktop view is an anchor;
-        // its rectangle alone does not establish that it covers applications.
-        let view = desktop::desktop_defview()?;
-        if unsafe { GetAncestor(view, GA_ROOT) } != hwnd { return None; }
-        let mut process = 0;
-        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process)) };
-        let mut view_process = 0;
-        unsafe { GetWindowThreadProcessId(view, Some(&mut view_process)); }
-        (process != 0 && thread != 0 && process == view_process).then_some(Self { hwnd, process, thread })
-    }
-    fn valid(self) -> bool {
-        Self::capture(self.hwnd).is_some_and(|current| current.process == self.process && current.thread == self.thread)
+fn owns_fence(hwnd: HWND, id: u64) -> bool {
+    !hwnd.is_invalid() && unsafe {
+        GetWindowThreadProcessId(hwnd, None) == windows::Win32::System::Threading::GetCurrentThreadId()
+            && GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u64 == id
     }
 }
 
-fn window_precedes(upper: HWND, lower: HWND) -> bool {
-    let mut window = unsafe { GetWindow(lower, GW_HWNDPREV) }.unwrap_or_default();
-    let mut visited = HashSet::new();
-    while !window.0.is_null() && visited.insert(window.0 as usize) {
-        if window == upper { return true; }
-        window = unsafe { GetWindow(window, GW_HWNDPREV) }.unwrap_or_default();
-    }
-    false
-}
-
-fn virtual_screen()->RECT {
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_XVIRTUALSCREEN,SM_YVIRTUALSCREEN,SM_CXVIRTUALSCREEN,SM_CYVIRTUALSCREEN};
-    let (x,y)=unsafe{(GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN))};
-    RECT{left:x,top:y,right:x+unsafe{GetSystemMetrics(SM_CXVIRTUALSCREEN)},bottom:y+unsafe{GetSystemMetrics(SM_CYVIRTUALSCREEN)}}
-}
-fn intersect(a:RECT,b:RECT)->Option<RECT> {
-    let rect=RECT{left:a.left.max(b.left),top:a.top.max(b.top),right:a.right.min(b.right),bottom:a.bottom.min(b.bottom)};
-    (rect.right>rect.left&&rect.bottom>rect.top).then_some(rect)
-}
-fn contains(outer:RECT,inner:RECT)->bool {
-    outer.left<=inner.left&&outer.top<=inner.top&&outer.right>=inner.right&&outer.bottom>=inner.bottom
-}
-
-fn is_cloaked(hwnd:HWND)->bool {
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute,DWMWA_CLOAKED};
-    let mut cloaked=0u32;
-    unsafe{DwmGetWindowAttribute(hwnd,DWMWA_CLOAKED,(&mut cloaked as *mut u32).cast(),std::mem::size_of::<u32>()as u32)}.is_ok()&&cloaked!=0
+pub(super) fn fence_dpi(hwnd: HWND) -> u32 {
+    let monitor = unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_info(monitor).map_or_else(|| unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96), |m| m.dpi)
 }
 
 fn ordered_fences(fences: &[FenceWin], front: Option<u64>) -> impl Iterator<Item=&FenceWin> {
@@ -346,6 +301,7 @@ pub struct DesktopHost {
     inventory:super::inventory::Queue,
     desktop_inventory:super::inventory::Queue,
     #[cfg(test)] pub(super) desktop_test_entries:Option<Vec<ShellEntry>>,
+    #[cfg(test)] pub(super) desktop_test_grid: Option<desktop::DesktopIconGrid>,
     pub gfx: Gfx,
     icons: HashMap<IconKey, IconSlot>,
     icon_clock: u64,
@@ -353,8 +309,7 @@ pub struct DesktopHost {
     next_icon_request: u64,
     icon_content_active: bool,
     shutting_down: bool,
-    desktop_anchor: Option<DesktopAnchor>,
-    desktop_exposed: bool,
+    desktop_view: Option<HWND>,
     front_fence: Option<u64>,
     loader: IconLoader,
     desktop_notify: Option<ChangeNotify>,
@@ -394,8 +349,8 @@ impl DesktopHost {
             "icon_worker_tests::native_icon_worker_entry".into(),"--exact".into(),"--ignored".into(),"--nocapture".into()]).ok();
         let loader = IconLoader::spawn(hwnd, WM_ICON_READY);
         let taskbar_created = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
-        let mut host = Self { hwnd, config_path, explorer_config, config, fences: Vec::new(), desktop_entries: Vec::new(), inventory:Default::default(), desktop_inventory:Default::default(), #[cfg(test)]desktop_test_entries:None,gfx,
-            cut_paths:HashSet::new(),icons: HashMap::new(), icon_clock: 0,icon_batches:0,icon_repaint_requests:0, next_icon_request: 1, icon_content_active: false, shutting_down: false, desktop_anchor: None, desktop_exposed:false, front_fence:None,
+        let mut host = Self { hwnd, config_path, explorer_config, config, fences: Vec::new(), desktop_entries: Vec::new(), inventory:Default::default(), desktop_inventory:Default::default(), #[cfg(test)]desktop_test_entries:None, #[cfg(test)]desktop_test_grid:None,gfx,
+            cut_paths:HashSet::new(),icons: HashMap::new(), icon_clock: 0,icon_batches:0,icon_repaint_requests:0, next_icon_request: 1, icon_content_active: false, shutting_down: false, desktop_view: None, front_fence:None,
             loader, desktop_notify: None, guard: None, pending: Vec::new(), known: HashSet::new(),desktop_snapshot_initialized:false, menu_input_started:None,
             modal_holds:HashMap::new(),pending_menu:None,incoming_drag:None,drag_geometry:Vec::new(),drag_anchor:None,last_drop:None,last_drop_route:None,
             taskbar_created, palette: FencePalette::new(Mode::Dark, 55), drop_delegate: None, drop_data: None, internal_drag: None,internal_drag_data:None,drag_has_paths:false,drag_is_internal:false, tray: false,tray_version4:false,
@@ -409,6 +364,26 @@ impl DesktopHost {
 
     pub fn start(&mut self) {
         self.add_tray();
+        self.bind_desktop_view();
+    }
+
+    pub(super) fn bind_desktop_view(&mut self) {
+        if self.shutting_down { return; }
+        let Some(view) = super::layer::view() else {
+            self.desktop_view = None;
+            super::schedule_view_check(self.hwnd);
+            return;
+        };
+        if self.desktop_view == Some(view) {
+            if self.fences.iter().any(|f| !owns_fence(f.hwnd, f.id) || unsafe { GetParent(f.hwnd) }.ok() != Some(view)) {
+                self.sync_windows();
+                self.redistribute_desktop_entries();
+                self.render_all();
+            }
+            self.order_fences();
+            return;
+        }
+        self.desktop_view = Some(view);
         // A previous crash may have left icons hidden while organize mode is off.
         if self.config.settings.icons_hidden_by_zsdesk && !self.config.settings.organize {
             self.config.settings.icons_hidden_by_zsdesk = !desktop::set_icons_visible(true);
@@ -419,7 +394,7 @@ impl DesktopHost {
         }
         self.register_desktop_notify();
         self.initialize_contents();
-        self.repair_layer();
+        self.order_fences();
         self.render_all();
     }
 
@@ -445,7 +420,7 @@ impl DesktopHost {
             self.config.settings.icons_hidden_by_zsdesk = !desktop::set_icons_visible(true);
             self.save_now();
         }
-        for fence in &mut self.fences { fence.drop = None; fence.notify = None; if !fence.hwnd.0.is_null() { let _ = unsafe { DestroyWindow(fence.hwnd) }; } }
+        for fence in &mut self.fences { fence.drop = None; fence.notify = None; if owns_fence(fence.hwnd, fence.id) { let _ = unsafe { DestroyWindow(fence.hwnd) }; } }
         self.fences.clear();
         self.remove_tray();
         if !self.config.settings.icons_hidden_by_zsdesk {
@@ -533,18 +508,11 @@ impl DesktopHost {
 
     /// Rebind the tray and desktop layer after Explorer restarts.
     pub fn explorer_restarted(&mut self) {
-        self.desktop_anchor = None;
-        self.desktop_exposed = false;
+        self.desktop_view = None;
         self.tray = false;
-        self.tray_version4=false;
+        self.tray_version4 = false;
         self.add_tray();
-        if self.config.settings.organize { desktop::set_icons_visible(false); }
-        self.register_desktop_notify();
-        self.refresh_desktop();
-        self.sync_windows();
-        self.repair_layer();
-        for id in self.config.fences.iter().filter(|f| !f.is_desktop()).map(|f| f.id).collect::<Vec<_>>() { self.queue_inventory(Some(id)); }
-        self.render_all();
+        self.bind_desktop_view();
     }
 
     // ---- organize mode -----------------------------------------------------
@@ -745,7 +713,7 @@ impl DesktopHost {
         if self.config.fence(id).is_some_and(Fence::is_hidden_tab) { self.switch_tab(id); }
         if let Some(f) = self.fences.iter().find(|f| f.id == id) {
             super::show_in_place(f.hwnd);
-            let _ = unsafe { SetForegroundWindow(f.hwnd) };
+            super::layer::focus(f.hwnd);
         }
     }
 
@@ -753,16 +721,22 @@ impl DesktopHost {
 
     /// Creates missing fence windows and destroys windows of removed fences.
     pub fn sync_windows(&mut self) {
+        let Some(view) = super::layer::view() else {
+            super::schedule_view_check(self.hwnd);
+            return;
+        };
         let ids: HashSet<u64> = self.config.fences.iter().chain(self.config.released_items.iter().filter(|_| self.config.settings.organize)).map(|f| f.id).collect();
         self.fences.retain_mut(|w| {
-            let keep = ids.contains(&w.id) && unsafe { IsWindow(Some(w.hwnd)) }.as_bool();
-            if !keep { w.drop = None; w.notify = None; if !w.hwnd.0.is_null() { let _ = unsafe { DestroyWindow(w.hwnd) }; } }
+            let owned = owns_fence(w.hwnd, w.id);
+            let keep = owned && ids.contains(&w.id) && unsafe { GetParent(w.hwnd) }.ok() == Some(view);
+            if !keep { w.drop = None; w.notify = None; if owned { let _ = unsafe { DestroyWindow(w.hwnd) }; } }
             keep
         });
         let missing: Vec<u64> = ids.into_iter().filter(|id| !self.fences.iter().any(|w| w.id == *id)).collect();
         let mut failures=Vec::new();
         for id in missing { if let Err(error)=self.create_window(id,false) {failures.push((id,error));break;} }
         if !failures.is_empty() {
+            if super::layer::view() != Some(view) { super::schedule_view_check(self.hwnd); return; }
             // A failed custom window must never leave its desktop items
             // suppressed behind FWF_NOICONS. Native icons are the recovery
             // surface, and the saved grouping is retained in the stash.
@@ -792,8 +766,8 @@ impl DesktopHost {
                 self.fences[i].peek = false;
                 self.fences[i].raised_on_expand = false;
                 let (r,up)=screen_frame(&fence.placement,fence.collapsed,self.fences[i].standalone);self.fences[i].title_bottom=up;
-                let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
-                self.fences[i].dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
+                let _ = super::layer::move_child(hwnd, r);
+                self.fences[i].dpi = fence_dpi(hwnd);
                 self.render(id);
                 super::show_in_place(hwnd);
             } else if !visible && shown {
@@ -841,9 +815,9 @@ impl DesktopHost {
         let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == old;
         self.fences[fi].hover = FenceHit::None;
         self.fences[fi].drop_tab = None;
-        let _ = unsafe { SetWindowPos(new, None, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+        let _ = super::layer::move_child(new, rect);
         super::set_z(new, old);
-        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(new) }.max(96);
+        let dpi = fence_dpi(new);
         let tabs = self.tab_metas(to, dpi);
         {
             let win = &mut self.fences[ti];
@@ -923,7 +897,7 @@ impl DesktopHost {
             let win = &mut self.fences[i];
             win.peek = false;
             win.interaction = None;
-            let _ = unsafe { SetWindowPos(win.hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+            let _ = super::layer::move_child(win.hwnd, r);
         }
         self.apply_visibility();
         self.render_all();
@@ -947,7 +921,7 @@ impl DesktopHost {
             let hwnd = self.fences[i].hwnd;
             self.fences[i].peek = false;
                 self.fences[i].raised_on_expand = false;
-            let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+            let _ = super::layer::move_child(hwnd, r);
             if let Some(target) = target_hwnd { super::set_z(hwnd, target); }
         }
         self.apply_visibility();
@@ -999,12 +973,9 @@ impl DesktopHost {
         let class: Vec<u16> = FENCE_CLASS.encode_utf16().chain(Some(0)).collect();
         let title: Vec<u16> = fence.title.encode_utf16().chain(Some(0)).collect();
         let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok().map(|m| windows::Win32::Foundation::HINSTANCE(m.0));
-        // Explorer can raise Progman during a taskbar/menu transition. An
-        // owned popup must follow its owner, regardless of our z-order rules.
-        // NOACTIVATE also keeps a fence out of Windows' focus fallback when
-        // an application or dialog closes.
-        let hwnd = unsafe { CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP,
-            rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, None, None, instance, None) }.map_err(|error|error.to_string())?;
+        let view = super::layer::view().ok_or_else(|| zsdesk_core::i18n::text("系统桌面尚未就绪").to_string())?;
+        let hwnd = super::layer::create_child(view, PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()),
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, rect, instance).map_err(|error| error.to_string())?;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, id as isize); }
         let mut win = FenceWin::new(id);win.title_bottom=title_bottom;
         win.hwnd = hwnd;
@@ -1020,7 +991,7 @@ impl DesktopHost {
             }
         }
         super::fence::apply_glass(hwnd);
-        win.dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
+        win.dpi = fence_dpi(hwnd);
         // The suggested rectangle used the monitor DPI; recompute if the window got another one.
         let handler = std::rc::Rc::new(super::FenceDrop { fence: id });
         win.drop = unsafe { zsdesk_windows::ole::DropRegistration::register(hwnd, handler) }.ok();
@@ -1029,165 +1000,27 @@ impl DesktopHost {
             if let Some(index)=self.win_index(id) {let mut failed=self.fences.remove(index);failed.drop=None;failed.notify=None;}
             let _=unsafe{DestroyWindow(hwnd)};return Err(zsdesk_core::i18n::text("桌面图标绘制资源不足").into());
         }
-        self.repair_layer();
+        self.order_fences();
         if (!self.config.settings.hidden || self.config.is_released(id)) && !fence_hidden_tab(&self.config, id) { super::show_in_place(hwnd); }
         Ok(())
     }
 
-    /// Places every fence directly above `desktop` (the raised "显示桌面" WorkerW
-    /// or Progman), skipping topmost windows so fences never cover applications.
-    pub fn raise_above(&mut self, desktop: HWND) {
-        self.desktop_exposed=DesktopAnchor::capture(desktop).is_some();
-        self.place_above_desktop(desktop);
+    fn front_of_fences(&mut self, id: u64) {
+        self.front_fence = Some(id);
+        self.order_fences();
     }
 
-    fn place_above_desktop(&mut self, desktop: HWND) {
-        let Some(anchor) = DesktopAnchor::capture(desktop) else {
-            self.desktop_exposed=false;
-            self.desktop_anchor=DesktopAnchor::current();
-            self.place_below_applications(self.desktop_anchor);
-            return;
-        };
-        self.desktop_anchor = Some(anchor);
-        // A desktop-class window in the middle of the application band that
-        // leaves applications beneath it visible (a leftover Show Desktop
-        // surface, a small Shell helper) is not the desktop on screen. Fences
-        // above it would cover those applications.
-        if !self.covers_applications_below(anchor.hwnd) {
-            self.desktop_exposed = false;
-            self.place_below_applications(Some(anchor));
-            return;
-        }
-        let desktop = anchor.hwnd;
-        // Some Show Desktop implementations minimize even tool windows.
-        // Restore those that were visible before recalculating the band.
-        if self.desktop_exposed {
-            for fence in &self.fences {
-                if unsafe { IsWindowVisible(fence.hwnd) }.as_bool() && unsafe { IsIconic(fence.hwnd) }.as_bool() {
-                    let _ = unsafe { ShowWindow(fence.hwnd, SW_SHOWNOACTIVATE) };
-                }
-            }
-        }
-        let mut after = unsafe { GetWindow(desktop, GW_HWNDPREV) }.unwrap_or_default();
-        // The return-to-desktop surface must stay below fences. Using it as
-        // the insertion predecessor puts every fence behind its OLE target.
-        while !after.0.is_null() && (unsafe { GetWindowLongPtrW(after, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0 || self.fences.iter().any(|f|f.hwnd==after) || super::desktop_layer_class(&super::class_name(after))) {
-            after = unsafe { GetWindow(after, GW_HWNDPREV) }.unwrap_or_default();
-        }
-        let after = if after.0.is_null() { HWND_TOP } else { after };
-        self.place_fence_band(after);
-    }
-
-    // Promote an expanded fence only among desktop surfaces. A partially
-    // exposed desktop can receive hover input behind a normal application.
-    fn front_of_fences(&mut self, id:u64) {
-        self.front_fence=Some(id);
-        self.repair_layer();
-    }
-
-    fn place_fence_band(&self, after: HWND) {
-        // Keep one stable chain. Inserting every sibling after the same HWND
-        // reorders the entire group again on every repair, even at rest.
-        let mut predecessor = after;
+    /// Only change the order of siblings in the Shell desktop view. Windows
+    /// composites their parent with applications during taskbar transitions.
+    pub(super) fn order_fences(&self) {
+        let Some(view) = super::layer::view() else { return; };
+        let mut after = HWND_TOP;
         for fence in ordered_fences(&self.fences, self.front_fence) {
-            super::set_z(fence.hwnd, predecessor);
-            predecessor = fence.hwnd;
-        }
-    }
-
-    pub fn lower_all(&mut self, foreground: HWND) {
-        let anchor=self.desktop_anchor.filter(|anchor|anchor.valid())
-            .or_else(DesktopAnchor::current);
-        self.desktop_anchor=anchor;
-        let class=super::class_name(foreground);
-        // A click may activate a fence before the delayed Show Desktop timer
-        // fires. Use the desktop's actual position; it may be only partly exposed.
-        if self.fences.iter().any(|f|f.hwnd==foreground) {
-            if let Some(anchor)=anchor {
-                let pending=super::RAISE_CANDIDATE.with(|c|c.get().is_some_and(|(hwnd,_)|hwnd==anchor.hwnd.0 as isize));
-                if self.desktop_exposed || pending { self.raise_above(anchor.hwnd); return; }
+            if unsafe { GetParent(fence.hwnd) }.ok() == Some(view) {
+                super::set_z(fence.hwnd, after);
+                after = fence.hwnd;
             }
         }
-        let transient=foreground.0.is_null() || matches!(class.as_str(),"WorkerW"|"Progman"|"#32768")
-            || unsafe{GetWindowLongPtrW(foreground,GWL_EXSTYLE)}as u32 & WS_EX_TOPMOST.0!=0;
-        // Only a stable, explicit desktop activation grants the exposed layer.
-        // A screenshot/menu overlay may temporarily cover that desktop, but it
-        // must never turn a background desktop into the exposed desktop.
-        if self.desktop_exposed&&transient {
-            if let Some(anchor)=anchor {
-                // The Shell can lower the desktop while a popup or taskbar
-                // surface has focus. Our independent windows must follow it.
-                self.place_above_desktop(anchor.hwnd);
-                return;
-            }
-        }
-        self.desktop_exposed=false;
-        self.place_below_applications(anchor);
-    }
-
-    /// A visible, on-screen, non-topmost window of another application.
-    fn application_window(&self, window: HWND) -> Option<RECT> {
-        let mut rect=RECT::default();
-        if !unsafe{IsWindowVisible(window)}.as_bool() || unsafe{IsIconic(window)}.as_bool() { return None; }
-        let class=super::class_name(window);
-        (window!=self.hwnd && !self.fences.iter().any(|fence|fence.hwnd==window)
-            && !super::desktop_layer_class(&class)
-            && !matches!(class.as_str(),"WorkerW"|"Progman") && !is_cloaked(window)
-            && unsafe{GetWindowLongPtrW(window,GWL_EXSTYLE)}as u32 & WS_EX_TOPMOST.0==0
-            && unsafe{GetWindowRect(window,&mut rect)}.is_ok() && rect.right>rect.left && rect.bottom>rect.top
-            && intersect(rect,virtual_screen()).is_some()).then_some(rect)
-    }
-
-    /// Whether `desktop` hides every application window below it, so fences
-    /// placed directly above it cannot appear over an application.
-    fn covers_applications_below(&self, desktop: HWND) -> bool {
-        let mut cover=RECT::default();
-        if unsafe{GetWindowRect(desktop,&mut cover)}.is_err() { return false; }
-        let screen=virtual_screen();
-        let mut current=unsafe{GetWindow(desktop,GW_HWNDNEXT)}.unwrap_or_default();let mut seen=HashSet::new();
-        while !current.0.is_null()&&seen.len()<4096&&seen.insert(current.0 as usize) {
-            // Maximized frames extend past the monitor; only the visible part counts.
-            if let Some(rect)=self.application_window(current).and_then(|rect|intersect(rect,screen)) {
-                if !contains(cover,rect) { return false; }
-            }
-            current=unsafe{GetWindow(current,GW_HWNDNEXT)}.unwrap_or_default();
-        }
-        true
-    }
-
-    /// Follow the bottom of the whole normal application band, not the
-    /// current foreground HWND. HWND_NOTOPMOST inserts at the *front* of
-    /// that band and made fences cover applications after overlay dismissal.
-    fn place_below_applications(&mut self, anchor: Option<DesktopAnchor>) {
-        let mut after=None;let mut current=unsafe{GetTopWindow(None)}.unwrap_or_default();let mut seen=HashSet::new();
-        while !current.0.is_null()&&seen.len()<4096&&seen.insert(current.0 as usize) {
-            if self.application_window(current).is_some() {after=Some(current);}
-            current=unsafe{GetWindow(current,GW_HWNDNEXT)}.unwrap_or_default();
-        }
-        if after.is_none(){if let Some(anchor)=anchor{self.place_above_desktop(anchor.hwnd);return;}}
-        let after=after.unwrap_or(HWND_BOTTOM);
-        // Expanded fences can stay in front of their siblings but must follow
-        // the application band as soon as another window is restored.
-        self.place_fence_band(after);
-    }
-
-    /// Shell and application windows can change order without taking focus.
-    pub fn repair_layer(&mut self) {
-        let anchor = self.desktop_anchor.filter(|value| value.valid())
-            .or_else(DesktopAnchor::current);
-        let foreground = unsafe { GetForegroundWindow() };
-        self.desktop_anchor=anchor;
-        self.lower_all(foreground);
-    }
-
-    /// Showing/restoring a normal application does not always emit a new
-    /// foreground event, especially across virtual desktops and Shell popups.
-    pub(super) fn reconcile_layer_event(&mut self,window:HWND){
-        if self.application_window(window).is_some(){
-            self.desktop_exposed=false;
-            let anchor=self.desktop_anchor.filter(|anchor|anchor.valid()).or_else(DesktopAnchor::current);
-            self.desktop_anchor=anchor;self.place_below_applications(anchor);
-        }else{self.repair_layer();}
     }
 
     pub fn place_all(&mut self) {
@@ -1195,8 +1028,8 @@ impl DesktopHost {
             let id = self.fences[i].id;
             let Some(fence) = self.config.fence(id) else { continue };
             let (r,up)=screen_frame(&fence.placement,self.fences[i].collapsed(fence),self.fences[i].standalone);self.fences[i].title_bottom=up;
-            let _ = unsafe { SetWindowPos(self.fences[i].hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
-            self.fences[i].dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.fences[i].hwnd) }.max(96);
+            let _ = super::layer::move_child(self.fences[i].hwnd, r);
+            self.fences[i].dpi = fence_dpi(self.fences[i].hwnd);
         }
         self.render_all();
     }
@@ -1521,7 +1354,11 @@ impl DesktopHost {
         }).collect();
         let offsets:Vec<_>=keys.iter().enumerate().map(|(index,key)|self.drag_geometry.iter().find(|(name,_)|name==key)
             .map(|(_,bounds)|*bounds).unwrap_or(Bounds::new(-48+(index as i32%8)*96,-24+(index as i32/8)*104,width,height))).collect();
-        let native_grid=desktop::icon_grid(monitor.work).ok();
+        let read_grid = || desktop::icon_grid(monitor.work).ok();
+        #[cfg(test)]
+        let native_grid = self.desktop_test_grid.or_else(read_grid);
+        #[cfg(not(test))]
+        let native_grid = read_grid();
         let grid=match native_grid{
             Some(value) if value.flags&windows::Win32::UI::Shell::FWF_SNAPTOGRID.0 as u32==0=>None,
             Some(value)=>Some(super::drag_placement::Grid{
@@ -1598,7 +1435,7 @@ impl DesktopHost {
         }
         let _=unsafe{KillTimer(Some(self.hwnd),TIMER_SAVE)};
         if let Some(drop)=&mut self.last_drop{drop["status"]="saved".into();}
-        self.repair_layer();Ok(planned.len())
+        self.order_fences();Ok(planned.len())
     }
 
     fn load_folder_contents(&mut self,id:u64){
@@ -1768,7 +1605,8 @@ impl DesktopHost {
                 let target = if edges.is_move() { self.merge_target_at(id, screen) } else { None };
                 // Over another fence's title bar the fence follows the pointer freely.
                 let placed = if target.is_some() { moved } else { snap(moved, edges, &others, area, s(10), s(12)) };
-                let _ = unsafe { SetWindowPos(hwnd, None, placed.x, placed.y, placed.w, placed.h, SWP_NOZORDER | SWP_NOACTIVATE) };
+                let _ = super::layer::move_child(hwnd, RECT { left: placed.x, top: placed.y, right: placed.x + placed.w, bottom: placed.y + placed.h });
+                self.fences[index].dpi = fence_dpi(hwnd);
                 if !edges.is_move() { if let Some(f) = self.config.fence(id).cloned() { self.fences[index].clamp_scroll(&f); } }
                 if edges.is_move() { self.set_merge_target(id, target); }
                 self.render(id);
@@ -1840,7 +1678,10 @@ impl DesktopHost {
             None => {}
         }
         if fence.collapsed && !win.peek && !win.peek_blocked && self.config.settings.hover_expand {
-            self.peek(id, true);
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) }.is_ok() && super::layer::under_pointer(win.hwnd, cursor) {
+                self.peek(id, true);
+            }
             return After::Nothing;
         }
         let win = &mut self.fences[index];
@@ -1901,8 +1742,8 @@ impl DesktopHost {
         let (rect,up)=screen_frame(&fence.placement,!open,false);
         win.peek=open;win.title_bottom=up;
         let hwnd=win.hwnd;
-        let _=unsafe{SetWindowPos(hwnd,None,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOZORDER|SWP_NOACTIVATE)};
-        if open { self.front_of_fences(id); } else { self.repair_layer(); }
+        let _=super::layer::move_child(hwnd, rect);
+        if open { self.front_of_fences(id); } else { self.order_fences(); }
         // Poll instead of WM_MOUSELEAVE so menus and drags keep the fence open.
         if open { unsafe { SetTimer(Some(hwnd), TIMER_PEEK, 250, None); } } else { let _ = unsafe { KillTimer(Some(hwnd), TIMER_PEEK) }; }
         self.render(id);
@@ -1927,10 +1768,10 @@ impl DesktopHost {
         let Some(index)=self.win_index(id)else{return;};let win=&self.fences[index];
         if (!win.peek && !win.raised_on_expand)||self.interaction_holds_open(id)||win.interaction.is_some()||win.rename.is_some()||win.drop_hover.is_some()
             ||win.notice.as_ref().is_some_and(|(_,until)|Instant::now()<*until){return;}
-        let r=win.window_rect();let inside=cursor.x>=r.left&&cursor.x<r.right&&cursor.y>=r.top&&cursor.y<r.bottom;
+        let r=win.window_rect();let inside=cursor.x>=r.left&&cursor.x<r.right&&cursor.y>=r.top&&cursor.y<r.bottom && super::layer::under_pointer(win.hwnd,cursor);
         if !menu_open && win.raised_on_expand && !inside {
             self.fences[index].raised_on_expand=false;
-            self.repair_layer();
+            self.order_fences();
         } else if !menu_open && win.peek && (!inside||!self.config.settings.hover_expand) {
             self.peek(id,false);
         }
@@ -1994,7 +1835,6 @@ impl DesktopHost {
         let win = &mut self.fences[index];
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(win.hwnd)) };
         match hit {
             FenceHit::Title if double => { self.toggle_collapse(id); return After::Nothing; }
             FenceHit::Title => {
@@ -2286,12 +2126,12 @@ impl DesktopHost {
         let collapsed = fence.collapsed;
         if let Some(index) = self.win_index(id) {
             let (rect,up)=screen_frame(&placement,collapsed,false);self.fences[index].title_bottom=up;
-            let _=unsafe{SetWindowPos(self.fences[index].hwnd,None,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOZORDER|SWP_NOACTIVATE)};
+            let _=super::layer::move_child(self.fences[index].hwnd, rect);
         }
         if let Some(index) = self.win_index(id) {
             self.fences[index].raised_on_expand = !collapsed;
             let hwnd=self.fences[index].hwnd;
-            if collapsed { self.repair_layer(); } else {
+            if collapsed { self.order_fences(); } else {
                 self.front_of_fences(id);
                 unsafe { SetTimer(Some(hwnd), TIMER_PEEK, 250, None); }
             }
@@ -2344,13 +2184,11 @@ impl DesktopHost {
                 (r, name, fence.view == FenceView::Icons)
             }
         };
-        let mut origin = POINT { x: rect.x, y: rect.y };
-        let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(win.hwnd, &mut origin) };
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        let mut style = WS_POPUP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
-        if multiline { style = WS_POPUP | WS_BORDER | WINDOW_STYLE((ES_MULTILINE | ES_CENTER | ES_AUTOVSCROLL) as u32); }
+        let mut style = WS_CHILD | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+        if multiline { style = WS_CHILD | WS_BORDER | WINDOW_STYLE((ES_MULTILINE | ES_CENTER | ES_AUTOVSCROLL) as u32); }
         let Ok(edit) = (unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, windows::core::w!("EDIT"), PCWSTR(wide.as_ptr()), style,
-            origin.x, origin.y, rect.width, rect.height, Some(win.hwnd), None, None, None) }) else { return };
+            rect.x, rect.y, rect.width, rect.height, Some(win.hwnd), None, None, None) }) else { return };
         super::prepare_rename_edit(edit, win.hwnd, win.dpi);
         // Select the name without extension, like Explorer.
         let stem = match &target { RenameTarget::Item(_) if !text.starts_with('.') => text.rfind('.').unwrap_or(text.len()), _ => text.len() };
@@ -2745,7 +2583,7 @@ impl DesktopHost {
         }}
         self.render(id);
         let owner=self.fences[index].hwnd;
-        if rename&&paths.len()==1&&unsafe{IsWindowVisible(owner)}.as_bool()&&unsafe{GetForegroundWindow()}==owner{self.begin_rename(id,RenameTarget::Item(key));}
+        if rename&&paths.len()==1&&unsafe{IsWindowVisible(owner)}.as_bool()&&super::layer::has_focus(owner){self.begin_rename(id,RenameTarget::Item(key));}
     }
     pub(super) fn poll_completed_selection(&mut self,id:u64){
         let Some(index)=self.win_index(id)else{return;};let Some((paths,rename,until,input))=self.fences[index].pending_selection.clone()else{let _=unsafe{KillTimer(Some(self.fences[index].hwnd),TIMER_SELECTION)};return;};
@@ -3420,6 +3258,7 @@ mod desktop_publish_tests {
         let class:Vec<u16>=FENCE_CLASS.encode_utf16().chain(Some(0)).collect();
         unsafe{RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(super::super::fence_proc),hInstance:windows::Win32::Foundation::HINSTANCE(instance.0),lpszClassName:PCWSTR(class.as_ptr()),..Default::default()});}
         let hwnd=unsafe{CreateWindowExW(WS_EX_NOACTIVATE,windows::core::w!("STATIC"),PCWSTR::null(),WS_POPUP,0,0,1,1,None,None,None,None)}?;
+        let _desktop = super::super::layer::fixture::Desktop::new()?;
         let files=root.join("files");fs::create_dir_all(&files)?;
         let keys:Vec<String>=(0..3).map(|index|files.join(format!("fixture-{index}.txt")).to_string_lossy().into_owned()).collect();
         for key in &keys {fs::write(key,b"desktop-publish-fixture")?;}
@@ -3429,6 +3268,7 @@ mod desktop_publish_tests {
         let mut fixture=FixtureHost(DesktopHost::new(hwnd,root.join("profile/desktop-fences.json"),root.join("profile/explorer-session.json"),config,Gfx::new("Segoe UI")?));
         let host=&mut fixture.0;
         host.desktop_test_entries=Some(desktop::enumerate_folder(&files)?);
+        host.desktop_test_grid = Some(desktop::DesktopIconGrid { flags:0, spacing:POINT { x:96, y:104 }, origin:POINT::default(), dpi:96 });
         host.create_window(1,false).map_err(anyhow::Error::msg)?;host.refresh_desktop();
         ensure!(host.release_desktop_keys(&keys[..2],POINT{x:500,y:300}).map_err(anyhow::Error::msg)?==2,"two loose icons were not published");
         let ids:Vec<_>=host.config.released_items.iter().map(|item|item.id).collect();
@@ -3466,6 +3306,20 @@ mod desktop_publish_tests {
         let window=&host.fences[host.win_index(ids[0]).unwrap()];let mut screen=point;
         unsafe{windows::Win32::Graphics::Gdi::ClientToScreen(window.hwnd,&mut screen)}.ok()?;
         ensure!(host.drop_target_at(ids[0],screen).is_none(),"ordinary loose file accepted a fence-membership drop");
+        // The free-placement gestures preserve the pointer offset. With snap
+        // enabled check both the grid cell and its physical child-window position.
+        let target = POINT { x:900, y:600 };
+        let monitor = monitor_from_point(target);
+        host.desktop_test_grid = Some(desktop::DesktopIconGrid {
+            flags: windows::Win32::UI::Shell::FWF_SNAPTOGRID.0 as u32, spacing: POINT { x:96, y:104 }, dpi:96,
+            origin: POINT { x:monitor.work.left, y:monitor.work.top+scale(5,monitor.dpi) },
+        });
+        host.release_desktop_keys(&keys[..2],target).map_err(anyhow::Error::msg)?;
+        for id in &ids {
+            let placement = &host.config.fence(*id).unwrap().placement;
+            ensure!(placement.x.rem_euclid(96) == 0 && (placement.y-5).rem_euclid(104) == 0, "grid position mismatch");
+            ensure!(host.fences[host.win_index(*id).unwrap()].window_rect() == item_screen_rect(placement), "grid position was applied in the wrong coordinate system");
+        }
         let before=host.config.clone();let windows=host.fences.len();let blocker=root.join("not-a-directory");fs::write(&blocker,b"blocker")?;
         host.config_path=blocker.join("desktop-fences.json");
         ensure!(host.release_desktop_keys(&keys[2..],POINT{x:700,y:300}).is_err(),"failed save was reported as successful release");

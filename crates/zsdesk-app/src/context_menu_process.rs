@@ -813,12 +813,24 @@ impl Worker<'_>{
         })();result.map_err(|error|windows::core::Error::new(windows::core::HRESULT(0x80004004u32 as i32),error.to_string()))
     }
 }
+/// A desktop fence is a child of Explorer's view. Keep the temporary menu
+/// independent of the Shell desktop when the source has a foreign root.
+fn popup_owner(source: HWND) -> Option<HWND> {
+    let root = unsafe { GetAncestor(source, GA_ROOT) };
+    let (mut source_pid, mut root_pid) = (0, 0);
+    unsafe {
+        GetWindowThreadProcessId(source, Some(&mut source_pid));
+        GetWindowThreadProcessId(root, Some(&mut root_pid));
+    }
+    (source_pid != 0 && source_pid == root_pid).then_some(root)
+}
+
 pub(crate) fn foreground_is_menu_worker(worker:Option<u32>,owner:HWND)->bool{
     let Some(pid)=worker else{return false;};
     let foreground=unsafe{GetForegroundWindow()};
     let mut actual=0;
     unsafe{GetWindowThreadProcessId(foreground,Some(&mut actual));}
-    if actual!=pid || unsafe{GetWindow(foreground,GW_OWNER)}.ok()!=Some(unsafe{GetAncestor(owner,GA_ROOT)}){return false;}
+    if actual!=pid || unsafe{GetWindow(foreground,GW_OWNER)}.ok()!=popup_owner(owner){return false;}
     let mut class=[0u16;64];
     let count=unsafe{GetClassNameW(foreground,&mut class)}.max(0)as usize;
     class[..count].iter().copied().eq("ZSDesk.ExtensionMenu.Worker".encode_utf16())
@@ -971,9 +983,9 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     let watch=Box::new(Watch{#[cfg(test)]visual_step:std::cell::Cell::new(0),request:state.request.clone(),path:path.into(),status_event:events.status,cancel_event:events.cancel,dismiss_event:events.dismiss,
         worker_started,menu_open:std::cell::Cell::new(false),tracking_started:std::cell::Cell::new(0),#[cfg(test)]command:std::cell::Cell::new(None),
         #[cfg(test)]classic_loop:std::cell::Cell::new(false),#[cfg(test)]expanded_requested:std::cell::Cell::new(false),#[cfg(test)]classic_commands:std::cell::Cell::new(0),#[cfg(test)]menu:std::cell::Cell::new(HMENU::default())});
-    let owner=unsafe{GetAncestor(HWND(state.request.owner as*mut _),GA_ROOT)};
+    let owner=popup_owner(HWND(state.request.owner as*mut _));
     ensure!(owner_alive(&state.request),"菜单所属窗口已关闭");
-    let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,class,w!("ZSdesk"),WS_POPUP,0,0,0,0,Some(owner),None,Some(instance),Some((&*watch as*const Watch).cast()))}.context("create menu owner window")?;
+    let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,class,w!("ZSdesk"),WS_POPUP,0,0,0,0,owner,None,Some(instance),Some((&*watch as*const Watch).cast()))}.context("create menu owner window")?;
     struct Window(HWND);impl Drop for Window{fn drop(&mut self){let _=unsafe{DestroyWindow(self.0)};}}let owned_window=Window(window);
     state.status.window=window.0 as isize;unsafe{SetTimer(Some(window),1,15,None);}
     state.status.timing.worker_setup_microseconds=micros(setup.elapsed());
