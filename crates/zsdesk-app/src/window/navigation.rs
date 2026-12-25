@@ -1,5 +1,32 @@
 use super::*;
 
+pub(super) fn remember_closed(closed: &mut Vec<ExplorerTab>, tab: ExplorerTab) {
+    if closed.len() == 20 { closed.remove(0); }
+    closed.push(tab);
+}
+
+fn take_closed(closed: &mut Vec<ExplorerTab>, id: u64) -> Option<ExplorerTab> {
+    let index = closed.iter().rposition(|tab| tab.id == id)?;
+    Some(closed.remove(index))
+}
+
+#[test]
+fn restoring_a_specific_closed_tab_preserves_other_entries_and_history() {
+    let mut closed = Vec::new();
+    for id in 1..=40 {
+        let mut tab = ExplorerTab::new(id, ShellLocation::ThisPc);
+        tab.navigate(ShellLocation::Path(format!(r"C:\{id}\same").into()));
+        remember_closed(&mut closed, tab);
+        assert!(closed.len() <= 20);
+    }
+    assert!(take_closed(&mut closed, 20).is_none());
+    let mut tab = take_closed(&mut closed, 25).unwrap();
+    assert_eq!(tab.go_back(), Some(&ShellLocation::ThisPc));
+    assert!(take_closed(&mut closed, 25).is_none());
+    assert_eq!(closed.len(), 19);
+    assert_eq!(closed.pop().unwrap().id, 40);
+}
+
 fn folder_tab(tabs:&[ExplorerTab],active:usize,location:&ShellLocation)->Option<usize>{
     let same=|tab:&ExplorerTab|shell_registration::same_location(tab.current(),location);
     if tabs.get(active).is_some_and(same){Some(active)}else{tabs.iter().position(same)}
@@ -391,7 +418,8 @@ impl WindowState {
                 if let ShellLocation::Search { scope, .. } = &location {
                     let tab = self.pending.as_ref().map_or(self.session.active_tab().id, |request| request.tab.id);
                     let leaving = self.queued.as_ref().is_some_and(|request| request.tab.id == tab && !matches!(request.tab.current(), ShellLocation::Search { .. }));
-                    if !leaving {
+                    // A late Shell completion must not recreate a closed tab's draft.
+                    if !leaving && self.session.tabs.iter().any(|candidate| candidate.id == tab) {
                         let origin = self.session.tabs.iter().find(|candidate| candidate.id == tab)
                             .map(|candidate| candidate.current().clone()).filter(|current| !matches!(current, ShellLocation::Search { .. }))
                             .unwrap_or_else(|| scope.clone().map(ShellLocation::Path).unwrap_or(ShellLocation::ThisPc));
@@ -538,8 +566,8 @@ impl WindowState {
             [self.shown_tab,self.pending.as_ref().map(|r|r.tab.id),self.queued.as_ref().map(|r|r.tab.id)]) {
             let removed=self.session.tabs.remove(index);
             if index<self.session.active_tab{self.session.active_tab-=1;}
-            self.closed_tabs.push(removed);
-            if self.closed_tabs.len()>20{self.closed_tabs.remove(0);}
+            self.search_panel.tabs.remove(&removed.id);
+            remember_closed(&mut self.closed_tabs, removed);
         }
     }
     pub(super) unsafe fn new_tab(&mut self,location:ShellLocation) {
@@ -593,22 +621,29 @@ impl WindowState {
         unsafe {self.capture_active();}
         let active_id=self.session.active_tab().id;
         let removed=self.session.tabs.remove(index);
-        self.closed_tabs.push(removed.clone());
-        if self.closed_tabs.len()>20 {self.closed_tabs.remove(0);}
+        let removed_id=removed.id;
+        self.search_panel.tabs.remove(&removed_id);
+        remember_closed(&mut self.closed_tabs, removed);
         if self.session.tabs.is_empty() {
             let id=self.session.take_id();self.session.tabs.push(ExplorerTab::new(id,ShellLocation::ThisPc));
         }
         self.session.active_tab=self.session.tabs.iter().position(|t|t.id==active_id).unwrap_or(index.min(self.session.tabs.len()-1));
-        if self.queued.as_ref().map(|r|r.tab.id)==Some(removed.id) {self.queued=None;}
+        if self.queued.as_ref().map(|r|r.tab.id)==Some(removed_id) {self.queued=None;}
         unsafe {self.rebuild_tabs();}
-        if removed.id==active_id {unsafe {self.navigate_current();}}
+        if removed_id==active_id {unsafe {self.navigate_current();}}
         self.save();
     }
     pub(super) unsafe fn reopen_tab(&mut self) {
-        if let Some(mut tab)=self.closed_tabs.pop() {
+        if let Some(id)=self.closed_tabs.last().map(|tab| tab.id) {
+            unsafe { self.reopen_closed_tab(id); }
+        }
+    }
+    pub(super) unsafe fn reopen_closed_tab(&mut self, id:u64) {
+        if let Some(mut tab)=take_closed(&mut self.closed_tabs, id) {
             unsafe {self.capture_active();}
             tab.id=self.session.take_id();self.session.tabs.push(tab);self.session.active_tab=self.session.tabs.len()-1;
             unsafe {self.rebuild_tabs();self.navigate_current();}
+            self.save();
         }
     }
     pub(super) unsafe fn travel(&mut self,back:bool) {

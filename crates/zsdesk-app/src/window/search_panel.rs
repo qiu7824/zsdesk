@@ -139,7 +139,8 @@ impl WindowState {
     pub(super) fn paint_search_panel(&self, cv: &Canvas) {
         let layout = &self.layout.search_panel;
         if !self.search_panel.open || layout.card.is_empty() { return; }
-        let controls = self.search_controls();
+        let defaults = SearchControls::default();
+        let controls = self.search_panel.tabs.get(&self.session.active_tab().id).unwrap_or(&defaults);
         let mut fence = FencePalette::new(if self.dark { Mode::Dark } else { Mode::Light }, 100);
         if let Some(accent) = zsdesk_windows::theme::system_accent(self.dark) { fence = fence.with_accent(accent); }
         let text = color(fence.text);

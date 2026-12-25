@@ -122,6 +122,33 @@ pub struct ChromeInput<'a> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabSlot { pub index: usize, pub rect: Rect, pub close: Rect, pub show_close: bool }
 
+/// Tab positions during a drag, in physical pixels along the strip axis.
+#[derive(Clone, Copy, Debug)]
+pub struct TabDragPreview {
+    pub source: usize,
+    pub target: usize,
+    origin: i32,
+    pitch: i32,
+    delta: i32,
+    vertical: bool,
+}
+
+impl TabDragPreview {
+    pub fn offset(&self, slot: &TabSlot) -> (i32, i32) {
+        let r = slot.rect;
+        let position = if self.vertical { r.y } else { r.x };
+        let shift = if slot.index == self.source { self.delta } else {
+            // Each neighbour slides one slot as the dragged tab crosses it.
+            let direction = self.delta.signum();
+            let distance = (position - self.origin) * direction;
+            if distance <= 0 { 0 } else {
+                -direction * (self.delta.abs() - distance + self.pitch).clamp(0, self.pitch)
+            }
+        };
+        if self.vertical { (0, shift) } else { (shift, 0) }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchPanelHit {
     Category(u8), Scope, ToggleScope, Apps, Sort, Previous, Next, Clear, Close, Submit, IndexSettings, Retry,
@@ -702,6 +729,24 @@ impl ChromeLayout {
         self.tab_scroll_thumb=Rect::new(track.x,y,track.width,height);
     }
 
+    pub fn drag_preview(&self, source: usize, start: (i32,i32), point: (i32,i32)) -> Option<TabDragPreview> {
+        let vertical = self.vertical_tabs;
+        let axis = |r: Rect| if vertical { r.y } else { r.x };
+        let slot = self.tabs.iter().find(|t| t.index == source)?;
+        let origin = axis(slot.rect);
+        let distance = if vertical { point.1 - start.1 } else { point.0 - start.0 };
+        let delta = distance.clamp(axis(self.tabs.first()?.rect) - origin, axis(self.tabs.last()?.rect) - origin);
+        // Use the dragged centre, so gripping either end gives the same result.
+        let target = if vertical {
+            self.tab_drag_target(point.0, origin + delta + slot.rect.height / 2)
+        } else {
+            self.tab_drag_target(origin + delta + slot.rect.width / 2, point.1)
+        }?;
+        // Side tabs can have a DPI-scaled gap between their painted bounds.
+        let pitch = self.tabs.get(1).map_or(0, |t| axis(t.rect) - axis(self.tabs[0].rect));
+        Some(TabDragPreview { source, target, origin, pitch, delta, vertical })
+    }
+
     /// A drag may move along the tab axis, but must not reorder tabs while the
     /// pointer is in the address bar, folder tree or opposite edge of the window.
     pub fn tab_drag_target(&self, x: i32, y: i32) -> Option<usize> {
@@ -927,6 +972,32 @@ mod tests {
             else{assert!(l.browser.right()<=l.tab_panel.x);assert!(l.search.right()<=l.tab_panel.x);}
             assert!(l.browser.width>0&&l.new_tab.bottom()<=l.tab_panel.bottom());
         }}
+    }
+
+    #[test]
+    fn drag_preview_follows_the_grab_point_and_moves_neighbours_on_both_axes() {
+        use zsdesk_core::model::explorer::TabPlacement;
+        for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
+            for dpi in [96, 144, 192] {
+                let l = ChromeLayout::new(&ChromeInput { tab_placement:placement, ..input(scale(1300,dpi),4,1,dpi) });
+                let a = &l.tabs[1];
+                let b = &l.tabs[2];
+                let start = (a.rect.x + 5, a.rect.y + 5);
+                let dx = b.rect.x - a.rect.x;
+                let dy = b.rect.y - a.rect.y;
+                let partial = l.drag_preview(1, start, (start.0 + dx/4, start.1 + dy/4)).unwrap();
+                assert_eq!(partial.target, 1);
+                assert_eq!(partial.offset(a), (dx/4,dy/4));
+                let end = (start.0 + dx, start.1 + dy);
+                let preview = l.drag_preview(1, start, end).unwrap();
+                assert_eq!(preview.target, 2);
+                assert_eq!(preview.offset(a), (dx,dy));
+                assert_eq!(preview.offset(b), (-dx,-dy));
+                assert_eq!(preview.offset(&l.tabs[0]), (0,0));
+                assert_eq!(l.drag_preview(2, end, start).unwrap().target, 1);
+                assert!(l.drag_preview(1, start, (l.address.x+5,l.address.y+5)).is_none());
+            }
+        }
     }
 
     #[test]

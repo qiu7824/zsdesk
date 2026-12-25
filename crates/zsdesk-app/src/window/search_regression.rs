@@ -259,6 +259,18 @@ fn side_tabs(runner: &OwnedRunner, output: &Path) -> Result<Value> {
             "drag outside the {name} tab panel reordered tabs");
         send(runner.hwnd, WM_LBUTTONDOWN, 1, packed(from));
         send(runner.hwnd, WM_MOUSEMOVE, 1, packed(to));
+        {
+            let mut guard = runner.slot.borrow_mut();
+            let state = guard.as_mut().unwrap();
+            ensure!(state.tab_drag.is_some_and(|drag| drag.moved && drag.point.y == to.y), "missing drag preview");
+            state.paint();
+            ensure!(state.session.active_tab == selected, "preview mutated the tab order");
+        }
+        send(runner.hwnd, WM_CANCELMODE, 0, LPARAM(0));
+        ensure!(runner.slot.borrow().as_ref().unwrap().session.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() == original_ids,
+            "cancelled drag reordered tabs");
+        send(runner.hwnd, WM_LBUTTONDOWN, 1, packed(from));
+        send(runner.hwnd, WM_MOUSEMOVE, 1, packed(to));
         send(runner.hwnd, WM_LBUTTONUP, 0, packed(to));
         pump(30);
         let mut state = runner.slot.borrow_mut();
@@ -431,6 +443,27 @@ fn run(output: &Path) -> Result<Value> {
     let focus = address_focus(&runner)?;
     let submit = address_submit(&runner, output)?;
     let tabs = side_tabs(&runner, output)?;
+    {
+        let mut guard = runner.slot.borrow_mut();
+        let state = guard.as_mut().unwrap();
+        let active = state.session.active_tab;
+        for tab in &state.session.tabs {
+            state.search_panel.tabs.entry(tab.id).or_default().draft = Some("文".repeat(1024));
+        }
+        let kept = state.session.active_tab().id;
+        state.session.ui.confirm_close_tab = false;
+        unsafe { state.close_group(active, false); }
+        ensure!(state.search_panel.tabs.len() == 1 && state.search_panel.tabs.contains_key(&kept),
+            "closed tabs retained search state");
+        ensure!(state.closed_tabs.len() == 20, "closed history was not bounded during group close");
+        let latest = state.closed_tabs.last().unwrap().id;
+        let chosen = state.closed_tabs[3].id;
+        unsafe { state.reopen_closed_tab(chosen); }
+        ensure!(state.closed_tabs.len() == 19 && state.closed_tabs.last().unwrap().id == latest
+            && state.closed_tabs.iter().all(|t| t.id != chosen), "restored the wrong tab");
+        println!("Search drafts: 80 -> 1, restore history: 20 -> 19, latest preserved");
+    }
+    wait_navigation(&runner)?;
     let search = search_close_race(&runner)?;
     let tab_search = search_tab_state(&runner, output)?;
     drop(runner);

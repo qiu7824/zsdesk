@@ -27,6 +27,9 @@ const RESERVED: u32 = SYSTEM_START + 512;
 const NEW_COUNT: u32 = 512;
 const FULL_OFFSET: u32 = RESERVED + NEW_COUNT;
 const MORE: u32 = 31;
+// Internal to the drawn menu and its compact provider. Query on the owning
+// apartment without sending a speculative WM_INITMENUPOPUP to a Shell extension.
+pub(super) const PREPARE_MORE: u32 = WM_APP + 0x36a;
 const CHOOSE_APP: u32 = 32;
 const OPEN_WITH_FIRST: u32 = CHOOSE_APP + 1;
 struct AppGroup {
@@ -934,6 +937,12 @@ impl Compact {
     }
     fn message(&self, msg: u32, wp: WPARAM, lp: LPARAM) -> Result<LRESULT> {
         let popup = HMENU(wp.0 as *mut _);
+        if msg == PREPARE_MORE {
+            if !popup.is_invalid() && popup == self.full.get() && !self.loaded.get() {
+                self.full_context()?;
+            }
+            return Ok(LRESULT(0));
+        }
         let source_popup=match msg {
             WM_UNINITMENUPOPUP=>Some(wp.0),
             WM_MENUSELECT|WM_MENUCHAR=>Some(lp.0 as usize),

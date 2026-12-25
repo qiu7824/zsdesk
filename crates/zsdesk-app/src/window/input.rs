@@ -298,15 +298,10 @@ impl WindowState {
             let threshold = unsafe { GetSystemMetricsForDpi(if self.layout.vertical_tabs { SM_CYDRAG } else { SM_CXDRAG }, self.dpi) };
             if !drag.moved && (p.x-drag.start.x).abs().max((p.y-drag.start.y).abs()) > threshold { drag.moved = true; }
             if drag.moved {
-                let target = self.layout.tab_drag_target(p.x, p.y);
-                if let Some(target) = target.filter(|&t| t != drag.index && t < self.session.tabs.len()) {
-                    let tab = self.session.tabs.remove(drag.index);
-                    self.session.tabs.insert(target, tab);
-                    self.session.active_tab = target;
-                    drag.index = target;
-                    self.relayout();
-                    self.invalidate_rect(if self.layout.vertical_tabs { self.layout.tab_panel } else { self.layout.strip });
-                }
+                // Move only the painted tabs until drop. Cancelling capture
+                // must not reorder the model or persist a half-finished drag.
+                drag.point = p;
+                self.invalidate_rect(if self.layout.vertical_tabs { self.layout.tab_panel } else { self.layout.strip });
             }
             self.tab_drag = Some(drag);
             return;
@@ -339,7 +334,8 @@ impl WindowState {
             },
             Hit::Tab(i) => {
                 unsafe { self.select_tab(i); }
-                self.tab_drag = Some(TabDrag { index: self.session.active_tab, start: p, moved: false });
+                self.tab_drag = Some(TabDrag { index: self.session.active_tab, id: self.session.active_tab().id,
+                    start: p, point: p, moved: false });
                 unsafe { SetCapture(self.hwnd); }
             }
             Hit::PreviewSplitter => {
@@ -385,9 +381,19 @@ impl WindowState {
         if self.splitter_drag.take().is_some() { if had_capture { let _ = unsafe { ReleaseCapture() }; } self.save(); self.invalidate(); return; }
         if let Some(drag) = self.tab_drag.take() {
             if had_capture { let _ = unsafe { ReleaseCapture() }; }
-            if drag.moved && self.merge_dragged_tab(drag.index,p){return;}
-            if drag.moved && self.tab_dragged_out(p) { unsafe { self.tear_off_tab(drag.index); } return; }
-            if drag.moved { self.save(); }
+            if !drag.moved { return; }
+            self.invalidate_rect(if self.layout.vertical_tabs { self.layout.tab_panel } else { self.layout.strip });
+            if !had_capture || self.session.active_tab != drag.index || self.session.active_tab().id != drag.id { return; }
+            if self.merge_dragged_tab(drag.index,p){return;}
+            if self.tab_dragged_out(p) { unsafe { self.tear_off_tab(drag.index); } return; }
+            if let Some(target) = self.layout.drag_preview(drag.index, (drag.start.x,drag.start.y), (p.x,p.y))
+                .map(|preview| preview.target).filter(|&i| i != drag.index && i < self.session.tabs.len()) {
+                let tab = self.session.tabs.remove(drag.index);
+                self.session.tabs.insert(target, tab);
+                self.session.active_tab = target;
+                self.relayout();
+                self.save();
+            }
             return;
         }
         if had_capture { let _ = unsafe { ReleaseCapture() }; }
@@ -1451,9 +1457,27 @@ impl WindowState {
 
     unsafe fn tab_list_menu(&mut self) {
         let titles: Vec<String> = self.session.tabs.iter().map(|t|if t.locked{zsdesk_core::tr_format!("[锁定] {}", t.current().title())}else{t.current().title()}).collect();
-        let spec = menus::tab_list_menu(&titles, self.session.active_tab, !self.closed_tabs.is_empty());
+        let closed = self.closed_tabs.iter().rev().map(|tab| {
+            let location = tab.current();
+            let label = match location {
+                ShellLocation::Path(path) => {
+                    let title = location.title();
+                    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        Some(parent) => format!("{title}  —  {}", parent.display()),
+                        None => title,
+                    }
+                }
+                ShellLocation::Search { .. } => location.address(),
+                _ => location.title(),
+            };
+            (tab.id, label)
+        }).collect::<Vec<_>>();
+        let mut spec = menus::tab_list_menu(&titles, self.session.active_tab, &closed);
+        local_keys::update_menu(&mut spec, &self.session.ui.local_shortcuts);
         match popup(self.hwnd, &spec, Some(self.layout.tab_list)).as_deref() {
-            Some("restore") => unsafe { self.reopen_tab() },
+            Some(id) if id.starts_with("restore-") => {
+                if let Ok(id) = id["restore-".len()..].parse() { unsafe { self.reopen_closed_tab(id); } }
+            }
             Some(id) => if let Some(i) = id.strip_prefix("tab-").and_then(|n| n.parse().ok()) { unsafe { self.select_tab(i); } },
             None => {}
         }
@@ -1486,13 +1510,11 @@ impl WindowState {
         let closable:std::collections::HashSet<_>=self.session.closable_tab_group(index,right_only).into_iter().collect();
         if closable.is_empty() || !self.allow_close(close_prompt::Action::Tabs(closable.len())) { return; }
         unsafe { self.capture_active(); }
-        self.session.tabs.retain(|tab| {
-            let remove = closable.contains(&tab.id);
-            if remove { self.closed_tabs.push(tab.clone()); }
-            !remove
-        });
-        let excess = self.closed_tabs.len().saturating_sub(20);
-        self.closed_tabs.drain(..excess);
+        for tab in self.session.tabs.extract_if(.., |tab| closable.contains(&tab.id)) {
+            self.search_panel.tabs.remove(&tab.id);
+            super::navigation::remember_closed(&mut self.closed_tabs, tab);
+        }
+        self.search_panel.tabs.shrink_to_fit();
         self.session.active_tab = self.session.tabs.iter().position(|t| t.id == old)
             .unwrap_or_else(|| self.session.tabs.iter().position(|t| t.id == keep).unwrap());
         if self.queued.as_ref().is_some_and(|q| !self.session.tabs.iter().any(|t| t.id == q.tab.id)) { self.queued = None; }

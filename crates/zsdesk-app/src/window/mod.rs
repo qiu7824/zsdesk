@@ -551,7 +551,7 @@ pub(super) enum CrumbPart { Crumb(usize), Chevron(usize), Overflow }
 pub(super) struct CrumbSlot { pub part: CrumbPart, pub rect: LayoutRect }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct TabDrag { pub index: usize, pub start: POINT, pub moved: bool }
+pub(super) struct TabDrag { pub index: usize, pub id: u64, pub start: POINT, pub point: POINT, pub moved: bool }
 #[derive(Clone,Copy)]
 pub(super) struct BookmarkDrag { pub id:u64,pub start:POINT,pub point:POINT,pub moved:bool }
 
@@ -992,6 +992,10 @@ impl WindowState {
         // edit paints another theme-dependent layer over this explicit palette.
         for edit in [self.address_edit, self.search_edit] {
             let _=unsafe{windows::Win32::UI::Controls::SetWindowTheme(edit,windows::core::w!(""),windows::core::w!(""))};
+            if !address_input::set_glass_edit(edit, crate::edition::themed() && self.mica) {
+                // Unsupported child composition: keep the frame out of the inputs.
+                self.mica = false;
+            }
             let _=unsafe{InvalidateRect(Some(edit),None,true)};
         }
     }
@@ -2145,7 +2149,8 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         if msg == EM_SETSEL || (msg == WM_SETFOCUS && id!=ID_SEARCH) || msg == WM_LBUTTONUP
             || (id!=ID_ADDRESS && matches!(msg,WM_KILLFOCUS|WM_SETTEXT|WM_PASTE|WM_CUT|WM_CLEAR|WM_IME_ENDCOMPOSITION))
-            || (msg==WM_CHAR && wp.0>=32 && !edit_composing(hwnd))
+            || (msg==WM_CHAR && (wp.0>=32 || wp.0==8) && !edit_composing(hwnd))
+            || matches!(msg, WM_UNDO | EM_UNDO | EM_REPLACESEL | WM_LBUTTONDBLCLK)
             || (msg == WM_MOUSEMOVE && wp.0 & 1 != 0) || (msg == WM_KEYUP && unsafe { GetFocus() } == hwnd)
         {
             let result = unsafe { DefSubclassProc(hwnd, msg, wp, lp) };

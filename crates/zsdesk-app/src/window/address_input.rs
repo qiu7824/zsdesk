@@ -45,6 +45,28 @@ pub(super) fn handle(edit: HWND, message: u32, key: WPARAM) -> bool {
 }
 
 
+// EDIT also paints directly to its DC on keystrokes, selection and IME
+// updates. WM_PAINT alone cannot repair those pixels on an extended glass
+// frame. Give the control an opaque redirected surface only on glass.
+pub(super) fn set_glass_edit(edit: HWND, glass: bool) -> bool {
+    let style = unsafe { GetWindowLongPtrW(edit, GWL_EXSTYLE) };
+    let layered = WS_EX_LAYERED.0 as isize;
+    if !glass {
+        if style & layered != 0 {
+            unsafe { SetWindowLongPtrW(edit, GWL_EXSTYLE, style & !layered); }
+        }
+        return true;
+    }
+    if style & layered == 0 {
+        unsafe { SetWindowLongPtrW(edit, GWL_EXSTYLE, style | layered); }
+    }
+    if unsafe { SetLayeredWindowAttributes(edit, COLORREF(0), 255, LWA_ALPHA) }.is_ok() {
+        return true;
+    }
+    unsafe { SetWindowLongPtrW(edit, GWL_EXSTYLE, style & !layered); }
+    false
+}
+
 // A single-line EDIT can draw the selection with zero alpha inside an
 // extended DWM frame. Composite its native raster as an opaque field.
 // Preserve the control's scroll offset, selection, caret, IME and hit tests.
@@ -70,6 +92,8 @@ pub(super) fn paint_selection(edit: HWND, owner: HWND, msg: u32, wp: WPARAM) -> 
     unsafe {
         let brush=if focused{colors.focused}else{colors.normal};
         FillRect(dc,&bounds,HBRUSH(brush as *mut _));
+        SetTextColor(dc, COLORREF(colors.text));
+        SetBkColor(dc, COLORREF(if focused { colors.focus_background } else { colors.background }));
         DefSubclassProc(edit, WM_PRINTCLIENT, WPARAM(dc.0 as usize), LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize));
     }
     let length = unsafe { GetWindowTextLengthW(edit) };
@@ -123,17 +147,30 @@ fn selection_colors(background: u32) -> (u32, u32) {
         // Match the native EDIT colors used by 0.4.8, with opaque composition
         // so a glass frame never turns the selection transparent.
         use windows::Win32::Graphics::Gdi::{GetSysColor,COLOR_HIGHLIGHT,COLOR_HIGHLIGHTTEXT};
-        unsafe {(GetSysColor(COLOR_HIGHLIGHT),GetSysColor(COLOR_HIGHLIGHTTEXT))}
+        let (fill, ink) = unsafe {(GetSysColor(COLOR_HIGHLIGHT),GetSysColor(COLOR_HIGHLIGHTTEXT))};
+        readable_highlight(fill, ink)
     } else {
         (0xffcf91, 0x1c1710)
     }
+}
+
+fn readable_highlight(fill: u32, ink: u32) -> (u32, u32) {
+    let luma = |c: u32| {
+        let [r,g,b,_] = c.to_le_bytes();
+        (u32::from(r)*299 + u32::from(g)*587 + u32::from(b)*114) / 1000
+    };
+    if luma(fill).abs_diff(luma(ink)) < 100 || luma(fill) > 225 {
+        (0xb85c00, 0xffffff)
+    } else { (fill, ink) }
 }
 
 #[test]
 fn address_selection_uses_system_edit_highlight_and_retains_dark_palette() {
     use windows::Win32::Graphics::Gdi::{GetSysColor,COLOR_HIGHLIGHT,COLOR_HIGHLIGHTTEXT};
     for field in [0xffffff,0xfafafa] {
-        assert_eq!(selection_colors(field),unsafe{(GetSysColor(COLOR_HIGHLIGHT),GetSysColor(COLOR_HIGHLIGHTTEXT))});
+        assert_eq!(selection_colors(field),unsafe{readable_highlight(GetSysColor(COLOR_HIGHLIGHT),GetSysColor(COLOR_HIGHLIGHTTEXT))});
     }
     assert_eq!(selection_colors(0x202020),(0xffcf91,0x1c1710));
+    assert_eq!(readable_highlight(0xffffea, 0xffffff), (0xb85c00, 0xffffff));
+    assert_eq!(readable_highlight(0x404040, 0xffffff), (0x404040, 0xffffff));
 }

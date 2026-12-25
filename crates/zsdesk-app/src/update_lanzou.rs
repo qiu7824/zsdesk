@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) const MANIFEST: &str = "zsdesk-update.json";
 const API: &str = "https://apix.ilanzou.com/unproved";
 const PAGE_SIZE: usize = 60;
+const MAX_PAGES: usize = 8;
 
 fn encode(text: &str) -> String {
     let cipher = Aes128::new(b"lanZouY-disk-app".into());
@@ -58,12 +59,12 @@ pub(super) fn resolve(folder: &str, name: &str, mut post: impl FnMut(&str) -> Re
     if found.is_none() {
         let [entry] = files.as_slice() else { bail!("蓝奏更新文件缺失") };
         let folder_id = numeric_id(&entry["folderId"])?;
-        for page in 1..=4 {
+        for page in 1..=MAX_PAGES {
             let data = directory_request(format!("{API}/share/list?{fields}&folderId={folder_id}&offset={page}&limit={PAGE_SIZE}"), &mut post)?;
             let entries = data["list"].as_array().context("蓝奏目录列表无效")?;
             find_named(entries, name, &mut found)?;
             if entries.len() < PAGE_SIZE || data["total"].as_u64().is_some_and(|total|total<= (page*PAGE_SIZE) as u64) { break; }
-            ensure!(page < 4,"蓝奏更新目录超过容量限制");
+            ensure!(page < MAX_PAGES,"蓝奏更新目录超过容量限制");
         }
     }
     let id = found.context("蓝奏目录中没有此更新文件")?;

@@ -31,6 +31,7 @@ const TIMER:usize=0x5a53464c;
 const MAX_ITEMS:usize=16384;
 const MAX_LEVELS:usize=32;
 const HOVER_DELAY:Duration=Duration::from_millis(300);
+const MORE_PREPARE_DELAY:Duration=Duration::from_millis(90);
 const OPEN_WITH_HOVER_DELAY:Duration=Duration::from_millis(120);
 const AIM_DELAY:Duration=Duration::from_millis(450);
 // Independently measured Shell popup metrics. Generic application flyouts keep
@@ -97,8 +98,10 @@ impl Action{
     hidden:bool,variants:bool,
 }
 impl Item{fn cascade(&self)->bool{self.variants||!self.submenu.is_invalid()}fn selectable(&self)->bool{self.kind==RowKind::Item&&!self.hidden&&self.enabled}
-    fn opens_on_hover(&self)->bool{self.cascade()&&self.verb.as_deref()!=Some("zsdesk.more")}
+    fn more_page(&self)->bool{!self.submenu.is_invalid() && self.verb.as_deref()==Some("zsdesk.more")}
+    fn opens_on_hover(&self)->bool{self.cascade()&&!self.more_page()}
     fn hover_delay(&self)->Duration{
+        if self.more_page(){return MORE_PREPARE_DELAY;}
         if self.cascade()&&self.verb.as_deref().is_some_and(|v|v.eq_ignore_ascii_case("openas")){
             OPEN_WITH_HOVER_DELAY
         }else{HOVER_DELAY}
@@ -146,7 +149,9 @@ impl Provider{
         for index in 0..unsafe{GetMenuItemCount(Some(self.root))}.max(0){
             if unsafe{GetSubMenu(self.root,index)}==menu{
                 if let Ok((info,_))=read_raw(self.root,index as u32){
-                    if super::canonical_verb(&self.context,info.wID).is_some_and(|v|v.eq_ignore_ascii_case("newfolder")){return true;}
+                    if let Some(verb)=super::canonical_verb(&self.context,info.wID) {
+                        return verb.eq_ignore_ascii_case("newfolder");
+                    }
                 }
             }
         }
@@ -158,7 +163,8 @@ impl Provider{
         if let Ok(handler)=self.context.cast::<IContextMenu3>(){let mut value=LRESULT(0);return unsafe{handler.HandleMenuMsg2(message,wp,lp,Some(&mut value))}.ok().map(|_|value);}
         if let Ok(handler)=self.context.cast::<IContextMenu2>(){return unsafe{handler.HandleMenuMsg(message,wp,lp)}.ok().map(|_|LRESULT(0));}None
     }
-    fn filter(&self,menu:HMENU){if !self.filter{return;}
+    fn filter(&self,menu:HMENU){if !self.filter || (self.options.hidden_verbs.is_empty() && self.options.shown_verbs.is_empty()
+            && self.options.show_seven_zip && self.options.show_wps) {return;}
         if menu==self.root{super::filter_native_menu(menu,&self.context,&self.options);}
         else if let Some(path)=super::menu_catalog::popup_path(self.root,menu,&self.context){super::filter_native_menu_at(menu,&self.context,&self.options,&path,false);}}
     fn initialize(&self,menu:HMENU,index:u32){self.message(WM_INITMENUPOPUP,WPARAM(menu.0 as usize),LPARAM(index as isize));self.filter(menu);}
@@ -519,6 +525,15 @@ impl Tooltip{
 impl Drop for Tooltip{fn drop(&mut self){self.hide();let _=unsafe{DestroyWindow(self.hwnd)};}}
 struct Session{provider:Provider,owner:HWND,anchor:POINT,levels:Vec<Level>,entered:bool,revision:u64,tooltip:Option<Tooltip>,tip_target:Option<(usize,usize,Instant)>,tip_shown:bool,capture_snapshot:bool}
 impl Session{
+    fn prepare_more(&self, depth: usize, row: usize) {
+        if depth != 0 { return; }
+        let item = &self.levels[depth].items[row];
+        if item.more_page() && item.selectable()
+            && unsafe { GetSubMenu(self.provider.root, item.position as i32) } == item.submenu {
+            self.provider.message(super::super::compact_commands::PREPARE_MORE,
+                WPARAM(item.submenu.0 as usize), LPARAM(0));
+        }
+    }
     fn hide_tooltip(&mut self){if let Some(tip)=&mut self.tooltip{tip.hide();}self.tip_target=None;self.tip_shown=false;}
     fn schedule_tooltip(&mut self,target:Option<(usize,usize)>){
         if self.tip_target.as_ref().map(|(depth,row,_)|(*depth,*row))==target{return;}
@@ -624,6 +639,13 @@ impl Session{
             // page retains its provider lifetime on the unused, hidden window.
             std::mem::swap(&mut self.levels[depth].hwnd,&mut child.hwnd);
             self.levels[depth].suspended=true;
+            // The replaced page can no longer be revealed by Esc or Back.
+            // Keep the HMENU alive for dispatch, but drop its raster resources.
+            self.levels[depth].surface = None;
+            for item in &mut self.levels[depth].items {
+                item.image = None;
+                item.wic = None;
+            }
         }
         self.levels[depth].open_child=Some(row);self.levels.push(child);
         if CANCEL.with(Cell::get)||!unsafe{IsWindow(Some(self.owner))}.as_bool(){return Ok(Step::Dismiss);}
@@ -761,7 +783,8 @@ pub(super) fn track_initialized(owner:HWND,menu:HMENU,point:POINT,context:&ICont
                 armed=true;pending=None;session.hide_tooltip();
                 match hit(&session.levels,pointer){None=>Step::Dismiss,Some((depth,Some(row))) if matches!(message.message,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_LBUTTONDBLCLK|WM_RBUTTONDBLCLK)=>{
                     session.highlight(depth,Some(row),true,&gfx,&colors)?;if session.levels[depth].highlight==Some(row){session.levels[depth].pressed=Some(row);session.present(depth,&gfx,&colors)?;
-                        if session.levels[depth].items[row].opens_on_hover(){session.activate(depth,row,&gfx,&colors,false)?}else{Step::Continue}}else{Step::Continue}},_=>Step::Continue}
+                        if session.levels[depth].items[row].opens_on_hover(){session.activate(depth,row,&gfx,&colors,false)?}
+                        else{session.prepare_more(depth,row);Step::Continue}}else{Step::Continue}},_=>Step::Continue}
             },
             WM_LBUTTONUP|WM_RBUTTONUP=>match hit(&session.levels,pointer){Some((depth,Some(row))) if armed&&session.levels[depth].pressed==Some(row)&&!session.levels[depth].items[row].opens_on_hover()=>session.activate(depth,row,&gfx,&colors,false)?,
                 Some((depth,_))=>{session.levels[depth].pressed=None;session.present(depth,&gfx,&colors)?;Step::Continue},_=>Step::Continue},
@@ -787,7 +810,8 @@ pub(super) fn track_initialized(owner:HWND,menu:HMENU,point:POINT,context:&ICont
                         // query can race queued input or another desktop.
                         if hit(&session.levels,previous).is_some_and(|(at,hit)|at==depth&&hit==Some(row)){
                             session.highlight(depth,Some(row),true,&gfx,&colors)?;session.close_from(depth+1);
-                            if session.levels[depth].items[row].opens_on_hover(){session.activate(depth,row,&gfx,&colors,false)?}else{session.present(depth,&gfx,&colors)?;Step::Continue}
+                            if session.levels[depth].items[row].opens_on_hover(){session.activate(depth,row,&gfx,&colors,false)?}
+                            else{session.prepare_more(depth,row);session.present(depth,&gfx,&colors)?;Step::Continue}
                         }else{Step::Continue}
                     }else{Step::Continue}}else{Step::Continue}
                     }else{Step::Continue}
@@ -1005,6 +1029,10 @@ pub(super) fn track_initialized(owner:HWND,menu:HMENU,point:POINT,context:&ICont
         assert_eq!(cascade.hover_delay(),Duration::from_millis(120));
         cascade.verb=Some("newfolder".into());
         assert_eq!(cascade.hover_delay(),Duration::from_millis(300));
+        cascade.verb=Some("zsdesk.more".into());
+        cascade.submenu=HMENU(1usize as *mut _);
+        assert!(!cascade.opens_on_hover());
+        assert!(cascade.hover_delay() < OPEN_WITH_HOVER_DELAY);
         assert_eq!(next_in_order(&[80,41,90],Some(80),1),Some(41));
         let work=Bounds::new(0,0,1920,1080);let parent=Bounds::new(100,100,400,600);
         assert_eq!(place_shell_submenu(parent,160,250,400,work,Metrics::new(96)),(392,156));

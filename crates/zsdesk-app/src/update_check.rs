@@ -260,6 +260,26 @@ pub(crate) fn start_daily(profile:&Path,window:HWND){
         assert!(lanzou::resolve("https://www.ilanzou.com.evil.invalid/s/demo",lanzou::MANIFEST,|_|panic!()).is_err());
         assert!(lanzou::resolve("https://www.ilanzou.com/s/demo",lanzou::MANIFEST,|_|Ok(serde_json::to_vec(&serde_json::json!({"code":200,"list":[{"amt":1,"fileList":[]}]}))?)).is_err());
     }
+    #[test]
+    fn mirror_finds_later_pages_and_rejects_cross_page_duplicates() {
+        for duplicate in [false, true] {
+            let mut calls = 0;
+            let result = lanzou::resolve("https://www.ilanzou.com/s/demo", lanzou::MANIFEST, |url| {
+                calls += 1;
+                if calls == 1 {
+                    return Ok(br#"{"code":200,"list":[{"fileList":[{"folderId":1}]}]}"#.to_vec());
+                }
+                assert!(url.contains(&format!("&offset={}&", calls - 1)));
+                let mut rows = vec![serde_json::json!({"fileName":"old.zip"}); if calls == 6 { 1 } else { 60 }];
+                if calls == 6 || (duplicate && calls == 2) {
+                    rows[0] = serde_json::json!({"fileId":calls,"fileName":lanzou::MANIFEST});
+                }
+                Ok(serde_json::to_vec(&serde_json::json!({"code":200,"total":241,"list":rows}))?)
+            });
+            assert_eq!(calls, 6);
+            assert_eq!(result.is_err(), duplicate);
+        }
+    }
     #[test]fn download_retries_the_official_asset_after_mirror_failure_but_honors_cancel(){
         use std::sync::atomic::AtomicBool;
         let alive=AtomicBool::new(true);

@@ -698,12 +698,23 @@ pub fn apply_appearance(preferences: &mut AppearancePreferences, choice: &str) -
     true
 }
 
-/// Every open tab plus restore.
-pub fn tab_list_menu(titles: &[String], active: usize, can_restore: bool) -> MenuSpec {
+/// Closed entries arrive newest first. Keep the original tab ID, since two
+/// folders can have identical titles and the popup runs a nested message loop.
+pub fn tab_list_menu(titles: &[String], active: usize, closed: &[(u64, String)]) -> MenuSpec {
     let mut items: Vec<MenuItemSpec> = titles.iter().enumerate()
         .map(|(i, t)| entry(&t.replace('&', "&&"), &format!("tab-{i}"), true, i == active)).collect();
     items.push(MenuItemSpec::Separator);
-    items.push(entry(zsdesk_core::i18n::text("重新打开关闭的标签页\tCtrl+Shift+T"), "restore", can_restore, false));
+    let restore = zsdesk_core::i18n::text("重新打开关闭的标签页\tCtrl+Shift+T");
+    let (label, shortcut) = restore.split_once('\t').unwrap_or((restore, "Ctrl+Shift+T"));
+    items.push(if closed.is_empty() {
+        entry(restore, "restore", false, false)
+    } else {
+        submenu(label, closed.iter().enumerate().map(|(i, (id, name))| {
+            let mut title = name.replace(['\t', '\r', '\n'], " ").replace('&', "&&");
+            if i == 0 { title.push('\t'); title.push_str(shortcut); }
+            item(&title, &format!("restore-{id}"))
+        }).collect())
+    });
     menu(items)
 }
 
@@ -731,7 +742,7 @@ mod tests {
         };assert!(label=="简体中文"||!label.chars().any(|c|('\u{3400}'..='\u{9fff}').contains(&c)),"Untranslated menu: {label}");}}
         for spec in [view_menu(4,16,ShowState::default()),sort_menu(None,None),
             interface_settings_menu(&ExplorerUi::default()),more_menu(true,true),tab_menu(2,0,true,false)]{check(&spec);}
-        let spec=tab_list_menu(&["图片".into()],0,false);
+        let spec=tab_list_menu(&["图片".into()],0,&[]);
         assert!(matches!(&spec.items[0],MenuItemSpec::Command{label,..}if label=="图片"));
         assert_eq!(crate::chrome::CommandId::New.label(),Some("New"));
         assert_eq!(crate::chrome::CommandId::Cut.tooltip(),"Cut (Ctrl+X)");
@@ -770,8 +781,18 @@ mod tests {
     }
     #[test]
     fn tab_list_escapes_mnemonics() {
-        let spec = tab_list_menu(&["A&B".into()], 0, false);
+        let spec = tab_list_menu(&["A&B".into()], 0, &[]);
         match &spec.items[0] { MenuItemSpec::Command { label, .. } => assert_eq!(label, "A&&B"), _ => panic!() }
+        assert!(matches!(spec.items.last(),Some(MenuItemSpec::Command { enabled:false,.. })));
+    }
+
+    #[test]
+    fn restore_menu_keeps_order_ids_and_shortcut_on_the_latest_only() {
+        let spec = tab_list_menu(&["open".into()], 0, &[(27, "A&B".into()), (9, "A&B".into())]);
+        assert_eq!(nested_ids(&spec), ["tab-0", "restore-27", "restore-9"]);
+        let MenuItemSpec::Submenu { menu, .. } = spec.items.last().unwrap() else { panic!() };
+        assert!(matches!(&menu.items[0], MenuItemSpec::Command{label,..} if label=="A&&B\tCtrl+Shift+T"));
+        assert!(matches!(&menu.items[1], MenuItemSpec::Command{label,..} if label=="A&&B"));
     }
 
     fn nested_ids(spec: &MenuSpec) -> Vec<String> {

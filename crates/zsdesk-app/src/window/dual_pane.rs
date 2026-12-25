@@ -271,8 +271,8 @@ impl WindowState {
         self.swap_pane_runtime();self.active_pane_right=false;
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
         self.other_pane=InactivePane::default();self.session.secondary_pane=Default::default();
-        self.session.ui.dual_pane=false;self.closed_tabs.push(closed);
-        if self.closed_tabs.len()>20{self.closed_tabs.remove(0);}
+        self.session.ui.dual_pane=false;
+        super::navigation::remember_closed(&mut self.closed_tabs, closed);
         self.search_panel.edit_tab=None;
         self.relayout();self.position_children();unsafe{self.update_address();}
         if let Some(tree)=&self.tree {

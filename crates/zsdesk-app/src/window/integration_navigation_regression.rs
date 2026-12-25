@@ -265,7 +265,12 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
         }
         runner.slot.borrow_mut().as_mut().unwrap().end_address_edit();
         let search=runner.slot.borrow().as_ref().unwrap().search_edit;
+        let runner_dark=runner.slot.borrow().as_ref().unwrap().dark;
         let original=navigation::window_text(search);
+        // Exercise the extended-frame child path even in the standard edition.
+        ensure!(address_input::set_glass_edit(search, true), "opaque search child unavailable");
+        ensure!(unsafe { GetWindowLongPtrW(search, GWL_EXSTYLE) } & WS_EX_LAYERED.0 as isize != 0,
+            "search edit is not isolated from glass");
         unsafe{let _=SetFocus(Some(search));SetWindowTextW(search,PCWSTR(wide("文件搜索 123 ABC").as_ptr()))?;}
         for (focus,select) in [(true,true),(true,false),(false,false)]{
             unsafe{
@@ -281,14 +286,20 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
             let pixels=unsafe{std::slice::from_raw_parts(surface.bits,surface.pixel_bytes()as usize)};
             let bg=&pixels[..3];
             let mut contrast=0;
+            let mut glyphs=0;
             for p in pixels.chunks_exact(4){
                 ensure!(p[3]==255,"search alpha leak, {scheme:?}, focus={focus}");
                 if p[..3].iter().zip(bg).map(|(a,b)|u32::from(a.abs_diff(*b))).sum::<u32>()>300{contrast+=1;}
+                if !select && (if runner_dark { p[..3].iter().all(|v|*v>175) } else { p[..3].iter().all(|v|*v<90) }) {
+                    glyphs+=1;
+                }
             }
+            ensure!(select || glyphs>8, "search glyphs lost contrast: {scheme:?}, focus={focus}");
             ensure!(contrast>12 && navigation::window_text(search)=="文件搜索 123 ABC","unreadable search, {scheme:?} focus={focus}");
             println!("search {scheme:?}: focus={focus}, selection={select}, contrasting pixels={contrast}");
         }
         unsafe{SetWindowTextW(search,PCWSTR(wide(&original).as_ptr()))?;let _=KillTimer(Some(runner.hwnd),TIMER_SEARCH);}
+        ensure!(address_input::set_glass_edit(search, false), "could not restore ordinary edit surface");
     }
     Ok(())
 }

@@ -185,8 +185,15 @@ impl WindowState {
         }
         let style=self.session.ui.tab_style;
         let custom_colors=(style.selected_color.is_some() || style.inactive_color.is_some()) && !zsdesk_windows::theme::high_contrast();
-        for (n, slot) in self.layout.tabs.iter().enumerate() {
-            let r = rf(slot.rect);
+        let preview = self.tab_drag.filter(|d| d.moved && d.index == active && self.session.active_tab().id == d.id)
+            .and_then(|d| self.layout.drag_preview(d.index, (d.start.x,d.start.y), (d.point.x,d.point.y)));
+        let tabs = &self.layout.tabs;
+        let lifted = preview.and_then(|d| tabs.iter().position(|slot| slot.index == d.source));
+        for n in (0..tabs.len()).filter(|n| Some(*n) != lifted).chain(lifted) {
+            let slot = &tabs[n];
+            let (dx, dy) = preview.map_or((0,0), |d| d.offset(slot));
+            let shifted = |mut rect: LayoutRect| { rect.x += dx; rect.y += dy; rf(rect) };
+            let r = shifted(slot.rect);
             if self.layout.vertical_tabs { cv.push_clip(r); }
             let is_active = slot.index == active;
             let mut appearance=p.tab_appearance(is_active,self.active,self.session.ui.tab_selection_emphasis);
@@ -196,9 +203,15 @@ impl WindowState {
                 }
             }
             let text=c(appearance.text);
-            let hovered = matches!(self.hover, Hit::Tab(i) | Hit::TabClose(i) if i == slot.index);
+            let hovered = preview.is_none() && matches!(self.hover, Hit::Tab(i) | Hit::TabClose(i) if i == slot.index);
             if is_active {
+                if preview.is_some() {
+                    cv.round(r, self.sf(6.0), c(p.layer));
+                }
                 paint_selected_tab(cv,r,self.layout.vertical_tabs,self.interface_dpi(),appearance,style.radius);
+                if preview.is_some() {
+                    cv.stroke_round(r.inset(self.sf(1.0), self.sf(1.0)), self.sf(6.0), c(p.accent), self.sf(1.0));
+                }
             } else if hovered || appearance.fill.is_some() {
                 let face=RectF::new(r.x+self.sf(2.0),r.y+self.sf(2.0),r.w-self.sf(4.0),r.h-self.sf(6.0));
                 let radius=self.sf(f32::from(style.radius.unwrap_or(6).min(16))).min(face.h.max(0.0)*0.5);
@@ -220,13 +233,13 @@ impl WindowState {
             if self.session.tabs[slot.index].locked&&!show_close{cv.glyph("\u{E72E}",icon_rect,self.sf(14.0),text);}
             else if let Some(Some(bitmap)) = icons.get(n) { cv.image(bitmap, pixel_aligned_icon(icon_rect), 1.0); }
             else { cv.glyph(if matches!(self.session.tabs[slot.index].current(),ShellLocation::Search{..}){glyph::SEARCH}else{glyph::FOLDER}, icon_rect, self.sf(14.0), text); }
-            let title_right = if show_close { slot.close.x as f32 - self.sf(2.0) } else { r.right() - self.sf(10.0) };
+            let title_right = if show_close { shifted(slot.close).x - self.sf(2.0) } else { r.right() - self.sf(10.0) };
             let title = self.session.tabs[slot.index].current().title();
             let title_x = icon_rect.right() + self.sf(if dense{3.0}else if self.layout.vertical_tabs{8.0}else{5.0});
             cv.text(&title, RectF::new(title_x, r.y, (title_right - title_x).max(0.0), r.h), &self.ui_style().weight(appearance.weight), text);
             if show_close {
-                let close = rf(slot.close);
-                if self.hover == Hit::TabClose(slot.index) { cv.round(close, self.sf(4.0), c(p.hover)); }
+                let close = shifted(slot.close);
+                if preview.is_none() && self.hover == Hit::TabClose(slot.index) { cv.round(close, self.sf(4.0), c(p.hover)); }
                 cv.glyph(if self.session.tabs[slot.index].locked{"\u{E72E}"}else{glyph::CLOSE_SMALL}, close, self.sf(10.0), text);
             }
             if self.layout.vertical_tabs { cv.pop_clip(); }
