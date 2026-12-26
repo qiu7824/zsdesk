@@ -757,6 +757,9 @@ impl WindowState {
                 self.show_message(zsdesk_core::tr_format!("文件位置绑定检查失败：{error}", error=error));
             }
             if let Err(error) = crate::quick_search::start_if_enabled(&self.config_path) {
+                if self.session.ui.file_dialog_takeover {
+                    diagnostics::record("file-dialog", "background-start-failed", None);
+                }
                 self.show_message(zsdesk_core::tr_format!("后台搜索启动失败：{error:#}", error=error));
             }
             crate::update_check::start_daily(&self.config_path,hwnd);
@@ -1128,7 +1131,17 @@ impl WindowState {
 
     fn toggle_file_dialog_takeover(&mut self){
         let value=!storage::load(&self.config_path).map_or(self.session.ui.file_dialog_takeover,|saved|saved.ui.file_dialog_takeover);
-        match storage::save_file_dialog_takeover(&self.config_path,value){Ok(())=>{self.session.ui.file_dialog_takeover=value;let _=crate::quick_search::start_if_enabled(&self.config_path);},Err(error)=>self.show_message(zsdesk_core::tr_format!("无法保存文件选择设置：{error}", error=error))}
+        match storage::save_file_dialog_takeover(&self.config_path,value) {
+            Ok(()) => {
+                self.session.ui.file_dialog_takeover=value;
+                let _=crate::quick_search::control::signal(&self.config_path,"reload");
+                if let Err(error)=crate::quick_search::start_if_enabled(&self.config_path) {
+                    diagnostics::record("file-dialog", "background-start-failed", None);
+                    self.show_message(zsdesk_core::tr_format!("后台接管未启动：{error}", error=error));
+                }
+            }
+            Err(error)=>self.show_message(zsdesk_core::tr_format!("无法保存文件选择设置：{error}", error=error))
+        }
     }
 
     fn remember_placement(&mut self) {

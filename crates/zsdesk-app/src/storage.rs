@@ -65,6 +65,16 @@ pub fn load(path: &Path) -> Result<ExplorerSession> {
     serde_json::from_str(&text).context("invalid explorer session")
 }
 
+/// The first file window may start the dialog watcher before its first save.
+/// Do not create a session here or treat an unreadable profile as a new one.
+pub(crate) fn load_or_default(path: &Path) -> Result<ExplorerSession> {
+    match load(path) {
+        Err(error) if error.downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => Ok(default_session()),
+        result => result,
+    }
+}
+
 pub fn default_session() -> ExplorerSession {
     let mut session = ExplorerSession::default();
     if crate::edition::themed() {
