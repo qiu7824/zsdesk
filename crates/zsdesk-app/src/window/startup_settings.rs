@@ -81,7 +81,7 @@ pub(crate) fn show(profile: &std::path::Path, owner: super::HWND, anchor: Option
         }
         // Keep the integration receiver alive when the global shortcut is
         // disabled; its reload path unregisters only the search shortcut.
-        let action = if enabled || crate::explorer_forwarder::owns_integration(profile) { "reload" } else { "stop" };
+        let action = if enabled || quick_search::needs_background(profile) { "reload" } else { "stop" };
         let result = control::signal(profile, action)
             .and_then(|_| quick_search::start_if_enabled(profile));
         match result {
