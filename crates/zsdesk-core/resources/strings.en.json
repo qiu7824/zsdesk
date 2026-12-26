@@ -641,6 +641,7 @@
   "下次普通启动使用默认配置目录": "Normal launches will use the default profile folder.",
   "便携模式使用程序旁的 data 目录": "Portable mode uses the data folder next to the application.",
   "剪贴板已改变，请重新剪切": "The clipboard changed. Cut the files again.",
+  "剪贴板已改变，请重新粘贴": "The clipboard changed. Paste again.",
   "此电脑": "This PC",
   "桌面格子": "Desktop fences",
   "关于 ZSDesk": "About ZSDesk",

@@ -171,6 +171,15 @@ use windows::Win32::{Foundation::{HINSTANCE,LRESULT},System::LibraryLoader::GetM
     assert_eq!(&bytes[16..20],&1u32.to_le_bytes());assert!(bytes.ends_with(&[0,0,0,0]));
     assert_eq!(bytes.len(),20+paths.iter().map(|path|wide(path).len()*2).sum::<usize>()+2);
 }
+#[test]
+fn remote_paste_only_recognizes_bridge_names_and_staging_components(){
+    assert!(remote_file_provider(r"C:\Program Files\VMware\VMware Workstation\vmware.exe"));
+    assert!(remote_file_provider(r"C:\Program Files\VMware\VMware Tools\VMToolsD.EXE"));
+    assert!(!remote_file_provider(r"C:\vmware.exe\explorer.exe"));
+    assert!(!remote_file_provider("not-vmware.exe"));
+    assert!(bridge_staging_path(Path::new(r"C:\Temp\vmwarednd\123\客机.txt")));
+    assert!(!bridge_staging_path(Path::new(r"C:\Temp\VMwareDnD-old\客机.txt")));
+}
 #[test]fn hdrop_parser_accepts_unicode_and_ansi_and_rejects_truncated_payloads(){
     let paths=vec![PathBuf::from(r"E:\中文 空格\甲.txt"),PathBuf::from(r"\\server\share\乙.txt")];
     let bytes=hdrop_bytes(&paths).unwrap();assert_eq!(parse_hdrop(&bytes).unwrap(),paths);
@@ -300,6 +309,23 @@ fn exercise(root:&Path)->anyhow::Result<serde_json::Value>{
     }
     ensure!(has_paste_content()&&!has_filesystem_clipboard(),"virtual-file paste did not retain its native route");
     ensure!(!persist_owned_file_clipboard(owner.0)?,"virtual provider was converted to a path snapshot");
+    // Mixed providers expose an unmaterialized absolute path or just a guest
+    // filename alongside a valid virtual descriptor. Do not touch either
+    // placeholder, enqueue a filesystem transfer, or consume the clipboard.
+    for name in ["guest.txt",r"C:\guest-only\missing.txt"] {
+        let mut hdrop=vec![0u8;20];
+        hdrop[..4].copy_from_slice(&20u32.to_le_bytes());
+        hdrop[16..20].copy_from_slice(&1u32.to_le_bytes());
+        hdrop.extend(name.encode_utf16().chain([0,0]).flat_map(u16::to_le_bytes));
+        {
+            let _clipboard=Clipboard::open(Some(owner.0))?;
+            Memory::new(&hdrop)?.publish(15)?;
+        }
+        let sequence=unsafe{GetClipboardSequenceNumber()};
+        ensure!(has_filesystem_clipboard() && has_virtual_files(),"mixed provider missing");
+        ensure!(!try_paste_files(owner.0,root)?,"guest placeholder entered physical transfer queue");
+        ensure!(unsafe{GetClipboardSequenceNumber()}==sequence,"virtual clipboard changed before Shell paste");
+    }
     set_text(owner.0,"隔离剪贴板")?;
     let source=root.join("source");let destination=root.join("copied");let moved=root.join("moved");let cancelled=root.join("cancelled");
     for folder in [&source,&destination,&moved,&cancelled]{fs::create_dir_all(folder)?;}
@@ -308,6 +334,7 @@ fn exercise(root:&Path)->anyhow::Result<serde_json::Value>{
     use std::os::windows::fs::OpenOptionsExt;
     let locks=paths.iter().map(|path|fs::OpenOptions::new().read(true).share_mode(0).open(path)).collect::<std::io::Result<Vec<_>>>()?;
     let started=Instant::now();copy_paths(owner.0,&paths,true)?;let clipboard_micros=started.elapsed().as_micros();
+    ensure!(same_cut_selection(&cut_clipboard_paths()?,&paths),"physical cut lost its source feedback");
     ensure!(persist_owned_file_clipboard(owner.0)?,"file clipboard did not become static");
     let(snapshot,effect,sequence)=clipboard_files()?;ensure!(snapshot==paths&&effect&2!=0,"Unicode multi-file cut intent changed");
     ensure!(clipboard_micros<500_000,"clipboard snapshot blocked");

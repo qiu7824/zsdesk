@@ -783,8 +783,7 @@ pub(super) fn track_initialized(owner:HWND,menu:HMENU,point:POINT,context:&ICont
                 armed=true;pending=None;session.hide_tooltip();
                 match hit(&session.levels,pointer){None=>Step::Dismiss,Some((depth,Some(row))) if matches!(message.message,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_LBUTTONDBLCLK|WM_RBUTTONDBLCLK)=>{
                     session.highlight(depth,Some(row),true,&gfx,&colors)?;if session.levels[depth].highlight==Some(row){session.levels[depth].pressed=Some(row);session.present(depth,&gfx,&colors)?;
-                        if session.levels[depth].items[row].opens_on_hover(){session.activate(depth,row,&gfx,&colors,false)?}
-                        else{session.prepare_more(depth,row);Step::Continue}}else{Step::Continue}},_=>Step::Continue}
+                        if session.levels[depth].items[row].opens_on_hover(){session.activate(depth,row,&gfx,&colors,false)?}else{Step::Continue}}else{Step::Continue}},_=>Step::Continue}
             },
             WM_LBUTTONUP|WM_RBUTTONUP=>match hit(&session.levels,pointer){Some((depth,Some(row))) if armed&&session.levels[depth].pressed==Some(row)&&!session.levels[depth].items[row].opens_on_hover()=>session.activate(depth,row,&gfx,&colors,false)?,
                 Some((depth,_))=>{session.levels[depth].pressed=None;session.present(depth,&gfx,&colors)?;Step::Continue},_=>Step::Continue},

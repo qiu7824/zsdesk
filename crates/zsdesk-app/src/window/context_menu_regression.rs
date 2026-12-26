@@ -680,7 +680,8 @@ fn drawn_pages_and_registered_submenus()->Result<()>{
         for (case,selection,depth,enabled) in [
             ("visual-file",vec!["one.txt"],1,false),("visual-folder",vec!["folder"],1,false),("visual-multi",vec!["one.txt","two.txt"],1,false),
             ("visual-background",vec![],1,false),("visual-mixed",vec!["one.txt","folder"],1,false),("visual-seven",vec!["one.txt"],2,true),
-            ("visual-more",vec!["one.txt"],2,false),("visual-more-zip",vec!["one.txt"],3,false),
+            ("visual-more",vec!["one.txt"],2,false),("visual-more-hover",vec!["one.txt"],2,false),
+            ("visual-more-zip",vec!["one.txt"],3,false),
             ("visual-more-archive",vec!["two.txt"],4,false),("visual-openwith",vec!["one.txt"],2,false),
             ("visual-deep",vec!["one.txt"],3,true),("visual-legacy",vec!["one.txt"],2,true),("visual-archive",vec!["one.txt"],2,true),("visual-new",vec![],2,false)]{
             if let Ok(scenes)=std::env::var("ZSDESK_VISUAL_SCENES"){if !scenes.split(',').any(|s|s==case){continue;}}

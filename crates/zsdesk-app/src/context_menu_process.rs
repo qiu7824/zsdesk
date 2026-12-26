@@ -848,9 +848,25 @@ fn owner_alive(request:&Request)->bool{
 }
 fn pump(ms:u64){
     let end=Instant::now()+Duration::from_millis(ms);
+    // Resolving the Shell selection can re-enter this pump while the drawn
+    // menu is tracking. Its outer loop, not DefWindowProc, owns the click
+    // and keyboard sequence. Leave input queued while the view settles.
+    let tracking=zsdesk_windows::shell::menu::drawn_menu_open();
+    let ranges:&[(u32,u32)]=if tracking {
+        &[(0,WM_KEYFIRST-1),(WM_KEYLAST+1,WM_MOUSEFIRST-1),(WM_MOUSELAST+1,0xffff)]
+    } else { &[(0,0)] };
     loop{
-        let mut message=MSG::default();for _ in 0..64{if !unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){break;}if message.message!=WM_QUIT{unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}}
-        if Instant::now()>=end{break;}let _=wait_signal(&[],(end.saturating_duration_since(Instant::now()).as_millis()as u32).min(10));
+        let mut message=MSG::default();
+        for _ in 0..64 {
+            if !ranges.iter().any(|&(first,last)|unsafe{PeekMessageW(&mut message,None,first,last,PM_REMOVE)}.as_bool()){break;}
+            if message.message!=WM_QUIT{unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}
+        }
+        if Instant::now()>=end{break;}
+        let wait=(end.saturating_duration_since(Instant::now()).as_millis()as u32).min(10);
+        if tracking {
+            // Waiting on all *available* input here would spin on the saved click.
+            unsafe { wait_messages(0,std::ptr::null(),wait,QS_ALLINPUT.0,0); }
+        } else { let _=wait_signal(&[],wait); }
     }
 }
 fn classic_menu_visible()->bool{
@@ -891,12 +907,13 @@ fn visual_probe(state:&Watch){
     if levels.is_empty(){return;}
     let _=write(&output.join(format!("{probe}.json")),&snap);
     let path:&[&str]=match probe{"visual-new"=>&["新建"],"visual-create-folder"=>&["新建文件夹"],"visual-reveal"=>&["打开所在文件夹"],"visual-seven"|"visual-legacy"=>&["7-zip"],"visual-deep"=>&["7-zip","crc"],
-        "visual-archive"=>&["7-zip","one.7z"],"visual-more"=>&["显示更多选项"],
+        "visual-archive"=>&["7-zip","one.7z"],"visual-more"|"visual-more-hover"=>&["显示更多选项"],
         "visual-more-zip"=>&["显示更多选项","7-zip"],"visual-more-archive"=>&["显示更多选项","7-zip","sevenzip","two.7z"],
         "visual-openwith"=>&["打开方式"],_=>&[]};
     let depth=levels.len()-1;
     if depth>=path.len(){let _=zsdesk_windows::shell::menu::dismiss_active_menu(root);return;}
-    if state.visual_step.get()>depth{return;}
+    let hover=probe=="visual-more-hover" && depth==0;
+    if state.visual_step.get()>depth && !hover{return;}
     let lvl=&levels[depth];
     let Some(rows)=lvl["rows"].as_array()else{return;};
     let Some(row)=rows.iter().find(|row|row["enabled"]==true&&row["height"].as_f64().unwrap_or(0.)>0.&&
@@ -907,7 +924,13 @@ fn visual_probe(state:&Watch){
     let mut point=POINT{x:x as i32+40,y:y as i32+(row_y+height/2.-lvl["scroll"].as_f64().unwrap_or(0.))as i32};
     if !unsafe{windows::Win32::Graphics::Gdi::ScreenToClient(root,&mut point)}.as_bool(){return;}
     let packed=LPARAM((point.x as u16 as u32|((point.y as u16 as u32)<<16))as isize);
-    state.visual_step.set(depth+1);
+    if hover {
+        let tick=state.visual_step.get();
+        if tick>=3 {return;}
+        state.visual_step.set(tick+1);
+        if tick==0 {let _=unsafe{PostMessageW(Some(root),WM_MOUSEMOVE,WPARAM(0),packed)};}
+        if tick<2 {return;}
+    } else {state.visual_step.set(depth+1);}
     unsafe{let _=PostMessageW(Some(root),WM_MOUSEMOVE,WPARAM(0),packed);
         let _=PostMessageW(Some(root),WM_LBUTTONDOWN,WPARAM(1),packed);
         let _=PostMessageW(Some(root),WM_LBUTTONUP,WPARAM(0),packed);}

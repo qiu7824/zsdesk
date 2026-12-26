@@ -126,10 +126,51 @@ pub fn error_message(error:&Error)->String{
 }
 pub fn has_filesystem_clipboard()->bool{unsafe{IsClipboardFormatAvailable(15)}.is_ok()}
 pub fn has_paste_content()->bool{has_filesystem_clipboard()||has_shell_payload()}
+fn clipboard_format(name:PCWSTR)->bool {
+    let id=unsafe{RegisterClipboardFormatW(name)};
+    id!=0 && unsafe{IsClipboardFormatAvailable(id)}.is_ok()
+}
+fn has_virtual_files()->bool {
+    [CFSTR_FILEDESCRIPTORW,CFSTR_FILEDESCRIPTORA].into_iter().any(clipboard_format)
+}
 fn has_shell_payload()->bool{
-    [CFSTR_SHELLIDLIST,CFSTR_FILEDESCRIPTORW,CFSTR_FILEDESCRIPTORA].iter().any(|name|{
-        let id=unsafe{RegisterClipboardFormatW(*name)};id!=0&&unsafe{IsClipboardFormatAvailable(id)}.is_ok()
-    })
+    clipboard_format(CFSTR_SHELLIDLIST) || has_virtual_files()
+}
+fn virtual_file_transfer()->bool {
+    // Ordinary Explorer file copies also advertise delayed descriptors.
+    // Their Shell ID list identifies the local selection. Bridge owners are
+    // checked separately since they can mirror the guest's list as well.
+    !clipboard_format(CFSTR_SHELLIDLIST) && (has_virtual_files() || clipboard_format(CFSTR_FILECONTENTS))
+}
+
+fn remote_file_provider(image:&str)->bool {
+    let name=image.rsplit(['\\','/']).next().unwrap_or_default();
+    ["vmware.exe","vmware-vmx.exe","vmware-view.exe","vmware-user.exe",
+        "vmplayer.exe","vmtoolsd.exe","rdpclip.exe"].iter().any(|s|name.eq_ignore_ascii_case(s))
+}
+
+// Remote bridges can advertise HDROP before the guest files exist locally.
+// Query the clipboard owner only for an explicit paste. Do not render a
+// delayed path list just to find out whether the provider needs Shell/OLE.
+fn remote_clipboard_owner()->bool {
+    use windows::{core::PWSTR,Win32::System::Threading::{
+        OpenProcess,QueryFullProcessImageNameW,PROCESS_QUERY_LIMITED_INFORMATION,PROCESS_NAME_WIN32,
+    }};
+    let Ok(owner)=(unsafe{GetClipboardOwner()}) else {return false;};
+    let mut pid=0;
+    unsafe{GetWindowThreadProcessId(owner,Some(&mut pid));}
+    if pid==0 || pid==unsafe{GetCurrentProcessId()} {return false;}
+    let Ok(process)=(unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid)}) else {return false;};
+    let mut image=[0u16;1024];
+    let mut len=image.len() as u32;
+    let queried=unsafe{QueryFullProcessImageNameW(process,PROCESS_NAME_WIN32,PWSTR(image.as_mut_ptr()),&mut len)};
+    let _=unsafe{CloseHandle(process)};
+    queried.is_ok() && remote_file_provider(&String::from_utf16_lossy(&image[..len as usize]))
+}
+
+fn bridge_staging_path(path:&Path)->bool {
+    // Clipboard history can own the object by the time the user pastes.
+    path.components().any(|part|part.as_os_str().eq_ignore_ascii_case(std::ffi::OsStr::new("VMwareDnD")))
 }
 pub fn take_completion(owner:HWND,token:usize)->Option<Completion>{
     let thread=unsafe{GetWindowThreadProcessId(owner,None)};let mut queue=COMPLETIONS.lock().unwrap_or_else(|e|e.into_inner());
@@ -430,7 +471,7 @@ fn clipboard_files()->Result<(Vec<PathBuf>,u32,u32)>{
 /// Snapshot only file paths marked for a move. Other clipboard formats are
 /// neither read nor rewritten when refreshing a custom view's cut appearance.
 pub fn cut_clipboard_paths()->Result<Vec<PathBuf>>{
-    if unsafe{IsClipboardFormatAvailable(15)}.is_err(){return Ok(Vec::new());}
+    if !has_filesystem_clipboard() || virtual_file_transfer() {return Ok(Vec::new());}
     let (paths,effect,_)=clipboard_files()?;
     Ok(if move_intent(effect){paths}else{Vec::new()})
 }
@@ -536,12 +577,21 @@ pub fn paste(owner:HWND,destination:&Path)->Result<()>{
 pub fn try_paste_files(owner:HWND,destination:&Path)->Result<bool>{
     if !has_filesystem_clipboard() || !destination.is_absolute() || !destination.is_dir(){return Ok(false);}
     let sequence_before=unsafe{GetClipboardSequenceNumber()};
+    // A virtual file can also expose an HDROP placeholder (relative name or
+    // guest-only path). Leave the entire object intact for the native paste
+    // verb. Never submit a partial batch or retry after a copy has started.
+    let provider=virtual_file_transfer() || remote_clipboard_owner();
+    if unsafe{GetClipboardSequenceNumber()}!=sequence_before {
+        return Err(invalid("剪贴板已改变，请重新粘贴"));
+    }
+    if provider {return Ok(false);}
     let (paths,effect,sequence)=match clipboard_files(){
         Ok(packet)=>packet,
         Err(e) if e.code()==HRESULT(0x80070057u32 as i32)&&has_shell_payload()&&unsafe{GetClipboardSequenceNumber()}==sequence_before=>return Ok(false),
         Err(error)=>return Err(error),
     };
-    if effect==4{return Ok(false);} // Preferred shell link.
+    if sequence!=sequence_before {return Err(invalid("剪贴板已改变，请重新粘贴"));}
+    if effect==4 || paths.iter().any(|path|bridge_staging_path(path)){return Ok(false);}
     submit(owner,paths,Some(destination.into()),if move_intent(effect){Operation::Move}else{Operation::Copy},Some(sequence))?;
     Ok(true)
 }
