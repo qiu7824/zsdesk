@@ -45,6 +45,8 @@ pub(in super::super) struct Action {
 pub(in super::super) enum Inspection {
     #[default]
     Ordinary,
+    // Metadata-only totals, separate from any eligible files in the same directory.
+    Retained(String),
     Attachments(std::sync::Arc<[(PathBuf, u64)]>),
     Windows,
     CadRecovery,
@@ -74,6 +76,15 @@ pub(super) fn unit(proof: drive::recoverable::Unit) -> Action {
     }
 }
 impl Action {
+    pub(in super::super) fn group_label(&self) -> &'static str {
+        match &self.proof {
+            Proof::Maintenance(plan) => plan.label(),
+            Proof::Unit(unit) => unit.kind.title(),
+            Proof::Zip => "已完整解压的 ZIP",
+            Proof::Version {version:true,..} => "内容相同的旧版本",
+            Proof::Version {..} => "重复的大文件",
+        }
+    }
     pub(in super::super) fn maintenance(&self) -> bool {
         matches!(self.proof, Proof::Maintenance(_))
     }
@@ -434,7 +445,7 @@ pub(in super::super) fn apply_choice(
     profile: &Path,
     a: &Action,
     stop: &AtomicBool,
-    progress: impl FnMut(usize, usize),
+    progress: impl FnMut(usize, usize, u64),
 ) -> (usize, usize, Option<String>, u64) {
     if let Proof::Maintenance(plan) = &a.proof {
         return drive::apply_plan(plan, profile, stop, recycle_one, progress);

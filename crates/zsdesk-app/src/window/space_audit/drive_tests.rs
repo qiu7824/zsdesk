@@ -2,6 +2,8 @@ use super::*;
 use std::time::Duration;
 #[path = "catalog_tests.rs"]
 mod catalog_tests;
+#[path = "retention_tests.rs"]
+mod retention_tests;
 #[test]
 fn added_web_cache_rules_are_scoped_and_keep_live_apps_and_documents() {
     let f=Fixture::new();
@@ -31,7 +33,7 @@ fn extended_apps_are_off_by_default_and_never_preselected() {
     let plan=review::plan_for_test(&action).unwrap();
     fs::write(f.root.join("cleanup-extended-apps.json"),b"false").unwrap();
     assert!(!super::super::extended_apps(&profile));
-    let outcome=apply_plan(&plan,&profile,&AtomicBool::new(false),|_|panic!("rule disabled"),|_,_|{});
+    let outcome=apply_plan(&plan,&profile,&AtomicBool::new(false),|_|panic!("rule disabled"),|_, _, _|{});
     assert_eq!((outcome.0,outcome.1),(0,1));
     assert!(outcome.2.unwrap().contains("规则已关闭"));
 }
@@ -85,6 +87,7 @@ impl Fixture {
             &AtomicBool::new(false),
             &mut Stats::default(),
             &mut 1000,
+            &mut Retained::default(),
         )
     }
     fn plan(&self) -> Arc<Plan> {
@@ -249,7 +252,7 @@ fn only_old_minidumps_are_optional_and_revalidated() {
         &f.root.join("profile.json"),
         &AtomicBool::new(false),
         |_| panic!("changed dump"),
-        |_, _| {},
+        |_, _, _| {},
     );
     assert_eq!(result.0, 0);
 }
@@ -271,7 +274,7 @@ fn changed_and_added_files_are_not_recycled() {
             calls.push(p.to_owned());
             Ok(())
         },
-        |_, _| {},
+        |_, _, _| {},
     );
     assert_eq!((ok, skip), (1, 1));
     assert_eq!(moved, 15);
@@ -290,7 +293,7 @@ fn new_protection_file_or_rules_blocks_pending_batch() {
             &profile,
             &AtomicBool::new(false),
             |_| panic!("protected file"),
-            |_, _| {},
+            |_, _, _| {},
         )
     };
     fs::write(
@@ -321,9 +324,10 @@ fn cancellation_never_sends_a_second_file() {
             stop.store(true, Ordering::Release);
             Ok(())
         },
-        |_, _| {},
+        |_, _, _| {},
     );
-    assert_eq!((calls, result.0, result.1), (1, 1, 1));
+    assert_eq!((calls, result.0, result.1), (1, 1, 0));
+    assert_eq!(plan.len() - result.0 - result.1, 1);
 }
 #[test]
 fn volume_jobs_reuse_all_three_file_comparisons() {
@@ -378,6 +382,7 @@ fn tiers_distinguish_mixed_age_web_payloads_from_automatic_candidates() {
         &AtomicBool::new(false),
         &mut Stats::default(),
         &mut 100,
+        &mut Retained::default(),
     )
     .unwrap();
     assert!(item.review.unwrap().action.is_none());
@@ -406,7 +411,7 @@ fn cautious_shader_only_known_names_and_old_unlocked_files() {
             visited += 1;
             Ok(())
         },
-        |_, _| {},
+        |_, _, _| {},
     );
     assert_eq!((visited, result.0, result.1), (1, 1, 0));
     f.put("DXCache/.zsdesk-keep", 0);
@@ -417,7 +422,7 @@ fn cautious_shader_only_known_names_and_old_unlocked_files() {
             &f.root.join("profile.json"),
             &AtomicBool::new(false),
             |_| panic!(),
-            |_, _| {}
+            |_, _, _| {}
         )
         .1,
         1
@@ -451,7 +456,7 @@ fn vs_packages_require_allowlisted_component_and_valid_header() {
             &f.root.join("profile.json"),
             &AtomicBool::new(false),
             |_| panic!(),
-            |_, _| {}
+            |_, _, _| {}
         )
         .1,
         1

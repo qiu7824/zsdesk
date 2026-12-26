@@ -18,6 +18,8 @@ pub(super) fn default_folder(folder: Option<&Path>) -> Option<PathBuf> {
 
 impl State {
     pub(super) fn home(&mut self, message: Option<&str>) {
+        self.visual.cleanup.replace(None);
+        self.visual.scan.replace(live_scan::Snapshot::new(Mode::Drive));
         self.board.reset();
         self.results = false;
         self.batch = false;
@@ -80,6 +82,7 @@ impl State {
         self.refresh_results();
     }
     pub(super) fn finish(&mut self, message: &str) {
+        self.visual.scan.replace(live_scan::Snapshot::new(Mode::Drive));
         let was_batch = self.batch;
         self.job = None;
         set(self.switch, "切换磁盘");
@@ -95,8 +98,10 @@ impl State {
                 .as_ref()
                 .and_then(|d| scan::drive::disk(&d.root).filter(|now| d.same(now)))
                 .map(|v| v.free);
+            if let Some(report) = self.visual.cleanup.borrow_mut().as_mut() {
+                report.finish(self.before_free, self.board.after);
+            }
             self.board.complete();
-            self.fit_rows(0, false);
             self.show_groups();
             return;
         }

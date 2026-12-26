@@ -40,7 +40,6 @@ impl ViewSnapshot {
         Some(Self { browser, identity, provider: state.session.ui.preview_provider, dark: state.dark })
     }
 
-    pub fn tab(&self) -> u64 { self.identity.tab }
     pub fn source(&self) -> usize { self.identity.source }
     pub fn input_identity(&self)->super::super::pane_input::Identity{
         super::super::pane_input::Identity{source:self.identity.source,tab:self.identity.tab,epoch:self.identity.navigation}

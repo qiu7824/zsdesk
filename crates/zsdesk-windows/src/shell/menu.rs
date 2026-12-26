@@ -77,6 +77,7 @@ pub use menu_catalog::{MenuCatalogItem,catalog_item_hidden};
 #[path="drawn_menu.rs"]
 mod drawn_menu;
 pub use drawn_menu::{paint_command_icon,paint_custom_command_icon};
+pub use drawn_menu::{popup_times,reset_popup_times};
 #[path="menu_target.rs"]
 mod menu_target;
 pub use menu_target::{ViewMenuTarget,FolderClickItem,folder_click_item};
@@ -856,6 +857,11 @@ impl ShellMenu {
         if self.file_host.get(){if let Some(action)=verb.as_deref().and_then(host_commands::verb_action){return Ok(action);}}
         if let Some(action) = intercepted_verb(verb.as_deref(), intercept,shift) { return Ok(action); }
         before()?;
+        // Virtual clipboard objects can retain a thread reference until OLE
+        // teardown. The menu host already pumps while it owns the clipboard.
+        // Avoid a reference cycle for these two synchronous publish verbs only.
+        // Paste, moves, extension actions and dialogs keep their Shell lease.
+        let _clipboard_scope = verb.as_deref().and_then(ClipboardPublish::enter);
         if let Err(error)=self.invoke(owner,command,point,shift,control){
             if error.code()==windows::Win32::Foundation::E_ACCESSDENIED&&verb.as_deref().is_some_and(|v|matches!(v.to_ascii_lowercase().as_str(),"pintostartscreen"|"unpinfromstart"|"unpinfromstartscreen")){
                 return Ok(MenuOutcome::PinInExplorer);
@@ -1053,6 +1059,26 @@ impl ShellMenu {
             ptInvoke: point.unwrap_or_default(),lpDirectoryW:directory.as_ref().map_or(PCWSTR::null(),|value|PCWSTR(value.as_ptr())), ..Default::default()
         };
         unsafe { self.menu.InvokeCommand((&info as *const CMINVOKECOMMANDINFOEX).cast::<CMINVOKECOMMANDINFO>()) }
+    }
+}
+
+struct ClipboardPublish(windows::core::IUnknown);
+impl ClipboardPublish {
+    fn enter(verb: &str) -> Option<Self> {
+        if !["copy", "cut", "windows.copy", "windows.cut"].iter().any(|s|verb.eq_ignore_ascii_case(s)) {
+            return None;
+        }
+        use windows::Win32::UI::Shell::{SHGetThreadRef, SHSetThreadRef};
+        unsafe {
+            let previous = SHGetThreadRef().ok()?;
+            SHSetThreadRef(None::<&windows::core::IUnknown>).ok()?;
+            Some(Self(previous))
+        }
+    }
+}
+impl Drop for ClipboardPublish {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::UI::Shell::SHSetThreadRef(&self.0) };
     }
 }
 

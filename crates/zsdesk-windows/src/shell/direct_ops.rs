@@ -10,11 +10,14 @@ use windows::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-static OPTIONS: AtomicUsize = AtomicUsize::new(0);
+const FAST_COPY: usize = 4;
+static OPTIONS: AtomicUsize = AtomicUsize::new(FAST_COPY);
+#[path = "fast_copy.rs"]
+mod fast_copy;
 
-pub fn configure_fast_operations(moving: bool, deleting: bool) {
+pub fn configure_fast_operations(ui: &zsdesk_core::model::explorer::ExplorerUi) {
     OPTIONS.store(
-        usize::from(moving) | (usize::from(deleting) << 1),
+        usize::from(ui.fast_move) | (usize::from(ui.fast_delete) << 1) | (usize::from(ui.fast_copy) << 2),
         Ordering::Relaxed,
     );
 }
@@ -22,6 +25,7 @@ pub fn configure_fast_operations(moving: bool, deleting: bool) {
 pub(super) fn enabled(operation: Operation) -> bool {
     let bits = OPTIONS.load(Ordering::Relaxed);
     match operation {
+        Operation::Copy => bits & FAST_COPY != 0,
         Operation::Move => bits & 1 != 0,
         Operation::Delete { .. } => bits & 2 != 0,
         _ => false,
@@ -170,6 +174,9 @@ fn io_error(error: std::io::Error) -> Error {
     Error::from_hresult(HRESULT::from_win32(error.raw_os_error().unwrap_or(1) as u32))
 }
 pub(super) fn perform(request: &Request) -> Option<Outcome> {
+    if request.operation == Operation::Copy && request.direct {
+        return fast_copy::perform(request);
+    }
     run(request, confirm_delete)
 }
 

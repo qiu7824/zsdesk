@@ -121,6 +121,34 @@ fn native_first_right_click_selects_row_and_opens_one_menu() -> Result<()> {
         for name in ["one.txt", "two.txt", "three.txt"] { fs::write(folder.join(name), b"only a test")?; }
         let runner = create(&output, &folder, false)?;
         runner.slot.borrow_mut().as_mut().unwrap().sync_size_unit(zsdesk_core::model::explorer::FileSizeUnit::Automatic);
+        // Inspect physical Shell row geometry, including return to system size.
+        let mut baseline=None;
+        let mut previous=0;
+        for percent in [100,115,130,150,100] {
+            pump(150);
+            {
+                let mut slot=runner.slot.borrow_mut();
+                let state=slot.as_mut().unwrap();
+                state.browser.as_ref().unwrap().set_view_mode(4,16)?;
+                state.set_text_percent(percent);
+            }
+            pump(120);
+            let slot=runner.slot.borrow();
+            let state=slot.as_ref().unwrap();
+            let list=super::size_units::find_list(state.view_hwnd).context("file list for row spacing")?;
+            let mut r=RECT{left:LVIR_BOUNDS as i32,..Default::default()};
+            ensure!(unsafe{SendMessageW(list,LVM_GETITEMRECT,Some(WPARAM(1)),Some(LPARAM(&mut r as *mut _ as isize)))}.0!=0,"file row not ready");
+            let height=r.bottom-r.top;
+            let state_images=unsafe{SendMessageW(list,LVM_GETIMAGELIST,Some(WPARAM(LVSIL_STATE as usize)),None)}.0;
+            let checks=unsafe{SendMessageW(list,LVM_GETEXTENDEDLISTVIEWSTYLE,None,None)}.0 as u32 & LVS_EX_CHECKBOXES!=0;
+            println!("Shell row {percent}%: height={height}, dpi={}, state_images={}, checkboxes={checks}",state.dpi,state_images!=0);
+            if percent==100 {
+                ensure!(*baseline.get_or_insert(height)==height,"system row height did not restore");
+            } else {
+                ensure!(height>previous && height>=scale(28,state.interface_dpi())-1,"file rows failed to scale at {percent}%");
+            }
+            previous=height;
+        }
         for modern in [false, true] {
             {
                 use zsdesk_core::model::explorer::ContextMenuMode;
@@ -183,6 +211,9 @@ fn native_first_right_click_selects_row_and_opens_one_menu() -> Result<()> {
             let expected = if modern { "drawn-win11-menu" } else { "visible-classic-menu" };
             ensure!(current["timing"]["menu_open_observation"] == expected, "wrong menu presentation: {current}");
             worker::shutdown_idle_worker();
+            let until = Instant::now() + Duration::from_secs(5);
+            while worker::pending_workers() > 0 && Instant::now() < until { pump(10); }
+            ensure!(worker::pending_workers() == 0, "first-click worker did not retire");
         }
         drop(runner);
         Ok(())
@@ -666,7 +697,11 @@ fn drawn_pages_and_registered_submenus()->Result<()>{
         unsafe{OleInitialize(None)}?;let _com=Apartment;
         struct Workers;impl Drop for Workers{fn drop(&mut self){worker::shutdown_idle_worker();let until=Instant::now()+Duration::from_secs(6);while worker::pending_workers()>0&&Instant::now()<until{pump(8);}}}let _workers=Workers;
         let files=out.join("files");fs::create_dir_all(files.join("folder"))?;fs::write(files.join("one.txt"),b"ZSDesk archive selection trial")?;fs::write(files.join("two.txt"),b"second target")?;
-        let runner=create(&out,&files,true)?;
+        // Associations are exercised without invoking an editor or a command.
+        fs::write(files.join("sample.pdf"), b"%PDF-1.4\n%%EOF\n")?;
+        fs::write(files.join("sample.docx"), b"ZSDesk file association fixture")?;
+        fs::write(files.join("sample.zip"), include_bytes!("../../tests/data/virtual-files.zip"))?;
+        let runner=create_with_items(&out,&files,true,6)?;
         let(profile,mut prefs,view,window)={let state=runner.slot.borrow();let state=state.as_ref().unwrap();let b=state.browser.as_ref().unwrap();
             (state.config_path.clone(),state.session.ui.context_menu.clone(),unsafe{b.current_view()?},b.view_window().context("view")?)};
         let registrations=zsdesk_windows::shell::menu::native_app_registrations()?;
@@ -681,6 +716,8 @@ fn drawn_pages_and_registered_submenus()->Result<()>{
             ("visual-file",vec!["one.txt"],1,false),("visual-folder",vec!["folder"],1,false),("visual-multi",vec!["one.txt","two.txt"],1,false),
             ("visual-background",vec![],1,false),("visual-mixed",vec!["one.txt","folder"],1,false),("visual-seven",vec!["one.txt"],2,true),
             ("visual-more",vec!["one.txt"],2,false),("visual-more-hover",vec!["one.txt"],2,false),
+            ("visual-more-pdf",vec!["sample.pdf"],2,false),("visual-more-word",vec!["sample.docx"],2,false),
+            ("visual-more-archive-file",vec!["sample.zip"],2,false),
             ("visual-more-zip",vec!["one.txt"],3,false),
             ("visual-more-archive",vec!["two.txt"],4,false),("visual-openwith",vec!["one.txt"],2,false),
             ("visual-deep",vec!["one.txt"],3,true),("visual-legacy",vec!["one.txt"],2,true),("visual-archive",vec!["one.txt"],2,true),("visual-new",vec![],2,false)]{
@@ -938,6 +975,9 @@ impl Drop for Runner{fn drop(&mut self){let _=unsafe{DestroyWindow(self.hwnd)};}
 fn pump(ms:u64){let end=Instant::now()+Duration::from_millis(ms);while Instant::now()<end{
     let mut message=MSG::default();for _ in 0..256{if !unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){break;}if message.message!=WM_QUIT{unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}}thread::sleep(Duration::from_millis(3));}}
 fn create(root:&Path,folder:&Path,modern:bool)->Result<Runner>{
+    create_with_items(root,folder,modern,3)
+}
+fn create_with_items(root:&Path,folder:&Path,modern:bool,expected:usize)->Result<Runner>{
     unsafe{InitCommonControlsEx(&INITCOMMONCONTROLSEX{dwSize:size_of::<INITCOMMONCONTROLSEX>()as u32,dwICC:ICC_STANDARD_CLASSES|ICC_BAR_CLASSES|ICC_LISTVIEW_CLASSES})}.ok()?;
     let mut session=storage::default_session();session.tabs=vec![ExplorerTab::new(1,ShellLocation::Path(folder.into()))];session.active_tab=0;session.next_id=2;
     session.ui.context_menu.mode=if modern{zsdesk_core::model::explorer::ContextMenuMode::Windows11}else{zsdesk_core::model::explorer::ContextMenuMode::Original};
@@ -948,8 +988,8 @@ fn create(root:&Path,folder:&Path,modern:bool)->Result<Runner>{
     let hwnd=unsafe{CreateWindowExW(WS_EX_NOACTIVATE,class,windows::core::w!("Quick context menu regression"),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,100,100,1040,720,None,None,Some(instance),Some((&*slot as*const Slot).cast()))}?;
     let runner=Runner{hwnd,slot};unsafe{runner.slot.borrow_mut().as_mut().unwrap().create(hwnd)?;let _=ShowWindow(hwnd,SW_SHOWNOACTIVATE);}
     let deadline=Instant::now()+Duration::from_secs(12);
-    loop{pump(25);if runner.slot.borrow().as_ref().is_some_and(|state|state.pending.is_none()&&state.browser.as_ref().is_some_and(|browser|browser.status().items==3)){break;}
-        ensure!(Instant::now()<deadline,"main Shell view did not materialize sparse files");}
+    loop{pump(25);if runner.slot.borrow().as_ref().is_some_and(|state|state.pending.is_none()&&state.browser.as_ref().is_some_and(|browser|browser.status().items as usize==expected)){break;}
+        ensure!(Instant::now()<deadline,"main Shell view did not materialize {expected} fixture items");}
     Ok(runner)
 }
 fn exercise(root:&Path,desktop_name:&str)->Result<serde_json::Value>{

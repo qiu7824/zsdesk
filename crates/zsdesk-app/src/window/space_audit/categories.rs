@@ -48,6 +48,7 @@ pub(super) enum Category {
     Packages,
     Zip,
     Copies,
+    Retained,
     Attachments,
     CadRecovery,
     Windows,
@@ -62,6 +63,7 @@ impl Category {
     fn classify(x: &Item) -> Self {
         let k = &x.kind;
         match x.review.as_ref().map(|r| &r.inspection) {
+            Some(scan::Inspection::Retained(_)) => return Self::Retained,
             Some(scan::Inspection::Attachments(_)) => return Self::Attachments,
             Some(scan::Inspection::CadRecovery) => return Self::CadRecovery,
             Some(scan::Inspection::Windows) => return Self::Windows,
@@ -157,6 +159,7 @@ impl Category {
             Self::Packages => "npm 与 pip 下载缓存",
             Self::Zip => "已完整解压的 ZIP",
             Self::Copies => "重复文件与多版本旧稿",
+            Self::Retained => "保留的缓存与日志",
             Self::Attachments => "聊天附件",
             Self::CadRecovery => "CAD 自动保存与备份文件",
             Self::Windows => "Windows 磁盘清理",
@@ -178,6 +181,7 @@ impl Category {
             Self::Packages => "离线安装可能受影响",
             Self::Zip => "保留已解压的文件",
             Self::Copies => "内容相同，保留原件",
+            Self::Retained => "仅统计占用，保留",
             Self::Attachments => "按月查看，可定位原文件",
             Self::CadRecovery => "可能用于恢复图纸或其他文件",
             Self::Windows => "由系统评估并确认清理",
@@ -195,6 +199,26 @@ impl Category {
     fn selectable(self) -> bool {
         self <= Self::Copies
     }
+    fn title(self, row: &Item) -> String {
+        match self {
+            Self::Web | Self::Temp | Self::Packages | Self::Manual | Self::Retained
+            | Self::Attachments | Self::Windows => row.kind.clone(),
+            Self::Copies if row.kind.starts_with(tr("版本组")) => "内容相同的旧版本".into(),
+            Self::Copies => "重复的大文件".into(),
+            _ => self.name().to_owned(),
+        }
+    }
+}
+
+// Use the same units as the results page, without cloning action member lists.
+pub(super) fn scan_group(row: &Item) -> (String, usize) {
+    let category = Category::classify(row);
+    let units = if matches!(category, Category::Retained | Category::Attachments) {
+        row.count as usize
+    } else {
+        row.review.as_ref().and_then(|r|r.action.as_ref()).map_or(1, Action::units)
+    };
+    (category.title(row), units)
 }
 struct Block {
     row: Item,
@@ -208,6 +232,23 @@ struct Section {
     units: usize,
 }
 impl Section {
+    fn reason(&self) -> &str {
+        match self.kind {
+            Category::Temp if self.title.contains("日志") => "已过期的运行日志",
+            Category::Temp => "至少 7 天未修改",
+            Category::Web => "可重新生成",
+            Category::Manual => self
+                .blocks
+                .first()
+                .map_or(self.kind.reason(), |x| x.row.advice),
+            Category::Retained => self
+                .blocks
+                .first()
+                .and_then(|b| b.row.retention_reason())
+                .unwrap_or(self.kind.reason()),
+            _ => self.kind.reason(),
+        }
+    }
     fn iter(&self) -> impl Iterator<Item = (&PathBuf, u64)> {
         self.blocks.iter().flat_map(|b| {
             let bucket = b
@@ -261,10 +302,10 @@ impl Board {
     }
     pub fn load(&mut self, input: Vec<Item>) {
         self.reset();
-        let mut map = BTreeMap::<(Category, String), Vec<Block>>::new();
+        let mut map = BTreeMap::<(Category, String, String), Vec<Block>>::new();
         let mut distinct = HashSet::new();
         for row in input {
-            if !distinct.insert(row.path.clone()) {
+            if !distinct.insert(row.result_path().to_owned()) {
                 continue;
             }
             let category = Category::classify(&row);
@@ -274,24 +315,13 @@ impl Board {
             });
             // Keep independently selectable applications separate, including multiple profiles
             // of the same application in a single row. Never group by a user-supplied file name.
-            let title = match category {
-                Category::Web
-                | Category::Temp
-                | Category::Packages
-                | Category::Manual
-                | Category::Attachments
-                | Category::Windows => row.kind.clone(),
-                Category::Copies if row.kind.starts_with(tr("版本组")) => {
-                    "内容相同的旧版本".into()
-                }
-                Category::Copies => "重复的大文件".into(),
-                _ => category.name().to_owned(),
-            };
-            map.entry((category, title))
+            let title = category.title(&row);
+            let reason = row.retention_reason().unwrap_or_default().to_owned();
+            map.entry((category, title, reason))
                 .or_default()
                 .push(Block { row, members });
         }
-        for ((kind, title), mut blocks) in map {
+        for ((kind, title, _), mut blocks) in map {
             blocks.sort_by_key(|x| std::cmp::Reverse(x.row.bytes));
             let bytes = blocks
                 .iter()
@@ -299,7 +329,13 @@ impl Board {
                 .fold(0u64, u64::saturating_add);
             let units = blocks
                 .iter()
-                .map(|x| x.members.as_ref().map_or(1, |v| v.len()))
+                .map(|x| {
+                    if kind == Category::Retained {
+                        x.row.count as usize
+                    } else {
+                        x.members.as_ref().map_or(1, |v| v.len())
+                    }
+                })
                 .sum();
             let section = Section {
                 kind,
@@ -325,6 +361,7 @@ impl Board {
             (
                 !g.kind.selectable(),
                 !g.kind.automatic(),
+                g.kind != Category::Retained,
                 !attachment,
                 month,
                 std::cmp::Reverse(g.bytes),
@@ -353,6 +390,12 @@ impl Board {
     }
     pub(super) fn any_held(&self) -> bool {
         self.groups.iter().any(|g| !g.kind.selectable())
+    }
+    fn retained_bytes(&self) -> u64 {
+        self.groups
+            .iter()
+            .filter(|g| g.kind == Category::Retained)
+            .fold(0, |bytes, g| bytes.saturating_add(g.bytes))
     }
     pub(super) fn attachments_only(&self) -> bool {
         !self.groups.is_empty() && self.groups.iter().all(|g| g.kind == Category::Attachments)
@@ -453,7 +496,11 @@ impl Board {
     }
     fn detail_rows(&self, index: usize) -> Vec<Item> {
         let g = &self.groups[index];
-        let mut out = Vec::with_capacity(g.units);
+        let mut out = Vec::with_capacity(if g.kind == Category::Retained {
+            g.blocks.len()
+        } else {
+            g.units
+        });
         for block in &g.blocks {
             if let Some(entries) = block.members.as_deref() {
                 for (p, len) in entries {
@@ -595,13 +642,7 @@ impl State {
         } else if primary || inspect {
             for (slot, i) in b.group_indices().into_iter().enumerate() {
                 let g = &b.groups[i];
-                let reason = match g.kind {
-                    Category::Temp if g.title.contains("日志") => "已过期的运行日志",
-                    Category::Temp => "超过 7 天未修改",
-                    Category::Web => "可重新生成",
-                    Category::Manual => g.blocks.first().map_or(g.kind.reason(), |x| x.row.advice),
-                    _ => g.kind.reason(),
-                };
+                let reason = g.reason();
                 list::cell(table, slot, 0, &g.title);
                 if inspect {
                     list::cell(table, slot, 1, reason);
@@ -741,10 +782,13 @@ impl State {
                     format!("{title} · 空间清理")
                 };
                 set(self.summary, &heading);
+                let retained = b.retained_bytes();
                 let hint = if monthly {
                     "按月份和类型选择一行查看明细。仅统计占用，不会回收附件。".into()
                 } else if !primary {
                     "本轮不会处理这些项目。点开类别可查看具体原因和位置。".into()
+                } else if b.scope == Scope::All && retained > 0 {
+                    format!("仅推荐项默认勾选。另有 {} 缓存、日志等文件未计入可清理空间，点“强制保护”查看原因。", size(retained))
                 } else if count == 0 {
                     if held > 0 {
                         format!(
@@ -831,27 +875,18 @@ impl State {
                 }
             }
             Page::Working => {
-                set(self.summary, &format!("{title} · 正在清理"));
+                set(self.summary, &format!("{title} · {}",tr("正在清理")));
                 set(
                     self.subhead,
                     "正在复核文件并移入回收站。停止后，已完成的操作仍然保留。",
-                );
-                set(
-                    self.status,
-                    &format!(
-                        "已处理 {} / {} 项，跳过 {} 项",
-                        self.recycled + self.failed,
-                        b.requested,
-                        self.failed
-                    ),
                 );
             }
             Page::Done => {
                 let left = b.requested.saturating_sub(self.recycled + self.failed);
                 let label = if b.stopped {
                     "清理已停止"
-                } else if self.failed != 0 {
-                    "部分项目未处理"
+                } else if self.failed != 0 || left > 0 {
+                    "部分项目已跳过"
                 } else {
                     "清理完成"
                 };
@@ -860,7 +895,7 @@ impl State {
                     (Some(x), Some(y)) => format!("−{}", size(x - y)),
                     _ => "未取得".to_owned(),
                 };
-                set(self.summary, &format!("{title} · {label}"));
+                set(self.summary, &format!("{title} · {}",tr(label)));
                 set(
                     self.subhead,
                     &format!(
@@ -928,10 +963,19 @@ impl State {
             );
         }
         self.refresh_results();
-        set(
-            self.summary,
-            &format!("{}  ·  {} 项", title, self.rows.len()),
-        );
+        let retained = self
+            .rows
+            .first()
+            .is_some_and(|r| r.retention_reason().is_some());
+        let heading = if retained {
+            format!(
+                "{title}  ·  {} 个文件",
+                self.rows.iter().map(|r| r.count).sum::<u64>()
+            )
+        } else {
+            format!("{}  ·  {} 项", title, self.rows.len())
+        };
+        set(self.summary, &heading);
         set(
             self.subhead,
             if issues {
@@ -940,6 +984,8 @@ impl State {
                 "仅统计本月附件。选择文件可打开所在位置，附件不会加入清理。"
             } else if self.rows.first().is_some_and(Item::windows_cleanup) {
                 "选择项目后打开 Windows 磁盘清理，由系统评估并确认。"
+            } else if retained {
+                "按目录汇总保留的文件。选择一行可查看保留原因并定位示例文件。"
             } else if self.reviewing {
                 "强制保护    选择项目查看保留原因和位置。"
             } else {

@@ -21,7 +21,6 @@ pub(super) struct InactivePane {
     pending: Option<NavigationRequest>,
     queued: Option<NavigationRequest>,
     shown_tab: Option<u64>,
-    closed_tabs: Vec<ExplorerTab>,
     view_status: ViewStatus,
     view_mode: (i32, i32),
     search_panel: search_panel::SearchPanel,
@@ -30,6 +29,7 @@ pub(super) struct InactivePane {
     browser_role: BrowserRole,
     bin_contents: BinContents,
     pub(super) native_theme_dark:Option<bool>,
+    pub(super) file_layout: file_layout::Policy,
     fast_search: Option<crate::fast_search::FastSearch>,
     fast_generation: u64,
     fast_submitted: Option<integrated_search::SubmittedSearch>,
@@ -47,9 +47,9 @@ pub(super) struct InactivePane {
 impl Default for InactivePane {
     fn default() -> Self {
         Self { browser:None, browser_source:0, folder_sizes:Default::default(), media:Default::default(), view_hwnd:HWND::default(), navigation_epoch:0, pending:None,
-            queued:None, shown_tab:None, closed_tabs:Vec::new(), view_status:ViewStatus::default(),
+            queued:None, shown_tab:None, view_status:ViewStatus::default(),
             view_mode:(0,0), search_panel:Default::default(), search_scope:None, search_result:None,
-            browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None, fast_search:None, fast_generation:0, fast_submitted:None,
+            browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None,file_layout:Default::default(), fast_search:None, fast_generation:0, fast_submitted:None,
             fast_found:0, search_progress:None, fast_events:Default::default(), fast_reset_pending:false,
             fast_clearing:None, fast_restore:None, wheel_remainder:0, deferred_selection:None, open_requests:Default::default() }
     }
@@ -145,8 +145,8 @@ impl WindowState {
     fn swap_pane_runtime(&mut self) {
         let other=&mut self.other_pane;
         macro_rules! swap { ($($field:ident),+ $(,)?) => { $(std::mem::swap(&mut self.$field,&mut other.$field);)+ }; }
-        swap!(browser,browser_source,folder_sizes,media,view_hwnd,navigation_epoch,pending,queued,shown_tab,closed_tabs,view_status,
-            view_mode,search_panel,search_scope,search_result,browser_role,bin_contents,native_theme_dark,fast_search,fast_generation,
+        swap!(browser,browser_source,folder_sizes,media,view_hwnd,navigation_epoch,pending,queued,shown_tab,view_status,
+            view_mode,search_panel,search_scope,search_result,browser_role,bin_contents,native_theme_dark,file_layout,fast_search,fast_generation,
             fast_submitted,fast_found,search_progress,fast_events,fast_reset_pending,fast_clearing,
             fast_restore,wheel_remainder,deferred_selection,open_requests);
         std::mem::swap(&mut self.session.tabs,&mut self.session.secondary_pane.tabs);
@@ -263,7 +263,7 @@ impl WindowState {
         self.session.ui.dual_pane && self.other_pane.browser.is_some() && !self.session.secondary_pane.tabs.is_empty()
     }
 
-    pub(super) fn close_last_pane_tab(&mut self)->bool {
+    pub(super) fn close_last_pane_tab(&mut self, transferred: bool)->bool {
         if !self.has_other_pane_tabs() {return false;}
         unsafe{self.capture_active();}
         let closed=self.session.active_tab().clone();
@@ -272,7 +272,7 @@ impl WindowState {
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
         self.other_pane=InactivePane::default();self.session.secondary_pane=Default::default();
         self.session.ui.dual_pane=false;
-        super::navigation::remember_closed(&mut self.closed_tabs, closed);
+        if !transferred { self.remember_tabs(vec![closed]); }
         self.search_panel.edit_tab=None;
         self.relayout();self.position_children();unsafe{self.update_address();}
         if let Some(tree)=&self.tree {

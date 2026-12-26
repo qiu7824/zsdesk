@@ -12,6 +12,11 @@ use windows::{core::{HRESULT, Interface, PWSTR}, Win32::{
 use zsdesk_core::model::explorer::PreviewProviderPreference;
 use super::{preview_process::PreviewProcess as QuickPreview, Slot};
 use super::preview_process::selection::ViewSnapshot;
+use super::pane_input::Identity;
+#[path="hover_info.rs"]
+mod info;
+#[cfg(test)]
+pub(super) use info::check_native_card;
 
 const TIMER:usize=5;
 const READY:u32=WM_APP+45;
@@ -20,13 +25,14 @@ const MAX_AGE:Duration=Duration::from_millis(800);
 const UIA_BUDGET:Duration=Duration::from_millis(500);
 const MAX_VISIBLE:usize=256;
 
-struct Context { view:HWND, bounds:RECT, tab:u64, provider:PreviewProviderPreference, dark:bool, snapshot:ViewSnapshot }
+struct Context { view:HWND, bounds:RECT, provider:PreviewProviderPreference, dark:bool, snapshot:ViewSnapshot }
 #[derive(Clone,Copy)]
 struct Request { generation:u64, view:isize, bounds:RECT, point:POINT, created:Instant }
-struct Hit { name:String, _automation_id:String, bounds:RECT }
+struct Hit { name:String, bounds:RECT, info:Option<info::Details> }
+enum Work { Identify(Request), ReadInfo(Hit,PathBuf) }
 struct Reply { generation:u64, hit:Option<Hit> }
 #[derive(Default)]
-struct Mailbox { stop:bool, generation:u64, request:Option<Request>, reply:Option<Reply> }
+struct Mailbox { stop:bool, generation:u64, request:Option<Work>, reply:Option<Reply> }
 struct Shared { mailbox:Mutex<Mailbox>, ready:Condvar }
 
 struct Worker { shared:Arc<Shared>, thread:Option<JoinHandle<()>> }
@@ -38,9 +44,12 @@ impl Worker {
         Some(Self{shared,thread:Some(thread)})
     }
     fn request(&self,request:Request) {
+        self.submit(request.generation,Work::Identify(request));
+    }
+    fn submit(&self,generation:u64,request:Work) {
         if let Ok(mut mailbox)=self.shared.mailbox.lock() {
             if mailbox.stop {return;}
-            mailbox.generation=request.generation;mailbox.reply=None;mailbox.request=Some(request);
+            mailbox.generation=generation;mailbox.reply=None;mailbox.request=Some(request);
             self.shared.ready.notify_one();
         }
     }
@@ -70,12 +79,12 @@ impl Drop for Worker {
 /// Lives beside QuickPreview, outside WindowState's RefCell and COM callbacks.
 pub(super) struct HoverPreview {
     owner:HWND, worker:Option<Worker>, timer:bool, generation:u64,
-    candidate:Option<(Request,u64)>, sent:bool, shown:Option<RECT>,
-    options:Option<(PreviewProviderPreference,bool)>,
+    candidate:Option<(Request,Identity)>, sent:bool, shown:Option<RECT>,
+    options:Option<(PreviewProviderPreference,bool,bool)>, card:Option<info::Card>,
 }
 impl HoverPreview {
     pub(super) fn new(owner:HWND)->Self {
-        Self{owner,worker:None,timer:false,generation:0,candidate:None,sent:false,shown:None,options:None}
+        Self{owner,worker:None,timer:false,generation:0,candidate:None,sent:false,shown:None,options:None,card:None}
     }
     fn timer(&mut self,enabled:bool) {
         if enabled==self.timer{return;}
@@ -84,6 +93,7 @@ impl HoverPreview {
             else {let _=KillTimer(Some(self.owner),TIMER);}}
     }
     fn reset(&mut self,preview:&mut Option<QuickPreview>) {
+        self.card=None;
         self.generation=self.generation.wrapping_add(1);self.candidate=None;self.sent=false;self.shown=None;self.timer(false);
         if let Some(worker)=&self.worker {worker.cancel(self.generation);}
         if preview.as_ref().is_some_and(QuickPreview::is_hover) {*preview=None;}
@@ -93,8 +103,9 @@ impl HoverPreview {
     /// Returns true only for this component's payload-free wake/timer messages.
     pub(super) fn process(&mut self,msg:&MSG,slot:&Slot,preview:&mut Option<QuickPreview>)->bool {
         let ours=msg.hwnd==self.owner && (msg.message==READY || (msg.message==WM_TIMER && msg.wParam.0==TIMER));
-        let enabled=slot.try_borrow().ok().and_then(|slot|slot.as_ref().map(|state|state.session.ui.hover_preview)).unwrap_or(false);
-        if !enabled {
+        let (content,info)=slot.try_borrow().ok().and_then(|slot|slot.as_ref().map(|state|
+            (state.session.ui.hover_preview,state.session.ui.hover_info && state.picker.is_none()))).unwrap_or_default();
+        if !content && !info {
             if self.candidate.is_some() || self.shown.is_some() {self.reset(preview);}
             if let Some(worker)=&self.worker {worker.stop();}
             if self.worker.as_ref().is_some_and(Worker::finished) {self.worker=None;}
@@ -106,11 +117,12 @@ impl HoverPreview {
         let input=(WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message)
             || [WM_LBUTTONDOWN,WM_RBUTTONDOWN,WM_MBUTTONDOWN,WM_XBUTTONDOWN,WM_MOUSEWHEEL,WM_MOUSEHWHEEL,
                 WM_NCLBUTTONDOWN,WM_NCRBUTTONDOWN].contains(&msg.message);
-        let changing=[super::WM_SHELL_NAVIGATED,super::WM_SHELL_NAVIGATION_FAILED,super::WM_LAYOUT,WM_DPICHANGED,WM_SETTINGCHANGE].contains(&msg.message);
+        let changing=[super::WM_SHELL_NAVIGATED,super::WM_SHELL_NAVIGATION_FAILED,super::WM_LAYOUT,
+            super::WM_INPUT_PREFERENCES_CHANGED,crate::language::CHANGED,WM_DPICHANGED,WM_SETTINGCHANGE].contains(&msg.message);
         if input || changing {self.reset(preview);return ours;}
         if !ours && msg.message!=WM_MOUSEMOVE {return false;}
         let Some(context)=context(slot,self.owner) else {self.reset(preview);return ours;};
-        let options=(context.provider,context.dark);
+        let options=(context.provider,context.dark,info);
         if self.options.is_some_and(|old|old!=options) {self.reset(preview);}
         self.options=Some(options);
         let mut point=POINT::default();
@@ -119,40 +131,67 @@ impl HoverPreview {
             return ours;
         }
         if !contains(context.bounds,point) {self.reset(preview);return ours;}
-        if self.shown.is_some_and(|bounds|contains(bounds,point)) && preview.as_ref().is_some_and(QuickPreview::is_open) {return ours;}
+        let identity=context.snapshot.input_identity();
+        let same_view=self.candidate.is_some_and(|(request,previous)|request.view==context.view.0 as isize
+            && previous==identity && request.bounds==context.bounds);
+        if same_view && self.shown.is_some_and(|bounds|contains(bounds,point)) {
+            if self.card.is_some() {
+                if ours {info::dismiss_shell_tip(context.view);}
+                return ours;
+            }
+            if preview.as_ref().is_some_and(QuickPreview::is_open) {return ours;}
+        }
         if self.shown.is_some() {self.reset(preview);}
-        let same=self.candidate.is_some_and(|(request,tab)|request.view==context.view.0 as isize
-            && tab==context.tab && request.bounds==context.bounds && near(request.point,point));
+        let same=same_view && self.candidate.is_some_and(|(request,_)|near(request.point,point));
         if !same {
             // Timer-only activity never begins a preview after typing/clicking.
             if msg.message!=WM_MOUSEMOVE {self.reset(preview);return ours;}
             self.reset(preview);
             self.candidate=Some((Request{generation:self.generation,view:context.view.0 as isize,
-                bounds:context.bounds,point,created:Instant::now()},context.tab));
+                bounds:context.bounds,point,created:Instant::now()},identity));
             self.timer(true);return ours;
         }
         let (request,_)=self.candidate.unwrap();
-        if !self.sent && request.created.elapsed()>=DWELL {
+        let dwell=if info {Duration::from_millis(400)} else {DWELL};
+        if !self.sent && request.created.elapsed()>=dwell {
             if self.worker.as_ref().is_some_and(|worker|worker.stopped() && worker.finished()) {self.worker=None;}
             if self.worker.is_none() {self.worker=Worker::new(self.owner,READY);}
             if let Some(worker)=self.worker.as_ref().filter(|worker|!worker.stopped()) {
                 let request=Request{created:Instant::now(),..request};
-                self.candidate=Some((request,context.tab));worker.request(request);self.sent=true;
+                self.candidate=Some((request,identity));worker.request(request);self.sent=true;
             } else {self.reset(preview);}
         }
         if self.sent {
             let reply=self.worker.as_ref().and_then(Worker::take);
             if let Some(reply)=reply.filter(|reply|reply.generation==self.generation) {
-                let Some(hit)=reply.hit.filter(|hit|contains(hit.bounds,point)) else {self.reset(preview);return ours;};
+                let Some(mut hit)=reply.hit.filter(|hit|contains(hit.bounds,point)) else {self.reset(preview);return ours;};
                 if self.candidate.is_none_or(|(request,_)|request.created.elapsed()>MAX_AGE) {self.reset(preview);return ours;}
+                if let Some(details)=hit.info.take() {
+                    if info && context_matches(slot,self.owner,&context) {
+                        self.card=info::Card::show(slot,point,&details);
+                        if self.card.is_some() {
+                            self.shown=Some(hit.bounds);
+                            info::dismiss_shell_tip(context.view);
+                            return ours;
+                        }
+                    }
+                    self.reset(preview);return ours;
+                }
                 let shell=context.snapshot.view(slot);
                 // All provider calls have finished. Resolve only real Shell items
                 // on the STA, never by turning an automation ID into an index.
                 let path=shell.as_ref().filter(|shell|unsafe {shell.GetWindow()}.ok()==Some(context.view))
-                    .and_then(|shell|resolve_item(shell,&hit.name,false));
+                    .and_then(|shell|resolve_item(shell,&hit.name,if info {Target::Any} else {Target::File}));
                 let still_current=context_matches(slot,self.owner,&context) && unsafe {GetCursorPos(&mut point)}.is_ok()
                     && contains(hit.bounds,point) && !busy(self.owner);
                 if let Some(path)=path.filter(|_|still_current) {
+                    if info {
+                        if let Some(worker)=&self.worker {
+                            worker.submit(self.generation,Work::ReadInfo(hit,path));
+                            return ours;
+                        }
+                        self.reset(preview);return ours;
+                    }
                     if let Ok(opened)=QuickPreview::open_with_options(self.owner,&path,context.provider,context.dark,true) {
                         // A preview provider can pump messages while opening.
                         // Discard the result if navigation/input moved on.
@@ -198,7 +237,7 @@ fn input_context(slot:&Slot,owner:HWND)->Option<Context> {
     if !unsafe{IsWindow(Some(view))}.as_bool(){return None;}
     unsafe {GetWindowRect(view,&mut bounds)}.ok()?;
     if !snapshot.current(slot,false){return None;}
-    Some(Context{view,bounds,tab:snapshot.tab(),provider:snapshot.provider,dark:snapshot.dark,snapshot})
+    Some(Context{view,bounds,provider:snapshot.provider,dark:snapshot.dark,snapshot})
 }
 fn context_matches(slot:&Slot,owner:HWND,expected:&Context)->bool {
     if busy(owner)||!expected.snapshot.current(slot,false){return false;}
@@ -220,18 +259,24 @@ fn worker_main(owner:isize,shared:Arc<Shared>,message:u32) {
     let _=unsafe {automation.SetAutoSetFocus(false)};
     if unsafe {automation.SetConnectionTimeout(200)}.is_err() || unsafe {automation.SetTransactionTimeout(200)}.is_err() {return;}
     loop {
-        let request={
+        let (generation,work)={
             let Ok(mut mailbox)=shared.mailbox.lock() else {break;};
             while !mailbox.stop && mailbox.request.is_none() {
                 let Ok(next)=shared.ready.wait(mailbox) else {return;};mailbox=next;
             }
-            if mailbox.stop {break;} let mut request=mailbox.request.take().unwrap();request.created=Instant::now();request
+            if mailbox.stop {break;} (mailbox.generation,mailbox.request.take().unwrap())
         };
-        let hit=automation_hit(&automation,request);
+        let hit=match work {
+            Work::Identify(request)=>automation_hit(&automation,request),
+            Work::ReadInfo(mut hit,path)=>{
+                hit.info=info::read(&path,||shared.mailbox.lock().map_or(true,|m|m.stop||m.generation!=generation));
+                hit.info.is_some().then_some(hit)
+            }
+        };
         let Ok(mut mailbox)=shared.mailbox.lock() else {break;};
         if mailbox.stop {break;}
-        if mailbox.generation!=request.generation {continue;}
-        mailbox.reply=Some(Reply{generation:request.generation,hit});
+        if mailbox.generation!=generation {continue;}
+        mailbox.reply=Some(Reply{generation,hit});
         let _=unsafe {PostMessageW(Some(HWND(owner as *mut _)),message,WPARAM(0),LPARAM(0))};
     }
 }
@@ -246,8 +291,7 @@ fn automation_hit(automation:&IUIAutomation2,request:Request)->Option<Hit> {
             let raw_bounds=unsafe {element.CurrentBoundingRectangle()}.ok()?;
             let bounds=RECT{left:raw_bounds.left.max(request.bounds.left),right:raw_bounds.right.min(request.bounds.right),top:raw_bounds.top.max(request.bounds.top),bottom:raw_bounds.bottom.min(request.bounds.bottom)};
             let name=unsafe {element.CurrentName()}.ok()?.to_string();
-            let automation_id=unsafe {element.CurrentAutomationId()}.ok()?.to_string();
-            if name.is_empty() || name.len()>1024 || automation_id.len()>1024 || !contains(bounds,request.point)
+            if name.is_empty() || name.len()>1024 || !contains(bounds,request.point)
                 || bounds.left<request.bounds.left || bounds.right>request.bounds.right
                 || bounds.top<request.bounds.top || bounds.bottom>request.bounds.bottom {return None;}
             // Confirm ancestry belongs to the exact DefView, not another list in
@@ -259,7 +303,7 @@ fn automation_hit(automation:&IUIAutomation2,request:Request)->Option<Hit> {
                 if !window.0.is_null() {
                     let view=HWND(request.view as *mut _);
                     if window==view || unsafe {IsChild(view,window)}.as_bool() {
-                        return Some(Hit{name,_automation_id:automation_id,bounds});
+                        return Some(Hit{name,bounds,info:None});
                     }
                     return None;
                 }
@@ -275,7 +319,9 @@ fn automation_hit(automation:&IUIAutomation2,request:Request)->Option<Hit> {
 fn take_string(text:PWSTR)->Option<String> {
     let result=unsafe {text.to_string()}.ok();unsafe {CoTaskMemFree(Some(text.0.cast()))};result
 }
-fn resolve_item(shell:&IShellView,name:&str,folder_only:bool)->Option<PathBuf> {
+#[derive(Clone,Copy)]
+enum Target {File,Folder,Any}
+fn resolve_item(shell:&IShellView,name:&str,target:Target)->Option<PathBuf> {
     let view:IFolderView2=shell.cast().ok()?;
     let count=unsafe {view.ItemCount(SVGIO_ALLVIEW)}.ok()?;
     if count<=0 {return None;}
@@ -299,8 +345,13 @@ fn resolve_item(shell:&IShellView,name:&str,folder_only:bool)->Option<PathBuf> {
         // Ambiguous labels must not preview either item.
         if matched.is_some() {return None;}
         let attributes=unsafe {item.GetAttributes(SFGAO_FILESYSTEM|SFGAO_FOLDER|windows::Win32::System::SystemServices::SFGAO_STREAM)}.ok()?;
-        if folder_only && attributes.0&windows::Win32::System::SystemServices::SFGAO_STREAM.0!=0{return None;}
-        if attributes.0&SFGAO_FILESYSTEM.0==0 || (attributes.0&SFGAO_FOLDER.0!=0)!=folder_only {return None;}
+        if attributes.0&SFGAO_FILESYSTEM.0==0 {return None;}
+        let folder=attributes.0&SFGAO_FOLDER.0!=0;
+        match target {
+            Target::Folder if !folder || attributes.0&windows::Win32::System::SystemServices::SFGAO_STREAM.0!=0=>return None,
+            Target::File if folder=>return None,
+            _=>{}
+        }
         let path=take_string(unsafe {item.GetDisplayName(SIGDN_FILESYSPATH)}.ok()?)?;
         let path=PathBuf::from(path);if !path.is_absolute() {return None;}
         matched=Some(path);
@@ -325,7 +376,7 @@ impl MiddleClick{
             if created.elapsed()>MAX_AGE||reply.generation!=self.generation||!context_matches(slot,self.owner,&context){return true;}
             let Some(hit)=reply.hit else{return true;};
             let shell=context.snapshot.view(slot);
-            if let Some(path)=shell.as_ref().filter(|shell|unsafe{shell.GetWindow()}.ok()==Some(context.view)).and_then(|shell|resolve_item(shell,&hit.name,true)){
+            if let Some(path)=shell.as_ref().filter(|shell|unsafe{shell.GetWindow()}.ok()==Some(context.view)).and_then(|shell|resolve_item(shell,&hit.name,Target::Folder)){
                 // GetItem/GetDisplayName may re-enter the owner or complete a
                 // navigation. Never post a path resolved from that old view.
                 if !context_matches(slot,self.owner,&context){return true;}
@@ -384,7 +435,7 @@ impl MiddleClick{
         let pos=LPARAM(((pt.x as u16 as u32)|((pt.y as u16 as u32)<<16)) as isize);
         let path=match folder_click_item(view,msg.hwnd,pos){
             Some(FolderClickItem::Index(i))=>folder_path_at(&shell,i),
-            Some(FolderClickItem::Label(label))=>resolve_item(&shell,&label,true),
+            Some(FolderClickItem::Label(label))=>resolve_item(&shell,&label,Target::Folder),
             None=>None,
         };
         let Some(path)=path.filter(|_|snapshot.current(slot,false))else{return false;};
@@ -422,7 +473,7 @@ mod tests {
         let worker=Worker{shared:shared.clone(),thread:None};
         let request=Request{generation:1,view:0,bounds:RECT::default(),point:POINT::default(),created:Instant::now()};
         worker.request(request);worker.request(Request{generation:2,..request});
-        assert_eq!(shared.mailbox.lock().unwrap().request.unwrap().generation,2);
+        assert!(matches!(&shared.mailbox.lock().unwrap().request,Some(Work::Identify(Request{generation:2,..}))));
         shared.mailbox.lock().unwrap().reply=Some(Reply{generation:1,hit:None});
         worker.cancel(3);assert!(worker.take().is_none());
         assert!(shared.mailbox.lock().unwrap().request.is_none());

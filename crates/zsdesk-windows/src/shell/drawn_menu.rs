@@ -30,10 +30,10 @@ const CLASS:windows::core::PCWSTR=w!("ZSDesk.ShellFlyout");
 const TIMER:usize=0x5a53464c;
 const MAX_ITEMS:usize=16384;
 const MAX_LEVELS:usize=32;
-const HOVER_DELAY:Duration=Duration::from_millis(300);
+const HOVER_DELAY:Duration=Duration::from_millis(160);
 const MORE_PREPARE_DELAY:Duration=Duration::from_millis(90);
 const OPEN_WITH_HOVER_DELAY:Duration=Duration::from_millis(120);
-const AIM_DELAY:Duration=Duration::from_millis(450);
+const AIM_DELAY:Duration=Duration::from_millis(260);
 // Independently measured Shell popup metrics. Generic application flyouts keep
 // their own layout; these values describe the Shell's command strip and body.
 const SHELL_TEXT_LEFT_DIP:f32=44.;
@@ -49,12 +49,36 @@ const TOOLBAR_PADDING_DIP:f32=2.;
 const TOOLBAR_LABEL_DIP:f32=12.;
 const TOOLTIP_DELAY:Duration=Duration::from_millis(650);
 thread_local!{
+    static POPUP_TIMES: Cell<PopupTimes> = const { Cell::new(PopupTimes::empty()) };
     static ACTIVE:Cell<bool>=const{Cell::new(false)};
     static TEARING_DOWN:Cell<bool>=const{Cell::new(false)};
     static CANCEL:Cell<bool>=const{Cell::new(false)};
     static ROOT:Cell<HWND>=const{Cell::new(HWND(std::ptr::null_mut()))};
     static SNAPSHOT:RefCell<serde_json::Value>=const{RefCell::new(serde_json::Value::Null)};
     static GRAPHICS:RefCell<Option<Rc<Gfx>>>=const{RefCell::new(None)};
+}
+#[derive(Copy, Clone, serde::Serialize)]
+pub struct PopupTimes {
+    pub opened: u32,
+    pub slowest_open_us: u64,
+    pub slowest_handler_us: u64,
+    pub prepare_more_us: u64,
+}
+impl PopupTimes {
+    const fn empty() -> Self {
+        Self { opened: 0, slowest_open_us: 0, slowest_handler_us: 0, prepare_more_us: 0 }
+    }
+}
+pub fn reset_popup_times() { POPUP_TIMES.with(|t| t.set(PopupTimes::empty())); }
+pub fn popup_times() -> PopupTimes { POPUP_TIMES.with(Cell::get) }
+fn note_popup(open: Instant, handler_us: u64) {
+    POPUP_TIMES.with(|cell| {
+        let mut t = cell.get();
+        t.opened = t.opened.saturating_add(1);
+        t.slowest_open_us = t.slowest_open_us.max(open.elapsed().as_micros() as u64);
+        t.slowest_handler_us = t.slowest_handler_us.max(handler_us);
+        cell.set(t);
+    });
 }
 pub(super) fn is_open()->bool{ACTIVE.with(Cell::get)}
 pub(super) fn renderer_ready()->bool{GRAPHICS.with(|slot|slot.borrow().is_some())}
@@ -155,8 +179,9 @@ impl Provider{
                 }
             }
         }
-        super::menu_catalog::popup_path(self.root,menu,&self.context)
-            .is_some_and(|path|path.len()==1&&path[0]=="verb:newfolder")
+        // Only a direct child of the root can be ShellNew. A full walk here
+        // queried unrelated extension verbs again for every nested popup.
+        false
     }
     /// A callback is delivered to exactly one highest supported Shell interface.
     fn message(&self,message:u32,wp:WPARAM,lp:LPARAM)->Option<LRESULT>{
@@ -167,7 +192,13 @@ impl Provider{
             && self.options.show_seven_zip && self.options.show_wps) {return;}
         if menu==self.root{super::filter_native_menu(menu,&self.context,&self.options);}
         else if let Some(path)=super::menu_catalog::popup_path(self.root,menu,&self.context){super::filter_native_menu_at(menu,&self.context,&self.options,&path,false);}}
-    fn initialize(&self,menu:HMENU,index:u32){self.message(WM_INITMENUPOPUP,WPARAM(menu.0 as usize),LPARAM(index as isize));self.filter(menu);}
+    fn initialize(&self,menu:HMENU,index:u32)->u64{
+        let started=Instant::now();
+        self.message(WM_INITMENUPOPUP,WPARAM(menu.0 as usize),LPARAM(index as isize));
+        let us=started.elapsed().as_micros() as u64;
+        self.filter(menu);
+        us
+    }
     fn uninitialize(&self,menu:HMENU){self.message(WM_UNINITMENUPOPUP,WPARAM(menu.0 as usize),LPARAM(0));}
     fn selection(&self,level:&Level,row:Option<usize>,mouse:bool){
         if let Some(item)=row.and_then(|row|level.items.get(row)).filter(|item|!item.variants){
@@ -343,10 +374,11 @@ fn measure_items(items:&[Item],gfx:&Gfx,metrics:Metrics,new_popup:bool,text_left
     layout.content_height=y+metrics.px(SHELL_VERTICAL_PADDING_DIP);(layout,toolbar,accelerator_width)
 }
 fn open_level(provider:&Provider,gfx:&Gfx,owner:HWND,menu:HMENU,index:u32,place:Place,initialized:bool,variant_label:Option<String>)->Result<Option<Level>>{
+    let started=Instant::now();
     let reference=match place{Place::Root(point)=>point,Place::Beside{parent,top}=>POINT{x:parent.right,y:top}};
     let(work,dpi)=monitor_at(reference);let metrics=Metrics::new(dpi);
     let native_page=variant_label.is_none();
-    if native_page&&!initialized{provider.initialize(menu,index);}
+    let handler_us=if native_page&&!initialized{provider.initialize(menu,index)}else{0};
     let result=(||{
         let mut items=read_items(provider,menu,gfx,metrics)?;
         variant_rows(provider,menu,&mut items,variant_label.as_deref());
@@ -363,6 +395,7 @@ fn open_level(provider:&Provider,gfx:&Gfx,owner:HWND,menu:HMENU,index:u32,place:
         Ok(Some(Level{menu,hwnd,frame_id:hwnd.0 as usize,body:Bounds::new(x,y,x+width,y+height),metrics,layout,items,toolbar,accelerator_width,text_left_dip,keyboard_focus:false,variant_label,suspended:false,scroll:0.,highlight:None,pressed:None,open_child:None,surface:None,initialized:native_page}))
     })();
     if native_page&&!matches!(result,Ok(Some(_))){provider.uninitialize(menu);}
+    if menu!=provider.root {note_popup(started,handler_us);}
     result
 }
 
@@ -530,8 +563,14 @@ impl Session{
         let item = &self.levels[depth].items[row];
         if item.more_page() && item.selectable()
             && unsafe { GetSubMenu(self.provider.root, item.position as i32) } == item.submenu {
+            let started=Instant::now();
             self.provider.message(super::super::compact_commands::PREPARE_MORE,
                 WPARAM(item.submenu.0 as usize), LPARAM(0));
+            POPUP_TIMES.with(|cell| {
+                let mut t=cell.get();
+                t.prepare_more_us=t.prepare_more_us.max(started.elapsed().as_micros() as u64);
+                cell.set(t);
+            });
         }
     }
     fn hide_tooltip(&mut self){if let Some(tip)=&mut self.tooltip{tip.hide();}self.tip_target=None;self.tip_shown=false;}
@@ -808,7 +847,10 @@ pub(super) fn track_initialized(owner:HWND,menu:HMENU,point:POINT,context:&ICont
                         // Use delivered pointer coordinates. A global cursor
                         // query can race queued input or another desktop.
                         if hit(&session.levels,previous).is_some_and(|(at,hit)|at==depth&&hit==Some(row)){
-                            session.highlight(depth,Some(row),true,&gfx,&colors)?;session.close_from(depth+1);
+                            session.highlight(depth,Some(row),true,&gfx,&colors)?;
+                            // Re-entering the current parent must not tear down and
+                            // synchronously reinitialize an already open extension.
+                            if session.levels[depth].open_child!=Some(row){session.close_from(depth+1);}
                             if session.levels[depth].items[row].opens_on_hover(){session.activate(depth,row,&gfx,&colors,false)?}
                             else{session.prepare_more(depth,row);session.present(depth,&gfx,&colors)?;Step::Continue}
                         }else{Step::Continue}
@@ -1027,7 +1069,7 @@ pub(super) fn track_initialized(owner:HWND,menu:HMENU,point:POINT,context:&ICont
         cascade.verb=Some("openas".into());
         assert_eq!(cascade.hover_delay(),Duration::from_millis(120));
         cascade.verb=Some("newfolder".into());
-        assert_eq!(cascade.hover_delay(),Duration::from_millis(300));
+        assert_eq!(cascade.hover_delay(),Duration::from_millis(160));
         cascade.verb=Some("zsdesk.more".into());
         cascade.submenu=HMENU(1usize as *mut _);
         assert!(!cascade.opens_on_hover());

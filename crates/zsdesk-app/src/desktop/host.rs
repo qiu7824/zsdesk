@@ -451,7 +451,7 @@ impl DesktopHost {
     pub fn menu_dark(&self) -> bool {
         use zsdesk_core::model::explorer::ColorScheme;
         let scheme = crate::storage::load(&self.explorer_config)
-            .inspect(|s|zsdesk_windows::shell::file_transfer::configure_fast_operations(s.ui.fast_move,s.ui.fast_delete))
+            .inspect(|s|zsdesk_windows::shell::file_transfer::configure_fast_operations(&s.ui))
             .map(|session| session.ui.appearance.color_scheme).unwrap_or(ColorScheme::System);
         match scheme { ColorScheme::Dark => true, ColorScheme::Light => false, ColorScheme::System => zsdesk_windows::theme::system_dark_mode() }
     }

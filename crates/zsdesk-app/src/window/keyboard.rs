@@ -71,7 +71,7 @@ pub(super) fn execute(view: &IShellView, owner: HWND, action: FileShortcut) -> R
         };
     }
     if action==FileShortcut::Paste&&file_transfer::has_filesystem_clipboard(){
-        if let Some(path)=file_transfer::filesystem_folder_path(view).ok().flatten(){if file_transfer::try_paste_files(unsafe{view.GetWindow()?},&path)?{return Ok(());}}
+        if let Some(path)=file_transfer::filesystem_folder_path(view).ok().flatten(){if file_transfer::try_paste_into_shell_folder(unsafe{view.GetWindow()?},&path)?{return Ok(());}}
     }
     if action == FileShortcut::InvertSelection { return zsdesk_windows::shell::commands::invert_view_selection(view); }
     if matches!(action, FileShortcut::Undo | FileShortcut::Redo) {

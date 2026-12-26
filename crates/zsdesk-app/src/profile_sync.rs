@@ -140,6 +140,8 @@ const PREFS: &[&str] = &[
     "open_folders_in_new_tab",
     "new_tab_sources",
     "navigation_spacing",
+    "file_list_spacing",
+    "file_area_margin",
     "navigation_style",
     "file_size_unit",
     "confirm_close_tab",
@@ -177,6 +179,7 @@ const PREFS: &[&str] = &[
     "search_idle_seconds",
     "space_preview",
     "hover_preview",
+    "hover_info",
     "archives_open_externally",
     "preview_provider",
     "navigation_auto_expand",
@@ -233,9 +236,13 @@ fn merge_settings(local: &ExplorerUi, prefs: &Value) -> Result<ExplorerUi> {
     }
     let encoded = serde_json::to_string(&value)?;
     drop(value);
-    let ui: ExplorerUi = serde_json::from_str(&encoded)?;
+    let mut ui: ExplorerUi = serde_json::from_str(&encoded)?;
+    // A profile from before info cards can still explicitly select previews.
+    if ui.hover_preview && !map.contains_key("hover_info") { ui.hover_info = false; }
+    if ui.hover_info { ui.hover_preview = false; }
     ensure!(
         (0..=10000).contains(&ui.side_tabs_width)
+            && matches!(ui.file_area_margin, 0 | 4 | 8 | 12)
             && (0..=10000).contains(&ui.preview_width.unwrap_or(0))
             && (0..=10000).contains(&ui.details_width.unwrap_or(0))
             && (0..=10000).contains(&ui.tree_width)

@@ -73,6 +73,207 @@ fn native_readonly_audit_and_cancel() -> Result<()> {
     };
     assert!(state.borrow().job.is_none());
     render(dialog.0, &root, "home.bmp")?;
+    // Use a synthetic worker channel to exercise real progress messages and
+    // the stop/finish transitions without starting a file operation.
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows::Win32::UI::Shell::{DefSubclassProc,RemoveWindowSubclass,SetWindowSubclass};
+        use std::sync::atomic::AtomicUsize;
+        static TEXT_WRITES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn count_text(h: HWND, msg:u32, wp:WPARAM, lp:LPARAM, _:usize, _:usize) -> LRESULT {
+            if msg == WM_SETTEXT { TEXT_WRITES.fetch_add(1,Ordering::Relaxed); }
+            unsafe { DefSubclassProc(h,msg,wp,lp) }
+        }
+        let px = state.borrow().dpi;
+        let resize = |w, h, dpi| unsafe {
+            SetWindowPos(dialog.0,None,0,0,dip(w,dpi),dip(h,dpi),SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER)
+        };
+        let visible = |h| unsafe { GetWindowLongW(h,GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 };
+        let text = |h| {
+            let mut buf = [0u16;256];
+            let n=unsafe { GetWindowTextW(h,&mut buf) } as usize;
+            String::from_utf16_lossy(&buf[..n])
+        };
+        for stop in [false,true] {
+            resize(940,620,px)?;
+            let (tx,rx)=mpsc::channel();
+            let cancel=Arc::new(AtomicBool::new(false));
+            {
+                let mut s=state.borrow_mut();
+                s.visual.cleanup.replace(Some(live_recycle::Report::fixture()));
+                s.current_disk=s.cards.iter().find(|d|d.system).cloned();
+                s.job=Some(Job{cancel:cancel.clone(),rx});
+                s.mode=Mode::Drive;
+                s.board.page=Page::Working;
+                s.board.requested=248;
+                s.batch=true;
+                s.recycled=0;
+                s.failed=0;
+                set(s.stop,tr("停止回收"));
+                s.update_panel();
+                s.toggle();
+                assert!(visible(s.live_panel) && !visible(s.progress_bar));
+                assert!(!visible(s.subhead) && !visible(s.notice));
+                for h in [s.status,s.summary,s.live_panel] {
+                    assert!(unsafe{SetWindowSubclass(h,Some(count_text),299,0)}.as_bool());
+                }
+                TEXT_WRITES.store(0,Ordering::Relaxed);
+                for n in [12,20,29,102] {
+                    tx.send(Ok(Event::Settled(root.clone(),n,0,None,n as u64 * 8_446_461))).unwrap();
+                }
+                for n in 1..=21 {
+                    tx.send(Ok(Event::RecycleProgress(n,0,n as u64 * 8_446_461))).unwrap();
+                }
+                s.poll();
+                assert!(text(s.live_panel).contains("184 / 248"));
+                assert_eq!(TEXT_WRITES.load(Ordering::Relaxed),1);
+                s.poll();
+                assert_eq!(TEXT_WRITES.load(Ordering::Relaxed),1);
+                for h in [s.status,s.summary,s.live_panel] {
+                    assert!(unsafe{RemoveWindowSubclass(h,Some(count_text),299)}.as_bool());
+                }
+                s.visual.contrast.set(true);
+                s.layout(s.hwnd);
+                assert!(visible(s.progress_bar) && !visible(s.live_panel));
+                assert_eq!(unsafe{SendMessageW(s.progress_bar,PBM_GETPOS,None,None)}.0,184);
+                assert_eq!(unsafe{GetWindowLongW(s.progress_bar,GWL_STYLE)} as u32 & PBS_MARQUEE,0);
+                s.visual.contrast.set(false);
+                s.layout(s.hwnd);
+            }
+            if stop {
+                button(STOP);
+                assert!(cancel.load(Ordering::Acquire));
+                assert!(!unsafe{IsWindowEnabled(state.borrow().stop)}.as_bool());
+                tx.send(Ok(Event::Settled(root.clone(),21,1,Some("文件已变化".into()),21*8_446_461))).unwrap();
+            } else {
+                render(dialog.0,&root,"cleanup-live.bmp")?;
+                resize(690,418,px)?;
+                render(dialog.0,&root,"cleanup-compact.bmp")?;
+                resize(940,620,px)?;
+                let before=state.borrow().visual.palette.replace(crate::utility_panel::dialog_palette(true));
+                state.borrow().apply_theme();
+                render(dialog.0,&root,"cleanup-dark.bmp")?;
+                state.borrow().visual.palette.set(before);
+                let mut prefs=crate::storage::default_session();
+                prefs.ui.interface_text_percent=150;
+                crate::storage::save(&root.join("profile.json"),&prefs)?;
+                state.borrow_mut().refresh_style(true);
+                resize(940,620,px*3/2)?;
+                render(dialog.0,&root,"cleanup-large.bmp")?;
+                prefs.ui.interface_text_percent=100;
+                crate::storage::save(&root.join("profile.json"),&prefs)?;
+                state.borrow_mut().refresh_style(true);
+                resize(940,620,px)?;
+                for n in [78,7] {
+                    tx.send(Ok(Event::Settled(root.clone(),n,0,None,n as u64*8_446_461))).unwrap();
+                }
+            }
+            tx.send(Ok(Event::BatchDone)).unwrap();
+            {
+                let mut s=state.borrow_mut();
+                s.poll();
+                assert_eq!(s.board.page,Page::Done);
+                assert!(visible(s.live_panel) && !visible(s.status) && !visible(s.progress_bar));
+                assert_eq!(s.board.stopped,stop);
+                assert_eq!((s.recycled,s.failed),if stop {(184,1)} else {(248,0)});
+                assert_eq!(s.board.moved,s.recycled as u64*8_446_461);
+                // Deterministic test values, independent of real volume space.
+                s.visual.cleanup.borrow_mut().as_mut().unwrap().finish(Some(100),Some(100));
+            }
+            if stop {
+                resize(690,418,px)?;
+                render(dialog.0,&root,"cleanup-stopped.bmp")?;
+                {
+                    let s=state.borrow();
+                    let mut slot=s.visual.cleanup.borrow_mut();
+                    let report=slot.as_mut().unwrap();
+                    assert!(!report.scroll_by_wheel(60));
+                    assert!(report.scroll_by_wheel(60));
+                }
+                button(REVIEW);
+                assert_eq!(state.borrow().board.page, Page::Issues);
+                button(BACK);
+                assert_eq!(state.borrow().board.page, Page::Done);
+                assert!(visible(state.borrow().live_panel));
+            } else {
+                render(dialog.0,&root,"cleanup-done.bmp")?;
+            }
+            button(board::FINISH);
+            assert!(state.borrow().visual.cleanup.borrow().is_none());
+        }
+    }
+    // Drive the actual scan controls with a private channel. No real volume
+    // scan, clipboard, transfer or recycle operation is started.
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let resize = |w, h| unsafe {
+            SetWindowPos(dialog.0, None, 0, 0, w, h, SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER)
+        };
+        let px = state.borrow().dpi;
+        resize(dip(940,px),dip(448,px))?;
+        {
+            let mut s = state.borrow_mut();
+            s.current_disk=s.cards.iter().find(|d|d.system).cloned();
+            s.job=Some(Job { cancel:cancel.clone(),rx });
+            s.mode=Mode::Drive;
+            s.visual.scan.replace(live_scan::Snapshot::new(Mode::Drive));
+            set(s.stop,tr("取消扫描"));
+            set(s.switch,tr("切换磁盘"));
+            s.scan_stage(Mode::Applications);
+            s.toggle();
+            assert!(!unsafe{ IsWindowEnabled(s.early) }.as_bool());
+            assert!(unsafe{GetWindowLongW(s.live_panel,GWL_STYLE)} as u32 & WS_VISIBLE.0!=0);
+        }
+        render(dialog.0, &root, "scan-start.bmp")?;
+        let mut held=scan::skipped_detail("仅统计".to_owned());
+        held.inspection=scan::Inspection::Retained("未满 14 天，保留".into());
+        tx.send(Ok(Event::Hit(Item{path:root.clone(),sample:root.join("example.tmp"),
+            kind:"应用缓存".into(),advice:"仅统计",count:4897,days:2,bytes:1<<30,review:Some(held)}))).unwrap();
+        tx.send(Ok(Event::Stage(Mode::Development))).unwrap();
+        tx.send(Ok(Event::Progress(581))).unwrap();
+        {
+            let mut s=state.borrow_mut();
+            s.poll();
+            s.visual.scan.borrow_mut().preview();
+            s.update_scan_status(true);
+            assert!(unsafe{IsWindowEnabled(s.early)}.as_bool());
+            assert!(s.choices().is_empty());
+        }
+        render(dialog.0,&root,"scan-live.bmp")?;
+        resize(dip(690,px),dip(418,px))?;
+        assert!(!{
+            let mut buf = [0u16; 256];
+            let len = unsafe { GetWindowTextW(state.borrow().notice, &mut buf) } as usize;
+            String::from_utf16_lossy(&buf[..len]).contains(tr("扫描不会修改文件"))
+        });
+        render(dialog.0,&root,"scan-compact.bmp")?;
+        resize(dip(940,px),dip(448,px))?;
+        let before=state.borrow().visual.palette.replace(crate::utility_panel::dialog_palette(true));
+        state.borrow().apply_theme();
+        render(dialog.0,&root,"scan-dark.bmp")?;
+        state.borrow().visual.palette.set(before);
+        state.borrow().apply_theme();
+        {
+            let mut prefs=crate::storage::default_session();
+            prefs.ui.interface_text_percent=150;
+            crate::storage::save(&root.join("profile.json"), &prefs)?;
+            state.borrow_mut().refresh_style(true);
+            resize(dip(940,px*3/2),dip(448,px*3/2))?;
+            render(dialog.0,&root,"scan-large.bmp")?;
+            prefs.ui.interface_text_percent=100;
+            crate::storage::save(&root.join("profile.json"), &prefs)?;
+            state.borrow_mut().refresh_style(true);
+            assert_eq!(state.borrow().dpi,px);
+            resize(dip(940,px),dip(448,px))?;
+        }
+        button(EARLY);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(state.borrow().job.is_none() && state.borrow().results);
+        assert!(state.borrow().board.any_held() && state.borrow().choices().is_empty());
+        button(BACK);
+    }
     for cmd in [CURRENT, PRESETS] {
         button(cmd);
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -541,6 +742,42 @@ fn native_drive_picker_checkboxes_switch_and_confirm_boundary() -> Result<()> {
     assert_eq!(ticket.borrow().board.page, Page::Inspect);
     assert!(ticket.borrow().choices().is_empty());
     render(dialog.0, &out, "protected-categories.bmp")?;
+    // Several reasons may share the same cache root. The displayed file count
+    // is the sum of the files in the retained groups, never the number of rows.
+    {
+        let mut s = ticket.borrow_mut();
+        let root = out.join("Cache");
+        let held = |leaf: &str, reason: &str, count, bytes| {
+            let mut review = scan::skipped_detail(reason.to_owned());
+            review.inspection = scan::Inspection::Retained(reason.to_owned());
+            Item {
+                path: root.clone(), sample: root.join(leaf), kind: "Edge 网页缓存".into(),
+                bytes, count, days: 2, advice: "仅统计，保留", review: Some(review),
+            }
+        };
+        let recent = held("f_aabbcc", "未满 14 天，保留", 9, 3 << 20);
+        s.board.load(vec![
+            recent.clone(), recent,
+            held("index", "近期缓存仍需使用索引和数据块", 2, 1 << 20),
+        ]);
+        s.show_groups();
+        assert!(text(s.subhead).contains("4.00 MiB"));
+        assert!(text(s.review).contains("11"));
+        assert!(text(s.board.filters[0]).contains("0 B"));
+        assert!(s.choices().is_empty() && !s.board.any_eligible());
+        s.show_other();
+        assert_eq!(s.board.group_indices().len(), 2);
+        assert!(s.choices().is_empty());
+    }
+    render(dialog.0, &out, "held-cache.bmp")?;
+    ticket.borrow_mut().open_row(0);
+    {
+        let s = ticket.borrow();
+        assert!(text(s.summary).contains("9 个文件"));
+        assert!(text(s.detail).contains("未满 14 天"));
+        assert!(!shown(s.recycle) && s.choices().is_empty());
+    }
+    cmd(BACK);
     // Opening an explicitly selected chat folder goes straight to the
     // read-only months. Neither group nor detail selection grants consent.
     let chat = out.join("xwechat_files");

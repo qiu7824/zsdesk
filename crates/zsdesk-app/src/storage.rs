@@ -9,6 +9,8 @@ use zsdesk_core::model::explorer::{Bookmark,ExplorerSession,SearchPreferences};
 
 #[path = "portable_import.rs"]
 pub(crate) mod portable;
+#[path = "closed_tabs.rs"]
+pub(crate) mod closed_tabs;
 
 // A process may host several window threads. Serialize their read/merge/write
 // transactions, not only the final rename, and never share a temporary file.
@@ -214,6 +216,7 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.set_tab_sources(saved.ui.tab_sources());
         next.ui.reuse_folder_tabs=saved.ui.reuse_folder_tabs;
         next.ui.limit_folder_tabs=saved.ui.limit_folder_tabs;
+        next.ui.closed_tab_limit=saved.ui.closed_tab_limit;
         next.ui.auto_name_width=saved.ui.auto_name_width;
         next.ui.manual_name_widths.clone_from(&saved.ui.manual_name_widths);
         next.ui.quick_sort_bar=saved.ui.quick_sort_bar;
@@ -222,10 +225,15 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.folder_color_marks=saved.ui.folder_color_marks;
         next.ui.thumbnail_folder_sizes=saved.ui.thumbnail_folder_sizes;
         next.ui.ctrl_click_folder_tab=saved.ui.ctrl_click_folder_tab;
+        next.ui.hover_info=saved.ui.hover_info;
+        next.ui.hover_preview=saved.ui.hover_preview;
         next.ui.pinned_folders.clone_from(&saved.ui.pinned_folders);
+        next.ui.fast_copy=saved.ui.fast_copy;
         next.ui.fast_move=saved.ui.fast_move;
         next.ui.fast_delete=saved.ui.fast_delete;
         next.ui.navigation_spacing=saved.ui.navigation_spacing;
+        next.ui.file_list_spacing=saved.ui.file_list_spacing;
+        next.ui.file_area_margin=saved.ui.file_area_margin;
         next.ui.navigation_style=saved.ui.navigation_style;
         next.ui.file_size_unit=saved.ui.file_size_unit;
         next.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
@@ -332,9 +340,14 @@ mod tests {
             ui.navigation_show_recycle_bin=false;
             ui.navigation_expand_this_pc=Some(true);
             ui.navigation_spacing=zsdesk_core::model::explorer::NavigationSpacing::Relaxed;
+            ui.file_list_spacing=zsdesk_core::model::explorer::FileListSpacing::Compact;
+            ui.file_area_margin=8;
             ui.navigation_style=zsdesk_core::model::explorer::NavigationStyle::Classic;
             ui.set_tab_sources(zsdesk_core::model::explorer::NewTabSources { bookmarks:true,tree:true,..Default::default() });
             ui.navigation_auto_expand=Some(false);
+            ui.fast_copy=false;
+            ui.closed_tab_limit=37;
+            ui.hover_info=true;
             ui.file_dialog_takeover=false;
             ui.double_click_close_tab=false;
             ui.close_window_on_last_tab=false;
@@ -343,8 +356,12 @@ mod tests {
             save_window_with_shared_preferences(&path,&stale,secondary,&stale.ui.search_preferences(),&stale.bookmarks)?;
             let ui=load(&path)?.ui;
             assert!(!ui.mouse_gestures && !ui.navigation_show_network && !ui.navigation_show_recycle_bin);
+            assert!(!ui.fast_copy && !ui.fast_move && !ui.fast_delete);
+            assert_eq!(ui.closed_tab_limit,37);
+            assert!(ui.hover_info && !ui.hover_preview);
             assert_eq!((ui.navigation_expand_this_pc,ui.navigation_auto_expand),(Some(true),Some(false)));
             assert_eq!(ui.navigation_spacing,zsdesk_core::model::explorer::NavigationSpacing::Relaxed);
+            assert_eq!((ui.file_list_spacing, ui.file_area_margin),(zsdesk_core::model::explorer::FileListSpacing::Compact,8));
             assert_eq!(ui.navigation_style,zsdesk_core::model::explorer::NavigationStyle::Classic);
             assert!(ui.tab_sources().bookmarks && ui.tab_sources().tree && !ui.tab_sources().files);
             assert!(!ui.file_dialog_takeover && !ui.double_click_close_tab && !ui.close_window_on_last_tab);

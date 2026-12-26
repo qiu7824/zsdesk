@@ -407,7 +407,7 @@ pub(super) fn poll(owner:HWND){
                     MenuOutcome::Cut=>file_transfer::copy_view(&session.view,window,true),
                     MenuOutcome::Delete{permanent}=>file_transfer::delete_paths(window,file_transfer::paths_from_pidls(&session.pidls)?,permanent),
                     MenuOutcome::Paste=>{
-                        file_transfer::paste(window,destination.as_deref().ok_or_else(||failure(zsdesk_core::i18n::text("当前目录不支持路径粘贴")))?)
+                        file_transfer::paste_into_shell_folder(window,destination.as_deref().ok_or_else(||failure(zsdesk_core::i18n::text("当前目录不支持路径粘贴")))?)
                     },_=>unreachable!(),
                 }
             })();

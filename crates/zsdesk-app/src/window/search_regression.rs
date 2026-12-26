@@ -8,6 +8,7 @@ use zsdesk_core::model::explorer::TabPlacement;
 #[link(name = "user32")]
 unsafe extern "system" {
     fn CreateDesktopW(name: *const u16, device: *const u16, mode: *const c_void, flags: u32, access: u32, attributes: *const c_void) -> *mut c_void;
+    fn OpenDesktopW(name: *const u16, flags: u32, inherit: i32, access: u32) -> *mut c_void;
     fn SetThreadDesktop(desktop: *mut c_void) -> i32;
     fn CloseDesktop(desktop: *mut c_void) -> i32;
 }
@@ -439,6 +440,17 @@ fn search_tab_state(runner: &OwnedRunner, output: &Path) -> Result<Value> {
 fn run(output: &Path) -> Result<Value> {
     unsafe { OleInitialize(None)?; }
     let _apartment = Apartment;
+    struct MenuWorkers;
+    impl Drop for MenuWorkers {
+        fn drop(&mut self) {
+            crate::context_menu_process::shutdown_idle_worker();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while crate::context_menu_process::pending_workers() > 0 && Instant::now() < deadline {
+                pump(10);
+            }
+        }
+    }
+    let _workers = MenuWorkers;
     let runner = create_runner(output)?;
     let focus = address_focus(&runner)?;
     let submit = address_submit(&runner, output)?;
@@ -455,20 +467,59 @@ fn run(output: &Path) -> Result<Value> {
         unsafe { state.close_group(active, false); }
         ensure!(state.search_panel.tabs.len() == 1 && state.search_panel.tabs.contains_key(&kept),
             "closed tabs retained search state");
-        ensure!(state.closed_tabs.len() == 20, "closed history was not bounded during group close");
+        ensure!(state.closed_tabs.len() == 10, "closed history was not bounded during group close");
         let latest = state.closed_tabs.last().unwrap().id;
         let chosen = state.closed_tabs[3].id;
         unsafe { state.reopen_closed_tab(chosen); }
-        ensure!(state.closed_tabs.len() == 19 && state.closed_tabs.last().unwrap().id == latest
+        ensure!(state.closed_tabs.len() == 9 && state.closed_tabs.last().unwrap().id == latest
             && state.closed_tabs.iter().all(|t| t.id != chosen), "restored the wrong tab");
-        println!("Search drafts: 80 -> 1, restore history: 20 -> 19, latest preserved");
+        println!("Search drafts: 80 -> 1, restore history: 10 -> 9, latest preserved");
     }
     wait_navigation(&runner)?;
     let search = search_close_race(&runner)?;
     let tab_search = search_tab_state(&runner, output)?;
+    let last_folder = output.join("关闭窗口时的文件夹");
+    fs::create_dir_all(&last_folder)?;
+    {
+        let mut guard = runner.slot.borrow_mut();
+        let state = guard.as_mut().unwrap();
+        state.session.ui.confirm_close_window = false;
+        state.apply_interface_choice("closed-tab-limit-7");
+        ensure!(state.session.ui.closed_tab_limit == 7 && state.closed_tabs.len() <= 7);
+        unsafe { state.fresh_tab(ShellLocation::Path(last_folder.clone())); }
+    }
+    wait_navigation(&runner)?;
+    send(runner.hwnd, WM_CLOSE, 0, LPARAM(0));
+    ensure!(!unsafe { IsWindow(Some(runner.hwnd)) }.as_bool(), "window did not close");
     drop(runner);
     pump(25);
-    Ok(json!({"address":focus,"address_submit":submit,"tabs":tabs,"search":search,"tab_search":tab_search,"physical_input_generated":false}))
+    Ok(json!({"address":focus,"address_submit":submit,"tabs":tabs,"search":search,"tab_search":tab_search,
+        "closed_tab_limit":7,"physical_input_generated":false}))
+}
+
+fn verify_restart(output: &Path) -> Result<()> {
+    unsafe { OleInitialize(None)?; }
+    let _apartment = Apartment;
+    let last_folder = output.join("关闭窗口时的文件夹");
+    let profile = output.join("profile/explorer-session.json");
+    ensure!(storage::load(&profile)?.ui.closed_tab_limit == 7);
+    let reopened = create_runner(output)?;
+    {
+        let mut guard = reopened.slot.borrow_mut();
+        let state = guard.as_mut().unwrap();
+        state.edit_history(storage::closed_tabs::Change::Refresh);
+        ensure!(state.closed_tabs.len() <= 7);
+        ensure!(state.closed_tabs.last().and_then(|t|t.current().as_path()) == Some(last_folder.as_path()));
+        let count = state.closed_tabs.len();
+        unsafe { state.reopen_tab(); }
+        ensure!(state.closed_tabs.len()+1 == count);
+    }
+    wait_navigation(&reopened)?;
+    ensure!(reopened.slot.borrow().as_ref().unwrap().current_location().as_path() == Some(last_folder.as_path()));
+    drop(reopened);
+    pump(25);
+    crate::context_menu_process::shutdown_idle_worker();
+    Ok(())
 }
 
 #[test]
@@ -478,16 +529,55 @@ fn native_search_panel_address_and_side_tabs() -> Result<()> {
     ensure!(output.is_absolute(), "output must be absolute");
     fs::create_dir_all(&output)?;
     let foreground = unsafe { GetForegroundWindow() };
+    // Use separate processes so that neither the window cache nor a surviving
+    // Shell STA can provide the second launch with in-memory history.
+    if let Ok(parent) = std::env::var("ZSDESK_HISTORY_TEST_PARENT") {
+        let name = wide(&format!("ZSDesk.SearchChrome.{}", parent.parse::<u32>()?));
+        let desktop = unsafe { OpenDesktopW(name.as_ptr(), 0, 0, 0x000f00ff) };
+        ensure!(!desktop.is_null(), "private desktop unavailable");
+        ensure!(unsafe { SetThreadDesktop(desktop) } != 0, "attach to test desktop");
+        if std::env::var_os("ZSDESK_HISTORY_TEST_REOPEN").is_some() {
+            verify_restart(&output)?;
+            fs::write(output.join("reopened.json"),serde_json::to_vec(&std::process::id())?)?;
+        } else {
+            let value=run(&output)?;
+            fs::write(output.join("closed.json"), serde_json::to_vec(&(std::process::id(),value))?)?;
+        }
+        return Ok(());
+    }
     let name = wide(&format!("ZSDesk.SearchChrome.{}", std::process::id()));
     let desktop = unsafe { CreateDesktopW(name.as_ptr(), ptr::null(), ptr::null(), 0, 0x000f00ff, ptr::null()) };
     ensure!(!desktop.is_null(), "private desktop creation failed");
-    let handle = desktop as usize;
-    let destination = output.clone();
-    let checks = thread::spawn(move || -> Result<Value> {
-        ensure!(unsafe { SetThreadDesktop(handle as *mut c_void) } != 0, "SetThreadDesktop failed");
-        run(&destination)
-    }).join().map_err(|_| anyhow::anyhow!("native search chrome test panicked")).and_then(|result| result);
-    let closed = unsafe { CloseDesktop(desktop) } != 0;
+    let checks = (|| -> Result<Value> {
+        use std::os::windows::process::CommandExt;
+        for reopen in [false,true] {
+            let mut command=std::process::Command::new(std::env::current_exe()?);
+            command.args(["window::search_regression::native_search_panel_address_and_side_tabs",
+                "--exact","--ignored","--nocapture","--test-threads=1"])
+                .env("ZSDESK_HISTORY_TEST_PARENT",std::process::id().to_string())
+                .env_remove("ZSDESK_HISTORY_TEST_REOPEN")
+                .creation_flags(0x08000000);
+            if reopen { command.env("ZSDESK_HISTORY_TEST_REOPEN","1"); }
+            let mut child=command.spawn()?;
+            let id=child.id();
+            ensure!(child.wait()?.success(), "history test failed, reopen={reopen}");
+            let recorded=if reopen {
+                serde_json::from_slice::<u32>(&fs::read(output.join("reopened.json"))?)?
+            } else {
+                serde_json::from_slice::<(u32,Value)>(&fs::read(output.join("closed.json"))?)?.0
+            };
+            ensure!(recorded==id,"stale test output");
+        }
+        let (_,mut value):(u32,Value)=serde_json::from_slice(&fs::read(output.join("closed.json"))?)?;
+        value["closed_tabs_reloaded"]=true.into();
+        Ok(value)
+    })();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let closed = loop {
+        if unsafe { CloseDesktop(desktop) } != 0 { break true; }
+        if Instant::now() >= deadline { break false; }
+        thread::sleep(Duration::from_millis(20));
+    };
     let current = unsafe { GetForegroundWindow() };
     let mut foreground_pid = 0;
     unsafe { GetWindowThreadProcessId(current, Some(&mut foreground_pid)); }

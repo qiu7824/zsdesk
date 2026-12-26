@@ -190,7 +190,7 @@ use zsui::{
 };
 const TABLE: usize = 0x5a44;
 const HEADER: usize = 0x5a45;
-const PROGRESS: usize = 0x5a46;
+const LIVE_SCAN: usize = 0x5a47;
 struct Control {
     visual: Rc<view::Appearance>,
     hover: Cell<isize>,
@@ -216,8 +216,8 @@ pub(super) fn attach_table(h: HWND, v: &Rc<view::Appearance>) -> Result<()> {
 pub(super) fn attach_header(h: HWND, v: &Rc<view::Appearance>) -> Result<()> {
     attach(header(h), HEADER, v)
 }
-pub(super) fn attach_progress(h: HWND, v: &Rc<view::Appearance>) -> Result<()> {
-    attach(h, PROGRESS, v)
+pub(super) fn attach_scan(h: HWND, v: &Rc<view::Appearance>) -> Result<()> {
+    attach(h, LIVE_SCAN, v)
 }
 fn send(h: HWND, m: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(h, m, Some(WPARAM(w)), Some(LPARAM(l))) }.0
@@ -296,6 +296,12 @@ impl Control {
         }
         let p = self.visual.palette.get();
         let px = self.visual.scaled(unsafe { GetDpiForWindow(h) });
+        // A live font change can precede the native minimum-size adjustment.
+        // Scale geometry and the GDI text sink together on a small work area.
+        let px = if id == LIVE_SCAN && self.visual.cleanup.try_borrow().is_ok_and(|v| v.is_some()) {
+            px.min((r.right.max(0) as u32 * 96 / 610).max(1))
+              .min((r.bottom.max(0) as u32 * 96 / 241).max(1))
+        } else { px };
         let dpi = Dpi::new(px as f32);
         let scale = |x: i32| dip(x, px);
         let mut palette = crate::utility_panel::dialog_surface(p);
@@ -314,16 +320,14 @@ impl Control {
             SetDCBrushColor(dc, rgb(if id == TABLE { p.content } else { p.layer }));
             FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
         }
-        if id == PROGRESS {
-            let elapsed = self.visual.clock.elapsed().as_millis() as u64;
-            let shape = zsui::zs_progress_bar_render_plan_for_spec(
-                area,
-                zsui::ZsProgressBarSpec::indeterminate(),
-                ZsPlatformStyle::current(),
-                dpi,
-                elapsed,
-            );
-            draw = zsui::zs_progress_bar_native_draw_plan(&shape);
+        if id == LIVE_SCAN {
+            if let Ok(cleanup) = self.visual.cleanup.try_borrow() {
+                if let Some(report) = cleanup.as_ref() {
+                    live_recycle::paint(report, &mut draw, area, px, &mut palette);
+                } else if let Ok(snapshot) = self.visual.scan.try_borrow() {
+                    live_scan::paint(&snapshot, &mut draw, area, dirty, px, &mut palette);
+                }
+            }
         } else {
             let table = if id == TABLE {
                 h
@@ -686,6 +690,11 @@ unsafe extern "system" fn control_proc(
         return unsafe { DefSubclassProc(h, msg, wp, lp) };
     }
     let v = unsafe { &*(data as *const Control) };
+    // Keep the accessible name, but let the next buffered paint display it.
+    // The STATIC implementation would erase and repaint synchronously.
+    if id == LIVE_SCAN && msg == WM_SETTEXT {
+        return unsafe { DefWindowProcW(h, msg, wp, lp) };
+    }
     if !v.visual.contrast.get() {
         if id == TABLE {
             if matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE) {

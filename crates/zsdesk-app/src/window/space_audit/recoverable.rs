@@ -18,7 +18,7 @@ pub(crate) enum KindOfUnit {
     Pip,
 }
 impl KindOfUnit {
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Rust => "旧 Rust 构建缓存",
             Self::JetBrains => "JetBrains 旧版本缓存",

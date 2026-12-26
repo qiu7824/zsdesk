@@ -8,6 +8,16 @@ pub(super) fn enabled(request: &Request) -> bool {
     request.options.quick_first && !request.extended && matches!(request.mode, Mode::More | Mode::Background)
 }
 
+// Quick-menu paste can stay on the original Shell worker for virtual
+// destinations (FTP, ZIP, MTP) or virtual source data. Never reinterpret a
+// missing background target as the parent folder of a selected child.
+pub(super) fn native_background_paste(request: &Request, physical_clipboard: bool) -> bool {
+    request.mode == Mode::Background
+        && request.view_context.is_some()
+        && request.pidls.len() == 1
+        && (!request.file_actions || !physical_clipboard)
+}
+
 pub(super) fn result_location(request: &Request) -> bool {
     request.mode == Mode::More && request.pidls.len() == 1
         && request.view_context.as_ref().is_some_and(|context| context.results)
@@ -153,7 +163,14 @@ mod tests {
         request.pidls.push(id);
         assert!(!ids(specification(&request)).contains(&"reveal-result".into()));
         request.pidls.pop();
+        assert!(!native_background_paste(&request, false));
+        request.mode = Mode::Background;
+        assert!(!native_background_paste(&request, true));
+        assert!(native_background_paste(&request, false));
+        request.file_actions = false;
+        assert!(native_background_paste(&request, true));
         request.view_context = None;
+        assert!(!native_background_paste(&request, false));
         assert!(!ids(specification(&request)).contains(&"reveal-result".into()));
         Ok(())
     }

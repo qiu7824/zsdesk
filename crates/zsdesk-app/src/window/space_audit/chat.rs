@@ -45,8 +45,10 @@ const LAYOUTS: &[Layout] = &[
             ("FileRecv", "文件"),
             ("Image", "图片"),
             ("Video", "视频"),
+            ("Audio", "语音"),
             ("nt_qq/nt_data/Pic", "图片"),
             ("nt_qq/nt_data/Video", "视频"),
+            ("nt_qq/nt_data/Ptt", "语音"),
             ("nt_qq/nt_data/File", "文件"),
         ],
     ),
@@ -150,6 +152,10 @@ fn media_kind(path: &Path, hint: &'static str) -> Option<&'static str> {
         return None;
     }
     match n.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("amr" | "silk" | "slk" | "aud" | "wav" | "opus" | "mp3" | "m4a") if hint == "语音" => {
+            Some("语音")
+        }
+        _ if hint == "语音" => None,
         Some("jpg" | "jpeg" | "png" | "webp" | "bmp" | "heic" | "gif" | "avif") => Some("图片"),
         Some("mp4" | "mkv" | "mov" | "wmv" | "flv" | "webm" | "avi" | "m4v") => Some("视频"),
         _ if hint != "附件" => Some(hint),
@@ -280,6 +286,9 @@ fn inventory(
                 continue;
             }
             stats.scanned += 1;
+            if stats.scanned % 128 == 0 && !emit(Event::Progress(stats.scanned)) {
+                return false;
+            }
             let Ok(entries) = fs::read_dir(&dir) else {
                 stats.skipped += 1;
                 continue;

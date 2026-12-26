@@ -75,6 +75,29 @@ fn setup(path: &Path) -> Result<()> {
     Ok(())
 }
 #[test]
+fn file_list_layout_import_preserves_typed_spacing_and_rejects_unknown_margins() -> Result<()> {
+    use zsdesk_core::model::explorer::FileListSpacing;
+    let mut source = ExplorerUi::default();
+    source.file_list_spacing = FileListSpacing::Compact;
+    source.file_area_margin = 8;
+    let copied = imported_ui(&ExplorerUi::default(), &source)?;
+    assert_eq!((copied.file_list_spacing, copied.file_area_margin), (FileListSpacing::Compact, 8));
+    assert!(merge_settings(&source, &serde_json::json!({"file_area_margin":255})).is_err());
+    Ok(())
+}
+#[test]
+fn hover_settings_import_preserves_one_mode() -> Result<()> {
+    let mut local = ExplorerUi::default();
+    local.hover_info = true;
+    let copied = imported_ui(&ExplorerUi::default(), &local)?;
+    assert!(copied.hover_info && !copied.hover_preview);
+    let old = merge_settings(&local, &serde_json::json!({"hover_preview":true}))?;
+    assert!(old.hover_preview && !old.hover_info);
+    let both = merge_settings(&local, &serde_json::json!({"hover_preview":true,"hover_info":true}))?;
+    assert!(both.hover_info && !both.hover_preview);
+    Ok(())
+}
+#[test]
 fn webdav_restore_preserves_local_integrations_tabs_and_rollback() -> Result<()> {
     let t = Fixture::new();
     let src = t.profile("source");

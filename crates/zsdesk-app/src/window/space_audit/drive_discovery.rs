@@ -222,6 +222,9 @@ pub(super) fn system_files(
                 (dir.join("System32/spool/PRINTERS"), "打印临时文件", 0, "tmp"),
                 (dir.join("SoftwareDistribution/Download"), "Windows 更新下载", 6, ""),
                 (dir.join("Temp"), "Windows 临时文件", 0, "tmp"),
+                (dir.join("Temp"), "Windows 临时日志", 0, "log"),
+                (dir.join("Logs/CBS"), "Windows 组件维护日志", 0, "log"),
+                (dir.join("Logs/DISM"), "Windows 映像维护日志", 0, "log"),
                 (dir.join("Minidump"), "系统崩溃转储", 0, "dmp"),
                 (dir.join("ServiceProfiles/NetworkService/AppData/Local/Microsoft/Windows/DeliveryOptimization/Cache"), "Windows 传递优化", 5, ""),
             ];
@@ -305,9 +308,8 @@ pub(super) fn system_files(
                             .ok()
                             .and_then(|x| x.elapsed().ok())
                             .map_or(0, |v| v.as_secs() / 86400);
-                        if !ext.is_empty() && days < 7 {
-                            continue;
-                        }
+                        // Windows owns these files at every age. Report their
+                        // footprint without ever constructing a recycle plan.
                         latest = if count == 0 { days } else { days.min(latest) };
                         count += 1;
                         bytes = bytes.saturating_add(m.len());
@@ -319,7 +321,9 @@ pub(super) fn system_files(
                         path: root, kind: kind.into(), count, days: latest, bytes, sample,
                         advice: "仅查看，系统维护",
                         review: Some(Review {
-                            inspection: if ext.is_empty() { Inspection::Windows } else { Inspection::Ordinary },
+                            inspection: if ext.is_empty() { Inspection::Windows } else {
+                                Inspection::Retained("由 Windows 管理，仅统计".into())
+                            },
                             detail: format!("{count} 个文件，最近写入 {latest} 天前。仅统计占用，可清理量由 Windows 评估。"),
                             ..Default::default()
                         }),
@@ -374,7 +378,7 @@ pub(super) fn development(
     let mut budget = MAX_ENTRIES;
     let live = catalog::processes();
     let started = Instant::now();
-    for (i, (root, hint, _)) in dev.into_iter().enumerate() {
+    for (root, hint, _) in dev {
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -385,7 +389,7 @@ pub(super) fn development(
         if !eligible_root(scope, &root, rules) {
             continue;
         }
-        if !emit(Event::Progress(i + 1)) {
+        if !emit(Event::Progress(stats.scanned)) {
             break;
         }
         let mut cfg = rules.clone();
@@ -410,7 +414,7 @@ pub(super) fn development(
                 Event::Hit(row) if inside(scope, &row.path) && !blocked(&row.path, rules) => {
                     emit(Event::Hit(row))
                 }
-                Event::Progress(n) => emit(Event::Progress(n)),
+                Event::Progress(n) => emit(Event::Progress(stats.scanned.saturating_add(n))),
                 _ => true,
             })?;
             stats.scanned += st.scanned;
@@ -469,6 +473,7 @@ pub(super) fn development(
                     stop,
                     stats,
                     &mut budget,
+                    &mut Retained::default(),
                 )
                 .filter(|x| {
                     x.review.as_ref().is_some_and(|r| r.action.is_some())

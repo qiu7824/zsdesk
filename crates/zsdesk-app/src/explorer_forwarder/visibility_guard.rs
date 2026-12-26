@@ -21,6 +21,7 @@ pub(super) const LEASE_MS:u64=8000;
 pub(super) const FIRST_PAINT_MS:u64=1000;
 const FRESH_EVENT_MS:u64=120;
 pub(super) const WECHAT_PAINT_MS:u64=1500;
+pub(super) const CODEX_PAINT_MS:u64=1500;
 const ARM_WAIT_MS:u64=20;
 pub(super) const PREPARE_MS:u64=4000;
 pub(super) const HEARTBEAT_TIMEOUT_MS:u64=LEASE_MS+1000;
@@ -34,10 +35,23 @@ const CHANGED_STYLE:u32=WS_EX_LAYERED.0|WS_EX_TOOLWINDOW.0|WS_EX_APPWINDOW.0;
 pub(super) struct Identity {pub window:isize,pub pid:u32,pub thread:u32,pub created:u64}
 impl Identity {pub fn hwnd(&self)->HWND{HWND(self.window as*mut _)}}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-pub(super) struct Lease {pub id:u64,pub identity:Identity,pub original_style:u32,pub started:u64,pub deadline:u64,pub foreground:bool,pub wechat:bool}
+pub(super) struct Lease {pub id:u64,pub identity:Identity,pub original_style:u32,pub started:u64,pub deadline:u64,pub foreground:bool,pub origin:Origin}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+pub(super) enum Origin { #[default] Other, WeChat, Codex, Wps }
+impl Origin {
+    fn from_exe(name: &std::ffi::OsStr) -> Self {
+        let matches = |names: &[&str]| names.iter().any(|candidate| name.eq_ignore_ascii_case(candidate));
+        if matches(&["Weixin.exe", "WeChat.exe", "WeChatAppEx.exe"]) { Self::WeChat }
+        else if matches(&["Codex.exe"]) { Self::Codex }
+        else if matches(&["wps.exe", "et.exe", "wpp.exe", "wpspdf.exe", "wpscloudsvr.exe"]) { Self::Wps }
+        else { Self::Other }
+    }
+}
 impl Lease {
     pub fn live_at(&self,now:u64)->bool{now>=self.started&&now<self.deadline&&self.deadline-self.started<=LEASE_MS}
-    pub fn paint_budget(&self)->u64{if self.wechat{WECHAT_PAINT_MS}else{FIRST_PAINT_MS}}
+    pub fn paint_budget(&self)->u64{match self.origin{
+        Origin::WeChat=>WECHAT_PAINT_MS,Origin::Codex=>CODEX_PAINT_MS,_=>FIRST_PAINT_MS
+    }}
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub(super) enum Event {Prepared(Lease),Hidden(Lease),Restored{lease:u64,reason:String},Closed{lease:u64}}
@@ -148,6 +162,7 @@ impl Connection {
         let leases=Arc::new(Mutex::new(HashMap::<u64,Lease>::new()));let recovery=leases.clone();
 
         let recovery_input=input.clone();
+        let coordinator=thread::current();
         let(tx,events)=mpsc::channel();
         let reader=thread::Builder::new().name("zsdesk-explorer-lease-recovery".into()).stack_size(256*1024).spawn(move||{
             for line in BufReader::new(stdout).lines(){
@@ -167,6 +182,7 @@ impl Connection {
                     Event::Restored{lease,..}|Event::Closed{lease}=>{if let Ok(mut known)=recovery.lock(){known.remove(lease);}},
                 }
                 if tx.send(event).is_err(){break;}
+                coordinator.unpark();
             }
             // The helper can itself fail. This independent reader is never
             // blocked in Shell COM and restores every still-owned lease.
@@ -226,15 +242,13 @@ fn window_key(window:HWND)->WindowKey{
 // The pre-activation foreground is a timing hint only. Never use it as
 // authority to navigate, choose a file or close any window. No titles,
 // paths or command lines of the launching application are retained.
-fn wechat_name(name:&std::ffi::OsStr)->bool{
-    ["Weixin.exe","WeChat.exe","WeChatAppEx.exe"].into_iter().any(|candidate|name.eq_ignore_ascii_case(candidate))
-}
-fn wechat_foreground(key:WindowKey)->bool{
+fn foreground_origin(key:WindowKey)->Origin{
     let (hwnd,pid,_)=key;
-    if pid==0 || window_key(HWND(hwnd as *mut _))!=key{return false;}
-    let Ok(process)=(unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid)})else{return false;};
+    if pid==0 || window_key(HWND(hwnd as *mut _))!=key{return Origin::Other;}
+    let Ok(process)=(unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid)})else{return Origin::Other;};
     let process=Handle(process);
-    executable(process.0).is_some_and(|path|path.file_name().is_some_and(wechat_name))
+    executable(process.0).as_deref().and_then(std::path::Path::file_name)
+        .map(Origin::from_exe).unwrap_or_default()
 }
 fn browser_windows()->Vec<WindowKey>{
     // Class-only lookup: no idle Shell COM, folder names or selection reads.
@@ -287,7 +301,7 @@ thread_local!{
     static COMMANDS:RefCell<Option<Receiver<Control>>>=const{RefCell::new(None)};
 }
 fn process_commands()->bool{
-    let values=COMMANDS.with(|slot|slot.borrow().as_ref().map(|rx|rx.try_iter().collect::<Vec<_>>()).unwrap_or_default());
+    let Some(values)=COMMANDS.with(|slot|slot.borrow().as_ref().map(|rx|rx.try_iter().collect::<Vec<_>>())) else{return false;};
     for value in values{let running=WATCHER.with(|slot|slot.borrow_mut().as_mut().is_some_and(|watcher|watcher.command(value)));if !running{return false;}}true
 }
 unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPARAM)->windows::Win32::Foundation::LRESULT{
@@ -313,8 +327,21 @@ unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPA
                 entry.preview(now());
                 false
             });
-            if !waiting||!process_commands(){break;}
-            thread::sleep(Duration::from_millis(1));
+            if !waiting { break; }
+            // Wake on the actual recovery acknowledgement. A one-millisecond
+            // Sleep can otherwise consume almost the entire first-paint budget.
+            let command = COMMANDS.with(|slot| slot.borrow().as_ref()
+                .and_then(|rx| rx.recv_timeout(until.saturating_duration_since(Instant::now())).ok()));
+            let Some(command) = command else { break; };
+            if matches!(command, Control::Shutdown) {
+                // Let the main loop handle shutdown, even during a show callback.
+                WATCHER.with(|slot| { if let Some(watcher) = slot.borrow_mut().as_mut() {
+                    watcher.enable(false);
+                }});
+                COMMANDS.with(|slot| { slot.borrow_mut().take(); });
+                break;
+            }
+            if !WATCHER.with(|slot|slot.borrow_mut().as_mut().is_some_and(|w|w.command(command))) { break; }
         }
     }
     windows::Win32::Foundation::LRESULT(0)
@@ -372,8 +399,8 @@ impl Watcher {
         self.serial=self.serial.wrapping_add(1).max(1);
         let active=unsafe{GetForegroundWindow()};
         let origin=if active==window || active.0.is_null(){self.foreground}else{window_key(active)};
-        let wechat=origin.1!=pid && wechat_foreground(origin);
-        let stamp=now();let lease=Lease{id:self.serial,identity,original_style,started:stamp,deadline:stamp.saturating_add(LEASE_MS),foreground:active==window,wechat};
+        let origin=if origin.1!=pid {foreground_origin(origin)} else {Origin::Other};
+        let stamp=now();let lease=Lease{id:self.serial,identity,original_style,started:stamp,deadline:stamp.saturating_add(LEASE_MS),foreground:active==window,origin};
         if self.emit(Event::Prepared(lease.clone())){self.entries.insert(lease.id,Entry{lease,paint,hidden:false,closing:false});}
     }
     fn command(&mut self,command:Control)->bool{
@@ -423,9 +450,18 @@ impl Watcher {
                 // budget and is made after the UI confirmed the latest selection.
                 let budget=entry.lease.deadline.saturating_sub(now()).min(200)as u32;
                 if budget==0{self.remove(id,"close-expired");return true;}
+                use windows::Win32::Foundation::{GetLastError,SetLastError,ERROR_SUCCESS,ERROR_TIMEOUT};
+                unsafe { SetLastError(ERROR_SUCCESS); }
                 let accepted=unsafe{SendMessageTimeoutW(window,WM_CLOSE,WPARAM(0),LPARAM(0),SMTO_ABORTIFHUNG|SMTO_BLOCK,budget,None)}.0!=0;
+                let timed_out=!accepted && unsafe{GetLastError()}==ERROR_TIMEOUT;
                 if !basic_identity_matches(&entry.lease.identity){self.entries.remove(&id);let _=self.emit(Event::Closed{lease:id});}
                 else if accepted{entry.closing=true;}
+                else if timed_out {
+                    // Explorer may still be processing the one verified WM_CLOSE.
+                    // Let the destroy event arrive without resending or extending the lease.
+                    entry.closing=true;
+                    entry.lease.deadline=entry.lease.deadline.min(now().saturating_add(350));
+                }
                 else{self.remove(id,"close-not-accepted");}
             },
             Control::Shutdown=>{self.restore_all("shutdown");return false;},
@@ -439,7 +475,14 @@ impl Watcher {
         let ids:Vec<_>=self.entries.iter().filter_map(|(id,entry)|
             (!(if entry.hidden{entry.lease.live_at(stamp)}else{preparation_live(&entry.lease,stamp)&&!interrupted(&entry.lease,stamp)})||!basic_identity_matches(&entry.lease.identity)||shift_down()
                 ||modal(entry.lease.identity.hwnd())||native_tab_count(entry.lease.identity.hwnd())>1).then_some(*id)).collect();
-        for id in ids{self.remove(id,"lease-expired-or-interrupted");}
+        for id in ids{
+            if self.entries.get(&id).is_some_and(|e|e.closing&&!basic_identity_matches(&e.lease.identity)) {
+                self.entries.remove(&id);
+                let _=self.emit(Event::Closed{lease:id});
+            } else {
+                self.remove(id,"lease-expired-or-interrupted");
+            }
+        }
         self.known.retain(|(handle,pid,tid)|{
             let window=HWND(*handle as*mut _);let mut current=0;let thread=unsafe{GetWindowThreadProcessId(window,Some(&mut current))};
             current==*pid&&thread==*tid&&unsafe{IsWindow(Some(window))}.as_bool()
@@ -465,9 +508,14 @@ fn run_guard()->Result<()>{
     ensure!(process_created(parent.0)==Some(created)&&same_user(parent.0)
         &&executable(parent.0).is_some_and(|path|std::env::current_exe().is_ok_and(|own|super::same_path(&path,&own))),"visibility guard parent mismatch");
     let(tx,commands)=mpsc::channel();let disconnected=Arc::new(AtomicBool::new(false));let input_dead=disconnected.clone();
+    let guard_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    // Create the queue before the input thread can post its first wakeup.
+    let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
     thread::Builder::new().name("zsdesk-explorer-guard-input".into()).stack_size(128*1024).spawn(move||{
         for line in std::io::stdin().lock().lines(){let Ok(line)=line else{break;};if line.len()>4096{break;}
-            let Ok(command)=serde_json::from_str::<Control>(&line)else{break;};if tx.send(command).is_err(){break;}}
+            let Ok(command)=serde_json::from_str::<Control>(&line)else{break;};if tx.send(command).is_err(){break;}
+            let _ = unsafe { PostThreadMessageW(guard_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+        }
         input_dead.store(true,Ordering::Release);
     })?;
     let(output,events)=mpsc::sync_channel::<Event>(128);let output_dead=disconnected.clone();
@@ -501,18 +549,23 @@ fn run_guard()->Result<()>{
         // new windows until that coordinator returns and establishes a new
         // guarded connection; already-hidden windows have a fixed deadline.
         if !healthy{break;}
-        thread::sleep(Duration::from_millis(5));
+        // Wake for pre-show messages, WinEvents and control packets. Keep a
+        // short bounded timeout for lease expiry and parent liveness.
+        unsafe { MsgWaitForMultipleObjectsEx(None, 15, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
     }
     Ok(())
 }
 
 #[cfg(test)]mod tests{
     use super::*;
-    #[test]fn wechat_origin_is_a_separate_timing_hint(){
-        assert!(wechat_name(std::ffi::OsStr::new("WEIXIN.EXE")));
-        assert!(wechat_name(std::ffi::OsStr::new("WeChat.exe")));
-        for name in ["Codex.exe","explorer.exe","NotWeixin.exe","WeChat.exe.bak"]{
-            assert!(!wechat_name(std::ffi::OsStr::new(name)));
+    #[test]fn origin_is_an_exact_executable_timing_hint(){
+        for (name, origin) in [("WEIXIN.EXE", Origin::WeChat),("WeChat.exe",Origin::WeChat),
+            ("Codex.exe",Origin::Codex),("WPS.exe",Origin::Wps),("et.exe",Origin::Wps),
+            ("wpp.exe",Origin::Wps),("wpspdf.exe",Origin::Wps)] {
+            assert_eq!(Origin::from_exe(std::ffi::OsStr::new(name)), origin);
+        }
+        for name in ["Codex-helper.exe","explorer.exe","NotWeixin.exe","WeChat.exe.bak","wps-update.exe"]{
+            assert_eq!(Origin::from_exe(std::ffi::OsStr::new(name)), Origin::Other);
         }
     }
     #[test]fn jump_list_frames_do_not_require_a_tab_or_wechat_origin(){
@@ -536,7 +589,7 @@ fn run_guard()->Result<()>{
     #[test]fn slow_visible_preparation_is_bounded_and_respects_input_across_tick_wrap(){
         let start=u64::from(u32::MAX)-1400;
         let lease=Lease{id:1,identity:Identity{window:1,pid:1,thread:1,created:1},original_style:0,
-            started:start,deadline:start+LEASE_MS,foreground:false,wechat:false};
+            started:start,deadline:start+LEASE_MS,foreground:false,origin:Origin::Other};
         assert!(preparation_live(&lease,start+2000));
         assert!(!preparation_live(&lease,start+PREPARE_MS));
         assert!(!input_after_start(start,start+2000,(start-100) as u32));
@@ -544,7 +597,7 @@ fn run_guard()->Result<()>{
         assert!(input_after_start(start,start+2000,(start+1500) as u32));
     }
     #[test]fn absolute_lease_deadline_cannot_be_extended_by_late_results(){
-        let lease=Lease{id:1,identity:Identity{window:1,pid:1,thread:1,created:1},original_style:0,started:100,deadline:900,foreground:false,wechat:false};
+        let lease=Lease{id:1,identity:Identity{window:1,pid:1,thread:1,created:1},original_style:0,started:100,deadline:900,foreground:false,origin:Origin::Other};
         assert!(lease.live_at(100));assert!(lease.live_at(899));assert!(!lease.live_at(900));assert!(!lease.live_at(99));
         let invalid=Lease{deadline:100+LEASE_MS+1,..lease};assert!(!invalid.live_at(100));
     }
@@ -574,7 +627,7 @@ fn run_guard()->Result<()>{
         let original=unsafe{GetWindowLongPtrW(window,GWL_EXSTYLE)}as u32;
         let stamp=now();let lease=Lease{id:42,identity:Identity{window:window.0 as isize,pid,thread,
             created:process_created(unsafe{GetCurrentProcess()}).context("test process time")?},original_style:original,
-            started:stamp.saturating_sub(LEASE_MS),deadline:stamp,foreground:false,wechat:false};
+            started:stamp.saturating_sub(LEASE_MS),deadline:stamp,foreground:false,origin:Origin::Other};
         // Install the lease only on this synthetic window. Production capture
         // still requires the signed-in user's real system Explorer executable.
         unsafe{SetPropW(window,PROPERTY,Some(HANDLE(lease.id as usize as*mut _)))?;
@@ -588,8 +641,8 @@ fn run_guard()->Result<()>{
         assert!(unsafe{IsWindow(Some(window))}.as_bool(),"late commit closed a recovered window");
         // No confirmed destination: the short mask must expire independently.
         ensure!(native_tab_count(window)==0,"expected a bare Explorer frame");
-        for (id,wechat,budget) in [(43,false,1000),(44,true,1500)]{
-            let preview=Lease{id,started:stamp,deadline:stamp+LEASE_MS,wechat,..lease.clone()};
+        for (id,origin,budget) in [(43,Origin::Other,1000),(44,Origin::WeChat,1500),(45,Origin::Codex,1500),(46,Origin::Wps,1000)]{
+            let preview=Lease{id,started:stamp,deadline:stamp+LEASE_MS,origin,..lease.clone()};
             assert_eq!(preview.paint_budget(),budget);
             unsafe{SetPropW(window,PROPERTY,Some(HANDLE(preview.id as usize as*mut _)))?;
                 SetWindowLongPtrW(window,GWL_EXSTYLE,hidden_style(original)as isize);

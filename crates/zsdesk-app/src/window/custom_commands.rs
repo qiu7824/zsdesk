@@ -442,11 +442,18 @@ unsafe extern "system" fn editor_procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp:
     }
 }
 
-struct Prompt<'a> { title: &'a str, prompt: &'a str, result: RefCell<Option<String>>, dark: bool }
+struct Prompt<'a> { title: &'a str, prompt: &'a str, result: RefCell<Option<String>>, dark: bool, count: Option<usize> }
 
 /// Asks for the text of an `{input}` variable; `None` when cancelled.
 fn ask_text(owner: HWND, title: &str, prompt: &str) -> Option<String> {
-    let state = Prompt { title, prompt, result: RefCell::new(None), dark: dark_dialog() };
+    show_prompt(owner,title,prompt,None)
+}
+pub(super) fn ask_closed_limit(owner: HWND, current: usize) -> Option<usize> {
+    show_prompt(owner, tr("最近关闭的标签页"), tr("输入要保留的记录条数（1–100）"), Some(current))?
+        .trim().parse().ok()
+}
+fn show_prompt(owner: HWND, title: &str, prompt: &str, count: Option<usize>) -> Option<String> {
+    let state = Prompt { title, prompt, result: RefCell::new(None), dark: dark_dialog(), count };
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.ok()?.0);
     unsafe { DialogBoxParamW(Some(instance), PCWSTR(PROMPT as usize as *const u16), Some(owner), Some(prompt_procedure), LPARAM(&state as *const _ as isize)) };
     state.result.into_inner()
@@ -458,9 +465,15 @@ unsafe extern "system" fn prompt_procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp:
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0) };
         theme_dialog(hwnd, state.dark, state.title, &[PROMPT_FIELD, 1, 2]);
         set_text(hwnd, PROMPT_TEXT, state.prompt);
-        set_text(hwnd, 1, tr("运行"));
+        set_text(hwnd, 1, tr(if state.count.is_some() { "保存" } else { "运行" }));
         set_text(hwnd, 2, tr("取消"));
-        if let Ok(field) = unsafe { GetDlgItem(Some(hwnd), PROMPT_FIELD) } { let _ = unsafe { SetFocus(Some(field)) }; }
+        if let Ok(field) = unsafe { GetDlgItem(Some(hwnd), PROMPT_FIELD) } {
+            if let Some(count) = state.count {
+                set_text(hwnd, PROMPT_FIELD, &count.to_string());
+                unsafe { SendMessageW(field, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); }
+            }
+            let _ = unsafe { SetFocus(Some(field)) };
+        }
         return 0;
     }
     let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Prompt;
@@ -468,7 +481,18 @@ unsafe extern "system" fn prompt_procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp:
     let state = unsafe { &*p };
     match msg {
         WM_COMMAND => match (wp.0 & 0xffff) as i32 {
-            1 => { state.result.replace(Some(get_text(hwnd, PROMPT_FIELD))); let _ = unsafe { EndDialog(hwnd, 1) }; 1 }
+            1 => {
+                let value = get_text(hwnd, PROMPT_FIELD);
+                if state.count.is_some() && !value.trim().parse::<usize>().is_ok_and(|n|(1..=100).contains(&n)) {
+                    set_text(hwnd, PROMPT_TEXT, tr("请输入 1 到 100 之间的整数"));
+                    if let Ok(field) = unsafe { GetDlgItem(Some(hwnd), PROMPT_FIELD) } {
+                        let _ = unsafe { SetFocus(Some(field)) };
+                        unsafe { SendMessageW(field, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); }
+                    }
+                    return 1;
+                }
+                state.result.replace(Some(value)); let _ = unsafe { EndDialog(hwnd, 1) }; 1
+            }
             2 => { let _ = unsafe { EndDialog(hwnd, 0) }; 1 }
             _ => 0,
         },

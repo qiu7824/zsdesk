@@ -9,6 +9,8 @@ mod controls;
 mod decision;
 #[path = "space_audit/flow.rs"]
 mod flow;
+#[path = "space_audit/live_scan.rs"]
+mod live_scan;
 #[path = "space_audit/scan.rs"]
 mod scan;
 #[path = "space_audit/view.rs"]
@@ -23,6 +25,7 @@ use crate::report_list as list;
 use anyhow::{ensure, Context, Result};
 pub(crate) use flow::standalone;
 use flow::{BACK, REVIEW};
+use live_scan::recycle as live_recycle;
 use scan::{Action, Event, Item, Mode};
 use std::{
     cell::RefCell,
@@ -139,6 +142,7 @@ struct State {
     summary: HWND,
     subhead: HWND,
     progress_bar: HWND,
+    live_panel: HWND,
     all: HWND,
     pick: HWND,
     location: HWND,
@@ -184,7 +188,17 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 fn set(h: HWND, s: &str) {
-    let _ = unsafe { SetWindowTextW(h, PCWSTR(wide(s).as_ptr())) };
+    let text = wide(s);
+    unsafe {
+        if GetWindowTextLengthW(h) as usize + 1 == text.len() {
+            let mut current = vec![0; text.len()];
+            GetWindowTextW(h, &mut current);
+            if current == text {
+                return;
+            }
+        }
+        let _ = SetWindowTextW(h, PCWSTR(text.as_ptr()));
+    }
 }
 fn size(n: u64) -> String {
     let mut value = n as f64;
@@ -211,6 +225,11 @@ impl State {
     fn scan_stage(&mut self, stage: Mode) {
         self.stage = stage;
         self.progress = 0;
+        self.visual.scan.borrow_mut().stage = stage;
+        if !self.visual.contrast.get() {
+            self.update_scan_status(true);
+            return;
+        }
         let title = if self.volume_mode() {
             let tag = if self.mode == Mode::Example {
                 "体验样例".to_owned()
@@ -285,12 +304,6 @@ impl State {
             let _ = EnableWindow(self.switch, !self.batch);
             let _ = EnableWindow(self.early, busy && !self.batch && !self.rows.is_empty());
             let _ = EnableWindow(self.stop, busy);
-            SendMessageW(
-                self.progress_bar,
-                PBM_SETMARQUEE,
-                Some(WPARAM(usize::from(busy))),
-                Some(LPARAM(28)),
-            );
         }
         self.layout(self.hwnd);
         if self.board.page == Page::Select {
@@ -690,6 +703,7 @@ impl State {
             );
         }
         self.current_disk = disk.clone();
+        let report = live_recycle::Report::new(&selected);
         let profile = self.profile.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = cancel.clone();
@@ -706,8 +720,8 @@ impl State {
                     {
                         (0, a.units(), Some("磁盘已更换，已取消此项".to_string()), 0)
                     } else {
-                        scan::apply_choice(&profile, &a, &stopped, |ok, skip| {
-                            let _ = tx.try_send(Ok(Event::RecycleProgress(ok, skip)));
+                        scan::apply_choice(&profile, &a, &stopped, |ok, skip, bytes| {
+                            let _ = tx.try_send(Ok(Event::RecycleProgress(ok, skip, bytes)));
                         })
                     };
                     let e = Event::Settled(path, ok, skipped, reason, bytes);
@@ -717,6 +731,7 @@ impl State {
                 }
                 let _ = tx.send(Ok(Event::BatchDone));
             })?;
+        self.visual.cleanup.replace(Some(report));
         self.batch = true;
         self.board.page = Page::Working;
         self.board.requested = files;
@@ -755,6 +770,7 @@ impl State {
             _ => None,
         };
         self.before_free = None;
+        self.visual.cleanup.replace(None);
         self.board.reset();
         let profile = self.profile.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -770,7 +786,7 @@ impl State {
                 }
             })?;
         self.batch = false;
-        set(self.stop, tr("停止扫描"));
+        set(self.stop, tr("取消扫描"));
         self.results = false;
         self.job = Some(Job { cancel, rx });
         self.rows.clear();
@@ -779,12 +795,17 @@ impl State {
         self.other_rows.clear();
         self.result_message.clear();
         self.mode = mode;
-        set(self.switch, "切换磁盘");
+        self.visual.scan.replace(live_scan::Snapshot::new(mode));
+        set(self.switch, tr("切换磁盘"));
         self.recycled = 0;
         self.failed = 0;
         list::clear(self.table);
         self.restore_headers();
-        self.scan_stage(if mode == Mode::Smart { Mode::Zip } else { mode });
+        self.scan_stage(match mode {
+            Mode::Smart => Mode::Zip,
+            Mode::Drive | Mode::Example => Mode::Applications,
+            _ => mode,
+        });
         set(
             self.scope,
             &if scan_folder(mode) {
@@ -835,6 +856,8 @@ impl State {
                     parent.file_name().unwrap_or_default().to_string_lossy(),
                     r.path.file_name().unwrap_or_default().to_string_lossy()
                 )
+            } else if r.retention_reason().is_some() {
+                controls::row_name(r)
             } else if r.windows_cleanup() {
                 r.kind.clone()
             } else if (eligible(r) || r.is_attachment()) && matches!(self.board.page, Page::Files(_)) {
@@ -855,7 +878,9 @@ impl State {
                     .into_owned()
             },
         );
-        let reason = if r
+        let reason = if let Some(reason) = r.retention_reason() {
+            reason
+        } else if r
             .review
             .as_ref()
             .and_then(|r| r.action.as_ref())
@@ -923,16 +948,11 @@ impl State {
         for _ in 0..96 {
             let Some(job) = &self.job else { return };
             match job.rx.try_recv() {
-                Ok(Ok(Event::RecycleProgress(ok, skip))) => {
-                    set(
-                        self.status,
-                        &format!(
-                            "已处理 {} / {} 项，跳过 {}",
-                            self.recycled + self.failed + ok + skip,
-                            self.board.requested,
-                            self.failed + skip
-                        ),
-                    );
+                Ok(Ok(Event::RecycleProgress(ok, skip, bytes))) => {
+                    if let Some(report) = self.visual.cleanup.borrow_mut().as_mut() {
+                        report.progress(ok, skip, bytes);
+                    }
+                    changed = true;
                     continue;
                 }
                 Ok(Ok(Event::Settled(p, ok, skip, reason, bytes))) => {
@@ -954,7 +974,10 @@ impl State {
                             ))),
                         });
                     }
-                    self.update_panel();
+                    if let Some(report) = self.visual.cleanup.borrow_mut().as_mut() {
+                        report.settle(ok, skip, bytes);
+                    }
+                    changed = true;
                     continue;
                 }
                 Ok(Ok(Event::BatchDone)) => {
@@ -976,8 +999,14 @@ impl State {
                     return;
                 }
                 Ok(Ok(Event::Stage(mode))) => self.scan_stage(mode),
-                Ok(Ok(Event::Progress(n))) => self.progress = n,
+                Ok(Ok(Event::Progress(n))) => {
+                    self.progress = n;
+                    // Counts are shown with the elapsed clock. There is no
+                    // new graph data to redraw for a progress-only packet.
+                    if !self.visual.contrast.get() { continue; }
+                }
                 Ok(Ok(Event::Hit(row))) => {
+                    self.visual.scan.borrow_mut().record(&row);
                     self.rows.push(row);
                     if self.volume_mode() {
                         let _ = unsafe { EnableWindow(self.early, true) };
@@ -1030,7 +1059,11 @@ impl State {
             }
             changed = true;
         }
-        if changed {
+        if self.batch {
+            self.update_recycle(changed);
+        } else if !self.visual.contrast.get() {
+            self.update_scan_status(changed);
+        } else if changed {
             let stage = if matches!(self.stage, Mode::Duplicates | Mode::Zip) {
                 tr("正在校验文件")
             } else {
@@ -1124,11 +1157,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_TIMER if wp.0 == TIMER => {
                 state.check_profile();
                 state.poll();
-                if state.job.is_some() {
-                    unsafe {
-                        let _ = InvalidateRect(Some(state.progress_bar), None, false);
-                    }
-                }
                 if state.results && !state.board.panel() && state.job.is_none() {
                     state.sync_visible_detail();
                 }
@@ -1216,7 +1244,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             && state.job.is_some()
                             && !state.rows.is_empty() =>
                     {
-                        state.finish("已提前停止，只显示已完成项目");
+                        state.finish(tr("已提前停止，只显示已完成项目"));
                     }
                     PICK if state.job.is_none() => {
                         let folder = zsdesk_windows::desktop::pick_folder(
@@ -1258,12 +1286,23 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         if let Some(job) = &state.job {
                             job.cancel.store(true, Ordering::Release);
                         }
-                        set(state.status, tr("正在停止后续操作…"));
+                        let _ = unsafe { EnableWindow(state.stop, false) };
+                        state.update_recycle(true);
                     }
                     STOP if state.job.is_some() => {
                         state.home(Some(tr("扫描已停止，文件未改动。可重新扫描或更换文件夹。")))
                     }
                     _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL if matches!(state.board.page, Page::Working | Page::Done)
+                && !state.visual.contrast.get() => {
+                let delta = (wp.0 >> 16) as i16;
+                let moved = state.visual.cleanup.borrow_mut().as_mut()
+                    .is_some_and(|report| report.scroll_by_wheel(delta));
+                if moved {
+                    let _ = unsafe { InvalidateRect(Some(state.live_panel), None, false) };
                 }
                 return LRESULT(0);
             }
@@ -1416,7 +1455,7 @@ fn create(
                 // Each control retains its real command ID and native input handling.
                 visual.buttons.attach(
                     h,
-                    if matches!(id, RECYCLE | board::FINISH | START) {
+                    if matches!(id, RECYCLE | board::FINISH | START | EARLY) {
                         IDOK.0
                     } else {
                         IDCANCEL.0
@@ -1444,7 +1483,7 @@ fn create(
             }
             let switch = button("切换磁盘  ▾", SWITCH)?;
             let rules_button = button("清理规则", RULES)?;
-            let early = button("先看已扫结果", EARLY)?;
+            let early = button("停止并查看结果", EARLY)?;
             let start = button("开始扫描", START)?;
             let demo = button("试用样例", DEMO)?;
             let pick = button("换个文件夹", PICK)?;
@@ -1462,7 +1501,8 @@ fn create(
             let notice = child(w!("STATIC"), "", 104, label)?;
             let subhead = child(w!("STATIC"), "", 127, label)?;
             let summary = child(w!("STATIC"), "", SUMMARY, label)?;
-            let progress_bar = child(PROGRESS_CLASSW, "", 128, WINDOW_STYLE(PBS_MARQUEE))?;
+            let progress_bar = child(PROGRESS_CLASSW, "", 128, WINDOW_STYLE(0))?;
+            let live_panel = child(w!("STATIC"), "", 129, WINDOW_STYLE(0x80))?;
             let all = child(
                 w!("BUTTON"),
                 "全选",
@@ -1523,6 +1563,7 @@ fn create(
                 summary,
                 subhead,
                 progress_bar,
+                live_panel,
                 all,
                 pick,
                 demo,
@@ -1571,7 +1612,7 @@ fn create(
                 category_paint::attach_table(table, &visual)?;
                 category_paint::attach_header(table, &visual)?;
             }
-            category_paint::attach_progress(state.progress_bar, &visual)?;
+            category_paint::attach_scan(state.live_panel, &visual)?;
             state.font();
             zsdesk_windows::theme::round_corners(hwnd, false);
             state.apply_theme();

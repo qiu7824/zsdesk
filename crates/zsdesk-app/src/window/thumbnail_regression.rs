@@ -43,7 +43,7 @@ fn fixtures(factory:&IWICImagingFactory,path:&Path)->Result<()>{
     png(factory,&path.join("04-folder-green/image.png"),256,256,&transparent)?;
     Ok(())
 }
-fn capture(shell:&IShellView)->Result<(u32,u32,Vec<u8>)>{
+pub(super) fn capture(shell:&IShellView)->Result<(u32,u32,Vec<u8>)>{
     let window=unsafe{shell.GetWindow()}?;
     // Classic Shell views host a separate native list. Print its own client
     // surface because the parent can legitimately print only the background.

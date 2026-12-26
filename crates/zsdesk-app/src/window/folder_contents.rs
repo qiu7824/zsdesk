@@ -67,7 +67,7 @@ impl Visibility {
             protected,
         }
     }
-    fn includes(self, attributes: u32) -> bool {
+    pub(super) fn includes(self, attributes: u32) -> bool {
         attributes & 2 == 0 || (self.hidden && (attributes & 4 == 0 || self.protected))
     }
 }

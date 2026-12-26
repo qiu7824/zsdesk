@@ -497,6 +497,11 @@ pub(super) fn definitions(scope: &Path, rules: &Rules, example: bool) -> Vec<Rul
             }
         }
     }
+    if rules.user_caches {
+        if let Some(roam) = dirs::data_dir().filter(|p| inside(scope, p)) {
+            diagnostic_logs(&mut out, scope, &roam);
+        }
+    }
     if rules.extended_apps && rules.user_caches {
         out.extend(extra_rules(
             scope,
@@ -518,6 +523,26 @@ pub(super) fn definitions(scope: &Path, rules: &Rules, example: bool) -> Vec<Rul
         );
     }
     out
+}
+// These formats are distinct from ordinary .log files. Inventory is read-only
+// unless the user enabled extended rules. The current .tlg is never recyclable.
+pub(super) fn diagnostic_logs(out: &mut Vec<Rule>, scope: &Path, roam: &Path) {
+    for (rel, label, owners, depth) in [
+        ("Tencent/xwechat/log", "微信 4.x 诊断日志", WX, 1),
+        ("Tencent/Logs", "QQ / TIM 诊断日志", QQ, 0),
+    ] {
+        let root = roam.join(rel).components().collect::<PathBuf>();
+        if inside(scope, &root) {
+            out.push(Rule {
+                extended: true,
+                root,
+                label,
+                kind: Filter::ChatLog,
+                owners,
+                depth,
+            });
+        }
+    }
 }
 // AppData only. Received documents and account storage use a different,
 // read-only scanner. Do not match arbitrary folders named "Cache" or "Log".
@@ -793,6 +818,10 @@ pub(super) fn extra_rules(
     }
     if let Some(roam) = roam.filter(|p| inside(scope, p)) {
         app_families(&mut out, scope, roam, rules);
+        for rel in ["QQ/log", "QQ/logs"] {
+            push(&mut out, scope, roam, rel, "QQ 旧日志", Filter::Log, QQ, 2);
+        }
+        browser(&mut out, scope, &roam.join("QQ"), "QQ 网页缓存", QQ);
         for (dir, kind, label) in [
             ("obs-studio/logs", Filter::ObsLog, "OBS 旧日志"),
             ("obs-studio/crashes", Filter::ObsCrash, "OBS 崩溃文件"),

@@ -310,7 +310,7 @@ fn project_cache_actions_need_real_markers_at_scan_and_confirmation() {
             &f.root.join("profile.json"),
             &AtomicBool::new(false),
             |_| panic!("lost proof"),
-            |_, _| {},
+            |_, _, _| {},
         );
         assert_eq!((result.0, result.1), (0, 1));
     }

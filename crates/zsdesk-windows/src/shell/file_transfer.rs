@@ -404,7 +404,19 @@ pub fn copy_view(view:&IShellView,owner:HWND,cut:bool)->Result<()>{
     let sequence = unsafe { GetClipboardSequenceNumber() };
     let paths = selected_paths(view)?;
     if paths.is_empty() { return Ok(()); }
-    if !cut { return copy_paths(owner, &paths, false); }
+    if !cut {
+        // Reuse DefView's selection, particularly for network shares where
+        // parsing every pathname again can mean another round trip per file.
+        let data = unsafe { view.GetItemObject(SVGIO_SELECTION) }
+            .and_then(|data| prepare_copy_data(data, false))
+            .or_else(|_| file_data_object(owner, &paths, Some(false)))?;
+        if unsafe { GetClipboardSequenceNumber() } != sequence
+            || !same_cut_selection(&selected_paths(view)?, &paths)
+            || unsafe { GetClipboardSequenceNumber() } != sequence {
+            return Err(invalid("选区或剪贴板已改变，请重新复制"));
+        }
+        return unsafe { windows::Win32::System::Ole::OleSetClipboard(&data) };
+    }
 
     // Keep the selected view's Shell formats (including its source identity).
     // Publish MOVE before asking DefView to ghost the selection.
@@ -462,7 +474,36 @@ pub fn paths_from_pidls(pidls:&[Vec<u8>])->Result<Vec<PathBuf>>{
     let mut paths=Vec::with_capacity(pidls.len());
     for pidl in pidls{paths.push(item_path(&super::pidl::item_from_pidl(pidl)?)?);}check_paths(&paths)?;Ok(paths)
 }
-pub fn copy_items(owner:HWND,pidls:&[Vec<u8>],cut:bool)->Result<()>{copy_paths(owner,&paths_from_pidls(pidls)?,cut)}
+fn prepare_copy_data(
+    data: windows::Win32::System::Com::IDataObject,
+    cut: bool,
+) -> Result<windows::Win32::System::Com::IDataObject> {
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    // Check capabilities only. Rendering descriptors or contents during Copy
+    // would block the caller and break delayed OLE clipboard providers.
+    for format in [15, unsafe { RegisterClipboardFormatW(CFSTR_SHELLIDLIST) }] {
+        let spec = FORMATETC {
+            cfFormat: format as u16, dwAspect: DVASPECT_CONTENT.0, lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32, ..Default::default()
+        };
+        if format == 0 || unsafe { data.QueryGetData(&spec) } != windows::Win32::Foundation::S_OK {
+            return Err(Error::from_hresult(windows::Win32::Foundation::E_NOINTERFACE));
+        }
+    }
+    set_drop_effect(&data, cut)?;
+    Ok(data)
+}
+pub fn copy_items(owner:HWND,pidls:&[Vec<u8>],cut:bool)->Result<()>{
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    let paths = paths_from_pidls(pidls)?;
+    let data = crate::desktop::data_object(owner, pidls)
+        .and_then(|data| prepare_copy_data(data, cut))
+        .or_else(|_| file_data_object(owner, &paths, Some(cut)))?;
+    if unsafe { GetClipboardSequenceNumber() } != sequence {
+        return Err(invalid("选区或剪贴板已改变，请重新复制"));
+    }
+    unsafe { windows::Win32::System::Ole::OleSetClipboard(&data) }
+}
 
 fn clipboard_files()->Result<(Vec<PathBuf>,u32,u32)>{
     // Keep sequence and move intent from one locked clipboard snapshot.
@@ -566,7 +607,13 @@ impl Drop for ReplySignal{fn drop(&mut self){let _=unsafe{CloseHandle(HANDLE(sel
 pub fn paste(owner:HWND,destination:&Path)->Result<()>{
     // An opened .zip reports its own file path; only its Shell folder can paste into it.
     if !destination.is_absolute()||!destination.is_dir(){return Err(invalid("目标文件夹无效"));}
-    if try_paste_files(owner,destination)?{return Ok(());}
+    paste_into_shell_folder(owner, destination)
+}
+/// For callers that have already confirmed SFGAO_FOLDER + SFGAO_FILESYSTEM
+/// and excluded SFGAO_STREAM. Avoid probing a NAS again on the UI thread.
+pub fn paste_into_shell_folder(owner: HWND, destination: &Path) -> Result<()> {
+    if !destination.is_absolute(){return Err(invalid("目标文件夹无效"));}
+    if try_paste_into_shell_folder(owner,destination)?{return Ok(());}
     // Providers may advertise both a path list and a virtual Shell payload.
     // Delegate only before any filesystem job has been submitted.
     let folder=crate::desktop::folder_for_path(destination)?;
@@ -575,7 +622,12 @@ pub fn paste(owner:HWND,destination:&Path)->Result<()>{
     menu.invoke_verb(owner,"paste",false)
 }
 pub fn try_paste_files(owner:HWND,destination:&Path)->Result<bool>{
-    if !has_filesystem_clipboard() || !destination.is_absolute() || !destination.is_dir(){return Ok(false);}
+    if !destination.is_absolute() || !destination.is_dir(){return Ok(false);}
+    try_paste_into_shell_folder(owner, destination)
+}
+/// Destination is a physical folder validated by filesystem_folder_path or paste.
+pub fn try_paste_into_shell_folder(owner:HWND,destination:&Path)->Result<bool>{
+    if !has_filesystem_clipboard() || !destination.is_absolute(){return Ok(false);}
     let sequence_before=unsafe{GetClipboardSequenceNumber()};
     // A virtual file can also expose an HDROP placeholder (relative name or
     // guest-only path). Leave the entire object intact for the native paste

@@ -145,8 +145,12 @@ pub(super) fn popup_path(root:HMENU,target:HMENU,context:&IContextMenu)->Option<
         let count=unsafe{GetMenuItemCount(Some(menu))}.max(0)as usize;
         for index in 0..count.min(*remaining){
             if *remaining==0{break;}*remaining-=1;
+            // GetSubMenu is a local handle lookup. Avoid asking an extension
+            // for the label and canonical verb of every unrelated leaf.
+            let child=unsafe{GetSubMenu(menu,index as i32)};
+            if child.is_invalid() || (path.len()+1==MAX_DEPTH && child!=target) {continue;}
             let Some(raw)=read_item(menu,index as i32,context)else{continue;};
-            if raw.submenu.is_invalid()||(!raw.complete&&raw.verb.is_none()){continue;}
+            if raw.submenu!=child||(!raw.complete&&raw.verb.is_none()){continue;}
             let Some(key)=identity_key(raw.verb.as_deref(),&raw.label,path)else{continue;};
             let mut next=path.to_vec();next.push(key);
             if let Some(found)=walk(raw.submenu,target,context,&next,remaining,seen){return Some(found);}

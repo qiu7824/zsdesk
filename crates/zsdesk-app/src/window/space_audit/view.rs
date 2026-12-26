@@ -12,10 +12,11 @@ use zsdesk_ui::theme::{Mode as ThemeMode, Palette};
 use zsdesk_windows::theme;
 
 pub(super) struct Appearance {
+    pub scan: RefCell<live_scan::Snapshot>,
+    pub cleanup: RefCell<Option<live_recycle::Report>>,
     pub palette: Cell<Palette>,
     pub contrast: Cell<bool>,
     pub buttons: Rc<DialogButtons>,
-    pub clock: Instant,
     percent: Cell<u16>,
     last: Cell<Instant>,
     stamp: Cell<Option<SystemTime>>,
@@ -39,8 +40,9 @@ impl Appearance {
             .unwrap_or_default();
         let scheme = ui.appearance.color_scheme;
         Self {
+            scan: RefCell::new(live_scan::Snapshot::new(Mode::Drive)),
             buttons: Default::default(),
-            clock: Instant::now(),
+            cleanup: RefCell::new(None),
             palette: Cell::new(resolve(scheme, owner.is_invalid())),
             contrast: Cell::new(theme::high_contrast()),
             percent: Cell::new(ui.interface_text_percent),
@@ -367,6 +369,9 @@ impl State {
         let done = page == Page::Done;
         let working = page == Page::Working;
         let scanning = self.job.is_some() && !self.batch;
+        let live = scanning && !self.visual.contrast.get();
+        let cleanup = (working || done) && !self.visual.contrast.get()
+            && self.visual.cleanup.borrow().is_some();
         let busy = scanning || working;
         let home = !self.results && !busy;
         let detail = matches!(page, Page::Files(_) | Page::Issues);
@@ -457,13 +462,15 @@ impl State {
         );
         cmd(
             self.subhead,
-            groups || files || working || done,
+            groups || files || (working || done) && !cleanup,
             m,
             top + row + if tabs { s(44) } else { 0 },
             inner,
             s(24),
         );
-        let note_y = if group_note {
+        let note_y = if live {
+            foot + s(5)
+        } else if group_note {
             foot - s(30)
         } else if done {
             top + row + s(36)
@@ -472,30 +479,51 @@ impl State {
         };
         cmd(
             self.notice,
-            home || scanning || empty || group_note || done,
+            home || scanning || empty || group_note || done && !cleanup,
             m,
             note_y,
-            inner,
+            if live { inner - s(if volume { 300 } else { 136 }) } else { inner },
             s(24),
         );
         cmd(
             self.scope,
-            scanning || empty || home && self.cards.is_empty(),
+            (scanning && !live) || empty || home && self.cards.is_empty(),
             m,
             top + row + s(28),
             inner,
             s(24),
         );
-        cmd(self.progress_bar, busy, m, top + row + s(68), inner, s(8));
+        // Only the system high-contrast fallback uses the native progress bar.
+        // Never run a second animation behind the buffered ZSUI panel.
+        let native = busy && self.visual.contrast.get();
+        unsafe {
+            let bar = self.progress_bar;
+            let style = GetWindowLongW(bar, GWL_STYLE) as u32;
+            let marquee = native && scanning;
+            if (style & PBS_MARQUEE != 0) != marquee {
+                if !marquee {
+                    SendMessageW(bar, PBM_SETMARQUEE, Some(WPARAM(0)), None);
+                }
+                SetWindowLongW(bar, GWL_STYLE, (style ^ PBS_MARQUEE) as i32);
+                if marquee {
+                    SendMessageW(bar, PBM_SETMARQUEE, Some(WPARAM(1)), Some(LPARAM(80)));
+                }
+            }
+            if native && working {
+                SendMessageW(bar, PBM_SETRANGE32, None, Some(LPARAM(b.requested.max(1) as isize)));
+            }
+        }
+        cmd(self.progress_bar, native, m, top + row + s(68), inner, s(8));
+        cmd(self.live_panel, live || cleanup, m, top + row, inner, foot - top - row - s(14));
         cmd(
             self.early,
             scanning && volume,
-            right - s(263),
+            right - s(158),
             foot,
-            s(145),
+            s(158),
             bh,
         );
-        cmd(self.stop, busy, right - s(110), foot, s(110), bh);
+        cmd(self.stop, busy, right - s(if scanning && volume { 280 } else { 112 }), foot, s(112), bh);
         cmd(self.pick, home || empty, m, foot, s(116), bh);
         cmd(
             self.demo,
@@ -629,12 +657,20 @@ impl State {
         };
         cmd(
             self.status,
-            groups || files || working || done,
+            groups || files || working || done && !cleanup,
             status_x,
             if done { top + row + s(74) } else { foot + s(6) },
             right - status_x - reserve,
             s(24),
         );
+        if live {
+            self.update_scan_status(true);
+        } else if working || cleanup {
+            if working && cleanup {
+                set(self.status, tr("停止后，已处理的项目仍保留在回收站。"));
+            }
+            self.update_recycle(true);
+        }
         let _ = unsafe { InvalidateRect(Some(hwnd), None, true) };
     }
 }

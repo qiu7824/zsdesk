@@ -2,6 +2,8 @@
 use super::*;
 #[path="network_navigation_regression.rs"]
 mod network_navigation;
+#[path="list_spacing_regression.rs"]
+mod list_spacing_regression;
 use anyhow::ensure;
 use std::{ffi::c_void, fs, path::Path, ptr, thread, time::{Duration, Instant}};
 use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};
@@ -668,6 +670,31 @@ fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
             ensure!(state.browser.as_ref().unwrap().sort()==Some((zsdesk_windows::shell::commands::Column::Name,false)),"name shortcut did not reverse order");
         }
         Ok(serde_json::json!({"mixed_media":true,"ascending_and_descending":true,"pin_restore":true,"color_list":true}))
+    })
+}
+#[test]
+#[ignore="Private desktop, generated local files, no pointer or focus changes"]
+fn native_hover_info_card() -> Result<()> {
+    isolated_navigation("hover-info", |root| {
+        unsafe { OleInitialize(None)?; }
+        let _apt = Apartment;
+        let runner = create(root)?;
+        let directory = root.join("图纸");
+        fs::create_dir_all(directory.join("桥梁工程"))?;
+        fs::write(directory.join("桥梁工程/明细表.txt"), b"item")?;
+        fs::write(directory.join("施工进度计划-第一版.txt"), vec![b'X'; 1536])?;
+        go(&runner, &directory)?;
+        pump(runner.hwnd, 250);
+        {
+            let mut guard = runner.slot.borrow_mut();
+            let state = guard.as_mut().unwrap();
+            state.apply_interface_choice("hover-preview");
+            state.apply_interface_choice("hover-info");
+            let ui = storage::load(&state.config_path)?.ui;
+            ensure!(ui.hover_info && !ui.hover_preview, "hover mode was not saved");
+        }
+        hover_preview::check_native_card(&runner.slot, &directory, root)?;
+        Ok(serde_json::json!({"file":true, "folder":true, "selection_unchanged":true}))
     })
 }
 #[test]

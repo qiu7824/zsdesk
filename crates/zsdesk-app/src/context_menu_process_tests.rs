@@ -312,10 +312,11 @@ fn exercise_virtual_archive(root:&Path,owner:HWND)->Result<serde_json::Value>{
     let _probe=Environment::set("ZSDESK_MENU_TEST_PROBE","modern-owner-copy");
     let mut copy=Client::spawn(owner,POINT{x:70,y:100},pidls,None,ContextMenuOptions{modern:true,..Default::default()},MenuInterceptions::default(),Mode::More)?;
     let copy_pid=copy.pid().context("archive copy worker")?;let (outcome,_)=complete(&mut copy,owner)?;
+    let copy_workspace=copy.workspace.clone();
     ensure!(matches!(outcome,Ok(MenuOutcome::ShellInvoked|MenuOutcome::NativeHandled)),"archive copy command failed: {outcome:?}");
     ensure!(copy.last_status.as_ref().is_some_and(|status|status.probe_menu_open&&status.probe_command_messages==1),"archive copy did not use its supported Shell menu exactly once");
     let copy_presentation=copy.detailed_timings().menu_open_observation;
-    ensure!(matches!(copy_presentation.as_deref(),Some("native-presenter-open"|"visible-classic-menu"|"classic-menu-entered")),"archive menu presentation was not observed");
+    ensure!(matches!(copy_presentation.as_deref(),Some("drawn-win11-menu"|"native-presenter-open"|"visible-classic-menu"|"classic-menu-entered")),"archive menu presentation was not observed");
     ensure!(file_transfer::has_paste_content(),"archive copy did not publish paste content");
     let filesystem_clipboard=file_transfer::has_filesystem_clipboard();let copy_reused=copy.last_status.as_ref().is_some_and(|status|status.reusable);drop(copy);
     let destination_id=pidl::location_pidl(&ShellLocation::Path(destination.clone())).context("archive paste destination")?;
@@ -326,15 +327,68 @@ fn exercise_virtual_archive(root:&Path,owner:HWND)->Result<serde_json::Value>{
     loop{
         if fs::read(destination.join("inside.txt")).is_ok_and(|data|data==b"ZSDesk virtual file payload\r\n")
             &&fs::read(destination.join("目录/子文件.txt")).is_ok_and(|data|data=="ZSDesk 中文虚拟文件\r\n".as_bytes()){break;}
-        ensure!(Instant::now()<deadline,"archive paste did not extract the exact selected contents");pump(20);
+        if Instant::now()>=deadline {
+            let files=fs::read_dir(&destination)?.count();
+            let first=fs::metadata(destination.join("inside.txt")).ok().map(|m|m.len());
+            let child=fs::metadata(destination.join("目录/子文件.txt")).ok().map(|m|m.len());
+            file_transfer::set_text(owner,"ZSDesk archive private clipboard released")?;
+            shutdown_idle_worker();
+            let until=Instant::now()+Duration::from_secs(5);
+            while pending_workers()>0 && Instant::now()<until {pump(10);}
+            anyhow::bail!("archive paste did not extract the exact selected contents: entries={files} top={first:?} child={child:?}");
+        }
+        pump(20);
     }
     ensure!(fs::read(&archive)?==bytes,"copy modified the source archive");
     file_transfer::set_text(owner,"ZSDesk archive private clipboard released")?;shutdown_idle_worker();
     let deadline=Instant::now()+Duration::from_secs(5);while pending_workers()>0&&Instant::now()<deadline{pump(10);}
-    ensure!(pending_workers()==0,"archive provider worker did not retire after clipboard release");
+    ensure!(pending_workers()==0,"archive provider worker did not retire after clipboard release: {}",worker_stderr(&copy_workspace));
     Ok(serde_json::json!({"native_archive_selection_copy":true,"native_paste_extracted_exact_contents":true,"unicode_nested_folder":true,
         "virtual_pidls_not_disk_paths":true,"copy_presentation":copy_presentation,"filesystem_clipboard":filesystem_clipboard,"copy_worker_reusable":copy_reused,"copy_worker_pid":copy_pid,
         "source_archive_unchanged":true,"provider_workers_retired":true,"user_clipboard_accessed":false}))
+}
+
+// An invisible window station can report IsWindowVisible=false even for
+// a presented layered popup. Use only the active renderer on this test STA.
+pub(super) fn private_drawn_window() -> Option<HWND> {
+    use zsdesk_windows::shell::menu;
+    if !menu::drawn_menu_open() { return None; }
+    if let Some(hwnd) = menu::drawn_menu_window() { return Some(hwnd); }
+    let expected = std::env::var("ZSDESK_MENU_TEST_STATION").ok()?;
+    if expected.eq_ignore_ascii_case("WinSta0") || current_station_name().ok()? != expected { return None; }
+    let snapshot = menu::drawn_menu_snapshot();
+    let window = HWND(snapshot["levels"].as_array()?.iter().find(|l| l["visible"] == true)?["window"].as_u64()? as *mut _);
+    let thread = unsafe { GetWindowThreadProcessId(window, None) };
+    (thread == unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }).then_some(window)
+}
+
+// Exercise hit testing inside the private test desktop using the actual
+// command ID. No physical input or menu position assumptions.
+pub(super) fn click_drawn_copy(command: u32) -> Option<()> {
+    use zsdesk_windows::shell::menu;
+    let root = private_drawn_window()?;
+    let snapshot = menu::drawn_menu_snapshot();
+    let level = &snapshot["levels"][0];
+    let bounds = level["bounds"].as_array()?;
+    let matches = |row: &&serde_json::Value| row["id"] == command && row["enabled"] == true;
+    let (x, y) = if let Some(button) = level["toolbar"].as_array()?.iter().find(matches) {
+        let r = button["rect"].as_array()?;
+        (r[0].as_f64()? + r[2].as_f64()? / 2., r[1].as_f64()? + r[3].as_f64()? / 2.)
+    } else {
+        let row = level["rows"].as_array()?.iter().find(matches)?;
+        let h = row["height"].as_f64()?;
+        if h <= 0. { return None; }
+        (40., row["y"].as_f64()? + h / 2. - level["scroll"].as_f64()?)
+    };
+    let mut point = POINT { x: bounds[0].as_i64()? as i32 + x as i32, y: bounds[1].as_i64()? as i32 + y as i32 };
+    if !unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(root, &mut point) }.as_bool() { return None; }
+    let packed = LPARAM((point.x as u16 as u32 | ((point.y as u16 as u32) << 16)) as isize);
+    unsafe {
+        PostMessageW(Some(root), WM_MOUSEMOVE, WPARAM(0), packed).ok()?;
+        PostMessageW(Some(root), WM_LBUTTONDOWN, WPARAM(1), packed).ok()?;
+        PostMessageW(Some(root), WM_LBUTTONUP, WPARAM(0), packed).ok()?;
+    }
+    Some(())
 }
 
 fn exercise_modern_owner(root:&Path,desktop_name:&str)->Result<serde_json::Value>{
@@ -369,7 +423,8 @@ fn exercise_modern_owner(root:&Path,desktop_name:&str)->Result<serde_json::Value
     let initial_sequence=unsafe{GetClipboardSequenceNumber()};let initial_clipboard=clipboard_metadata();
     let warm_pid={
         let _warm=Environment::set("ZSDESK_MENU_TEST_PROBE","menu-dismiss");
-        let mut warm=Client::spawn(owner.0,POINT{x:70,y:100},vec![pidls[0].clone()],None,ContextMenuOptions{modern:false,..Default::default()},MenuInterceptions::default(),Mode::More)?;
+        // A parked worker is reusable only by a matching renderer.
+        let mut warm=Client::spawn(owner.0,POINT{x:70,y:100},vec![pidls[0].clone()],None,ContextMenuOptions::default(),MenuInterceptions::default(),Mode::More)?;
         let pid=warm.pid().context("warmup worker")?;let(result,_)=complete(&mut warm,owner.0)?;
         ensure!(matches!(result,Ok(MenuOutcome::Dismissed)),"warmup menu did not dismiss");drop(warm);pid
     };
@@ -432,12 +487,19 @@ fn exercise_modern_owner(root:&Path,desktop_name:&str)->Result<serde_json::Value
         ensure!(pending_workers()==0,"intercepted menu worker did not retire");
     }
     for background in [false,true]{
-        let _probe=Environment::set("ZSDESK_MENU_TEST_PROBE","modern-expand");
+        let drawn=zsdesk_windows::shell::menu::resolve_presentation(ContextMenuOptions::default()).drawn;
+        let _probe=Environment::set("ZSDESK_MENU_TEST_PROBE",if drawn {"visual-more"} else {"modern-expand"});
         let path=if background{root.to_path_buf()}else{fixtures.0[0].clone()};
         let target=zsdesk_windows::shell::pidl::location_pidl(&zsdesk_core::model::explorer::ShellLocation::Path(path.clone())).context("expanded target")?;
         let mut client=Client::spawn(owner.0,POINT{x:70,y:100},vec![target],background.then_some(path),ContextMenuOptions::default(),MenuInterceptions::default(),if background{Mode::Background}else{Mode::More})?;
         let(outcome,_)=complete(&mut client,owner.0)?;
         let status=client.last_status.as_ref().context("expanded status")?;
+        if drawn {
+            let output=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?);
+            let snapshot=read_small::<serde_json::Value>(&output.join("visual-more.json"),MAX_STATUS)?;
+            ensure!(snapshot["levels"][0]["visible"]==false && snapshot["levels"][1]["visible"]==true,
+                "expanded page did not replace the compact menu");
+        }
         ensure!(matches!(outcome,Ok(MenuOutcome::Dismissed))&&status.probe_menu_open&&status.probe_classic_loop,
             "Show more options did not reach a classic menu: background={background}, result={outcome:?}, status={}",serde_json::to_string(status)?);
         drop(client);shutdown_idle_worker();let until=Instant::now()+Duration::from_secs(5);while pending_workers()>0&&Instant::now()<until{pump(10);}
@@ -455,7 +517,7 @@ fn exercise_modern_owner(root:&Path,desktop_name:&str)->Result<serde_json::Value
         let deadline=Instant::now()+Duration::from_secs(15);
         loop {
             ensure!(client.poll(&mut|_|true).is_none(),"cancel fixture finished before menu opened");
-            if client.detailed_timings().menu_open_observation.as_deref()==Some("native-presenter-open"){break;}
+            if matches!(client.detailed_timings().menu_open_observation.as_deref(),Some("native-presenter-open"|"drawn-win11-menu")){break;}
             ensure!(Instant::now()<deadline,"modern cancel fixture never became visible");client.wait_for_progress(20);pump(5);
         }
         client.cancel();let deadline=Instant::now()+Duration::from_secs(5);

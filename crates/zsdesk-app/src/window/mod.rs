@@ -17,6 +17,8 @@ mod input;
 mod keyboard;
 mod routing_settings;
 mod navigation;
+mod list_spacing;
+mod file_layout;
 mod address_input;
 mod address_drag;
 pub(crate) mod archive_actions;
@@ -655,6 +657,7 @@ struct WindowState {
     browser_role:BrowserRole,
     bin_contents: BinContents,
     native_theme_dark:Option<bool>,
+    file_layout: file_layout::Policy,
     fast_search:Option<crate::fast_search::FastSearch>,
     fast_generation:u64,
     fast_submitted:Option<integrated_search::SubmittedSearch>,
@@ -693,7 +696,7 @@ impl WindowState {
             drop_registration: None, drop_zones: Rc::new(Cell::new(DropZones::default())), last_focus: HWND::default(),
             pending: None, queued: None, shown_tab: None, closed_tabs: Vec::new(),recent_tabs:Vec::new(), status: String::new(),navigation_notice:None,
             launch_selection, open_inbox:Default::default(), deferred_selection:None, rename_follow:None, open_requests: Default::default(), search_scope: None, search_result: None,
-            browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None,fast_search:None,fast_generation:0,fast_submitted:None,fast_found:0,search_progress:None,fast_events:Default::default(),
+            browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None,file_layout:Default::default(),fast_search:None,fast_generation:0,fast_submitted:None,fast_found:0,search_progress:None,fast_events:Default::default(),
             fast_reset_pending:false,fast_clearing:None,fast_restore:None,
             search_settings_job:None,
             fullscreen_restore:None,wheel_remainder:0,
@@ -708,7 +711,7 @@ impl WindowState {
     unsafe fn create(&mut self, hwnd: HWND) -> Result<()> {
         diagnostics::initialize();diagnostics::record("window","create",None);
         zsdesk_windows::shell::set_open_archives_externally(self.session.ui.archives_open_externally);
-        zsdesk_windows::shell::file_transfer::configure_fast_operations(self.session.ui.fast_move,self.session.ui.fast_delete);
+        zsdesk_windows::shell::file_transfer::configure_fast_operations(&self.session.ui);
         self.hwnd = hwnd;
         self.dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         listary::initialize(hwnd)?;
@@ -874,6 +877,11 @@ impl WindowState {
         }
         self.layout_dual_pane();
         self.layout_organizer();
+        if self.picker.is_none() && !self.columns.active && self.session.ui.file_area_margin != 0 {
+            let margin=scale(i32::from(self.session.ui.file_area_margin),self.dpi);
+            self.layout.browser=file_layout::inset(self.layout.browser,margin);
+            self.layout.other_browser=file_layout::inset(self.layout.other_browser,margin);
+        }
         self.layout_crumbs();
         self.drop_zones.set(DropZones { bookmarks: if self.layout.bookmarks_row.is_empty(){self.layout.bookmark_overflow}else{self.layout.bookmarks_row}, strip: self.layout.strip,tabs:self.layout.tab_panel,
             identity:if self.background_pane{self.drop_zones.get().identity}else{self.identity_for_source(self.browser_source)} });
@@ -943,9 +951,9 @@ impl WindowState {
     }
 
     fn set_text_percent(&mut self, percent:u16) {
-        let switch_renderer = self.session.ui.file_size_unit == zsdesk_core::model::explorer::FileSizeUnit::System
-            && (self.session.ui.interface_text_percent == 100) != (percent == 100);
+        let was_list = size_units::needs_list(&self.session.ui);
         self.session.ui.interface_text_percent = percent;
+        let switch_renderer = was_list != size_units::needs_list(&self.session.ui);
         unsafe { self.update_font(); }
         self.crumbs_for = None;
         if switch_renderer {
@@ -1028,8 +1036,12 @@ impl WindowState {
         }
         if self.font.is_invalid(){return;}
         if let Some(tree)=&self.tree{tree.set_label_font(self.font,self.session.ui.interface_text_percent!=100);}
-        for browser in [&self.browser,&self.other_pane.browser].into_iter().flatten(){
-            if let Some(view)=browser.view_window(){apply_view_font(view,self.font,self.session.ui.interface_text_percent!=100);}
+        for (browser,policy) in [(&self.browser,self.file_layout),(&self.other_pane.browser,self.other_pane.file_layout)] {
+            let Some(browser)=browser else {continue;};
+            if let Some(view)=browser.view_window(){
+                let custom=self.session.ui.interface_text_percent!=100;
+                file_layout::apply(view,self.font,self.interface_dpi(),custom,policy,self.session.ui.file_list_spacing);
+            }
         }
     }
     fn invalidate(&self) { let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) }; }
@@ -1071,6 +1083,10 @@ impl WindowState {
             self.bin_contents.observe(Some(status.items));
         }
         if status != self.view_status || mode != self.view_mode {
+            if mode!=self.view_mode {
+                if self.session.ui.interface_text_percent!=100 || self.file_layout.enabled() { self.apply_content_font(); }
+                if self.file_layout.enabled() { self.schedule_file_layout(); }
+            }
             let selection_changed = (status.selected > 0) != (self.view_status.selected > 0);
             self.view_status = status;
             self.view_mode = mode;
@@ -1741,6 +1757,7 @@ impl WindowState {
                         close_prompt::Action::Window
                     };
                     if self.picker_close_pending() || !self.allow_close(action) { return Some(LRESULT(0)); }
+                    if !matches!(action,close_prompt::Action::Transfer) { self.remember_window(); }
                     if self.picker.is_none() && !crate::runtime::exiting() && !matches!(action,close_prompt::Action::Transfer) {
                         crate::explorer_forwarder::receiver_close::accepted(self.hwnd,|tag,body|
                             self.confirms_forwarded_open(tag,body));
@@ -1838,6 +1855,7 @@ impl WindowState {
                     if self.session.ui.dual_pane && self.other_pane.ready_for_columns(){
                         if let Some(browser)=&self.other_pane.browser{let _=browser.settle_column_header();}
                     }
+                    self.settle_file_layout();
                 }
                 if wp.0==name_width::WATCH && unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}>=0{
                     self.finish_name_width();

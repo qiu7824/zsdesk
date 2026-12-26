@@ -671,6 +671,7 @@ impl WindowState {
             menu.items.insert(pos.map_or(menu.items.len(), |i| i+1), entry);
         }
         menu.items.push(size_units::menu(self.session.ui.file_size_unit));
+        if self.picker.is_none() { menu.items.push(menus::file_list_layout(&self.session.ui)); }
         if mode == 4 && !self.columns.active {
             let mut columns=Vec::new();
             if let Some((modified,created))=self.browser.as_ref().and_then(|browser|browser.date_columns()){
@@ -687,6 +688,7 @@ impl WindowState {
         }
         let choice = popup(self.hwnd, &menu, anchor);
         match choice.as_deref() {
+            Some(id) if id.starts_with("file-spacing-") || id.starts_with("file-margin-") => self.apply_interface_choice(id),
             Some(id) if size_units::choice(id).is_some() => {
                 let unit = size_units::choice(id).unwrap();
                 match storage::update_shared_ui(&self.config_path, |ui| ui.file_size_unit = unit) {
@@ -1102,6 +1104,11 @@ impl WindowState {
                 match storage::save_new_tab_location(&self.config_path,&location){Ok(())=>{self.session.ui.new_tab_location=location;self.show_message(zsdesk_core::i18n::text("新标签页位置已保存").into());},Err(error)=>self.show_message(zsdesk_core::tr_format!("新标签页位置未保存：{error}", error=error))}
             },
             Some(id @ ("tab-color-selected" | "tab-color-inactive")) => self.apply_interface_choice(id),
+            Some("closed-tab-custom") => {
+                if let Some(limit) = super::custom_commands::ask_closed_limit(self.hwnd,self.session.ui.closed_tab_limit) {
+                    self.apply_interface_choice(&format!("closed-tab-limit-{limit}"));
+                }
+            }
             Some("search-rebuild-index") => self.rebuild_search_index(),
             Some("dual-pane") => self.toggle_dual_pane(),
             Some(id) if self.search_engine_menu_action(id) => {},
@@ -1194,6 +1201,8 @@ impl WindowState {
     }
     pub(super) fn sync_tree_input(&mut self, ui: &zsdesk_core::model::explorer::ExplorerUi) {
         self.sync_size_unit(ui.file_size_unit);
+        let density_changed=self.session.ui.file_list_spacing!=ui.file_list_spacing;
+        let margin_changed=self.session.ui.file_area_margin!=ui.file_area_margin;
         let sizes_changed=self.session.ui.thumbnail_folder_sizes!=ui.thumbnail_folder_sizes;
         let refresh=self.session.ui.folder_color_marks!=ui.folder_color_marks||sizes_changed;
         if sizes_changed{self.cancel_folder_sizes();}
@@ -1217,6 +1226,8 @@ impl WindowState {
         old.set_tab_sources(ui.tab_sources());
         old.reuse_folder_tabs=ui.reuse_folder_tabs;
         old.limit_folder_tabs=ui.limit_folder_tabs;
+        old.closed_tab_limit=ui.closed_tab_limit;
+        old.fast_copy=ui.fast_copy;
         old.fast_move=ui.fast_move;
         old.fast_delete=ui.fast_delete;
         old.auto_name_width=ui.auto_name_width;
@@ -1227,14 +1238,20 @@ impl WindowState {
         old.folder_color_marks=ui.folder_color_marks;
         old.thumbnail_folder_sizes=ui.thumbnail_folder_sizes;
         old.ctrl_click_folder_tab=ui.ctrl_click_folder_tab;
+        old.hover_info=ui.hover_info;
+        old.hover_preview=ui.hover_preview;
         old.hide_file_colors=ui.hide_file_colors;
         old.file_colors.clone_from(&ui.file_colors);
         old.pinned_folders.clone_from(&ui.pinned_folders);
-        zsdesk_windows::shell::file_transfer::configure_fast_operations(ui.fast_move,ui.fast_delete);
+        zsdesk_windows::shell::file_transfer::configure_fast_operations(ui);
         old.navigation_spacing = ui.navigation_spacing;
+        old.file_list_spacing = ui.file_list_spacing;
+        old.file_area_margin = ui.file_area_margin;
         old.navigation_style = ui.navigation_style;
         old.close_window_on_last_tab = ui.close_window_on_last_tab;
         if refresh {self.native_theme_dark=None;self.other_pane.native_theme_dark=None;self.rebuild_color_scheme_views();}
+        if density_changed { self.sync_file_spacing(); }
+        if margin_changed && !changed { self.relayout();self.position_children(); }
         if changed {self.sync_organizer();self.relayout();self.position_children();self.invalidate();}
         if rebuild || (network_changed && self.tree.as_mut().is_some_and(|tree|
             tree.set_network_visible(ui.navigation_show_network).is_err())) {
@@ -1250,9 +1267,11 @@ impl WindowState {
     pub(super) fn apply_interface_choice(&mut self, id: &str) {
         if matches!(id,"navigation-recycle-bin"|"navigation-network"|"navigation-auto-expand"|
             "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab"|
-            "reuse-folder-tabs"|"limit-folder-tabs"|"auto-name-width"|"fast-move"|"fast-delete"|
-            "quick-sort-bar"|"media-resolution"|"folder-pin-bar"|"folder-color-marks"|"thumbnail-folder-sizes"|"ctrl-click-folder-tab")
-            || id.starts_with("navigation-this-pc-") || id.starts_with("navigation-spacing-")
+            "reuse-folder-tabs"|"limit-folder-tabs"|"auto-name-width"|"fast-copy"|"fast-move"|"fast-delete"|
+            "quick-sort-bar"|"media-resolution"|"folder-pin-bar"|"folder-color-marks"|"thumbnail-folder-sizes"|"ctrl-click-folder-tab"|
+            "hover-preview"|"hover-info")
+            || id.starts_with("file-spacing-") || id.starts_with("file-margin-")
+            || id.starts_with("closed-tab-limit-") || id.starts_with("navigation-this-pc-") || id.starts_with("navigation-spacing-")
             || id.starts_with("navigation-style-") || id.starts_with("open-in-tab-") || id == "open-folders-new-tab" {
             let system_expand = self.navigation_auto_expand();
             match storage::update_shared_ui(&self.config_path, |ui| {
@@ -1262,7 +1281,17 @@ impl WindowState {
             }) {
                 Ok(ui) => {
                     self.sync_tree_input(&ui);
+                    if id.starts_with("closed-tab-limit-") {
+                        self.edit_history(storage::closed_tabs::Change::Trim);
+                    }
                     if id=="auto-name-width" && ui.auto_name_width { self.schedule_name_fit(); }
+                    if id=="fast-copy" {
+                        self.show_message(zsdesk_core::i18n::text(if ui.fast_copy {
+                            "已开启快速复制。小文件复制不生成系统撤销记录，同名冲突交给 Windows 处理。"
+                        } else {
+                            "已恢复 Windows 系统复制。"
+                        }).into());
+                    }
                     self.publish_input_preferences();
                 },
                 Err(e) => self.show_message(zsdesk_core::tr_format!("保存会话失败：{e}", e=e)),
@@ -1456,6 +1485,7 @@ impl WindowState {
     }
 
     unsafe fn tab_list_menu(&mut self) {
+        self.edit_history(storage::closed_tabs::Change::Refresh);
         let titles: Vec<String> = self.session.tabs.iter().map(|t|if t.locked{zsdesk_core::tr_format!("[锁定] {}", t.current().title())}else{t.current().title()}).collect();
         let closed = self.closed_tabs.iter().rev().map(|tab| {
             let location = tab.current();
@@ -1485,6 +1515,7 @@ impl WindowState {
 
     unsafe fn tab_menu(&mut self, index: usize) {
         if index >= self.session.tabs.len() { return; }
+        self.edit_history(storage::closed_tabs::Change::Refresh);
         let mut spec = menus::tab_menu(self.session.tabs.len(), index, !self.closed_tabs.is_empty(),self.session.tabs[index].locked);
         local_keys::update_menu(&mut spec,&self.session.ui.local_shortcuts);
         match popup(self.hwnd, &spec, None).as_deref() {
@@ -1510,10 +1541,11 @@ impl WindowState {
         let closable:std::collections::HashSet<_>=self.session.closable_tab_group(index,right_only).into_iter().collect();
         if closable.is_empty() || !self.allow_close(close_prompt::Action::Tabs(closable.len())) { return; }
         unsafe { self.capture_active(); }
-        for tab in self.session.tabs.extract_if(.., |tab| closable.contains(&tab.id)) {
+        let removed = self.session.tabs.extract_if(.., |tab| closable.contains(&tab.id)).collect::<Vec<_>>();
+        for tab in &removed {
             self.search_panel.tabs.remove(&tab.id);
-            super::navigation::remember_closed(&mut self.closed_tabs, tab);
         }
+        self.remember_tabs(removed);
         self.search_panel.tabs.shrink_to_fit();
         self.session.active_tab = self.session.tabs.iter().position(|t| t.id == old)
             .unwrap_or_else(|| self.session.tabs.iter().position(|t| t.id == keep).unwrap());

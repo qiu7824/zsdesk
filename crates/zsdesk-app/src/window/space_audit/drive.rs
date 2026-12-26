@@ -20,6 +20,9 @@ mod discovery;
 pub(super) mod jetbrains;
 #[path = "recoverable.rs"]
 pub(crate) mod recoverable;
+#[path = "retention.rs"]
+mod retention;
+use retention::{Reason, Retained};
 
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain(Some(0)).collect()
@@ -100,10 +103,11 @@ struct Rule {
     kind: Filter,
     depth: usize,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Filter {
     Temporary,
     Log,
+    ChatLog,
     Web,
     Shaders,
     VsPackage,
@@ -128,6 +132,7 @@ impl Filter {
             || matches!(
                 self,
                 Self::Setup
+                    | Self::ChatLog
                     | Self::Shaders
                     | Self::VsPackage
                     | Self::Dump
@@ -153,6 +158,7 @@ pub(super) struct Plan {
     files: Vec<(PathBuf, Stamp)>,
 }
 impl Plan {
+    pub(super) fn label(&self) -> &'static str { self.rule.label }
     pub(super) fn len(&self) -> usize {
         self.files.len()
     }
@@ -193,6 +199,7 @@ impl Plan {
             Filter::Shaders=>"首次重新运行应用或游戏可能因重建着色器而短暂卡顿。",
             Filter::Setup=>"旧安装包将被回收，请确认无需离线重装或回退到旧版本。",
             Filter::Log=>"仅回收旧日志，排查历史安装问题时可能需要这些记录。",
+            Filter::ChatLog=>"仅回收过期的诊断日志，请确认无需排查历史故障。",
             Filter::Dump=>"旧崩溃转储用于排查故障。请确认不再需要调试或提交给开发者。",
             Filter::ObsLog | Filter::ObsCrash | Filter::GradleLog => "请确认无需保留这些故障排查记录。",
             Filter::AdobeMedia => "Adobe 将重新生成音频缓存，首次打开项目可能变慢。",
@@ -342,6 +349,7 @@ fn within_rule(rule: &Rule, p: &Path) -> bool {
                     || file(&rule.root, "TargetDirectories.txt"))
         }
         Filter::VsPackage => vs_payload(&rule.root, p),
+        Filter::ChatLog => retention::diagnostic_log(&rule.root, p),
         Filter::Shaders => shader(&rule.root, p),
         _ => true,
     }
@@ -376,28 +384,43 @@ fn payload_header(p: &Path, file: &fs::File, kind: Filter) -> bool {
     }
 }
 fn accepted(kind: Filter, p: &Path, m: &fs::Metadata, rules: &Rules) -> bool {
+    match_file(kind, p, m, rules).is_some_and(|file| file.hold.is_none())
+}
+struct FileMatch {
+    days: u64,
+    hold: Option<Reason>,
+}
+// Return the observed age and the actual policy threshold together so the
+// read-only inventory cannot disagree with the check immediately before recycle.
+fn match_file(kind: Filter, p: &Path, m: &fs::Metadata, rules: &Rules) -> Option<FileMatch> {
     if !m.is_file()
         || !regular(m)
         || m.len() == 0
         || m.file_attributes() & (0x7 | 0x200 | 0x4000) != 0
     {
-        return false;
+        return None;
     }
-    let Some(days) = m
-        .modified()
-        .ok()
-        .and_then(|x| x.elapsed().ok())
-        .map(|x| x.as_secs() / 86400)
-    else {
-        return false;
-    };
+    let days = m.modified().ok()?.elapsed().ok()?.as_secs() / 86400;
     let n = name(p);
     let recent = u64::from(rules.recent_days).max(14);
-    match kind {
-        Filter::Log => days >= recent && rotated_log(&n) && !n.contains("crash"),
+    let minimum = match kind {
+        Filter::Temporary | Filter::Shaders => 7,
+        Filter::Log | Filter::ChatLog | Filter::Web | Filter::ObsLog | Filter::GradleLog => recent,
+        Filter::Dump
+        | Filter::AdobeMedia
+        | Filter::ObsCrash
+        | Filter::NugetHttp
+        | Filter::DotNet
+        | Filter::CMake => recent.max(30),
+        Filter::Setup | Filter::Spool => 30,
+        Filter::VsPackage => 1,
+        Filter::Icon | Filter::CadRecovery | Filter::View | Filter::Packages => 0,
+    };
+    let recognized = match kind {
+        Filter::Log => rotated_log(&n) && !n.contains("crash"),
+        Filter::ChatLog => true, // checked against the exact directory and name by within_rule
         Filter::Temporary => {
-            days >= 7
-                && !catalog::chat_process(&n)
+            !catalog::chat_process(&n)
                 && (n.ends_with(".tmp") || n.ends_with(".temp"))
                 && n.matches('.').count() == 1
                 && ![
@@ -419,38 +442,30 @@ fn accepted(kind: Filter, p: &Path, m: &fs::Metadata, rules: &Rules) -> bool {
                 .iter()
                 .any(|s| n.starts_with(s))
         }
-        Filter::Web => days >= recent && web_name(&n),
-        Filter::Setup => days >= 30 && files::installer(p, m),
-        Filter::VsPackage => days >= 1,
-        Filter::Shaders => days >= 7,
-        Filter::Dump => days >= recent.max(30) && n.ends_with(".dmp") && !catalog::chat_process(&n),
-        Filter::AdobeMedia => {
-            days >= recent.max(30) && (n.ends_with(".pek") || n.ends_with(".cfa"))
-        }
-        Filter::ObsLog => days >= recent && obs_timestamp(&n),
+        Filter::Web => web_name(&n),
+        Filter::Setup => files::installer(p, m),
+        Filter::VsPackage | Filter::Shaders => true,
+        Filter::Dump => n.ends_with(".dmp"),
+        Filter::AdobeMedia => n.ends_with(".pek") || n.ends_with(".cfa"),
+        Filter::ObsLog => obs_timestamp(&n),
         Filter::ObsCrash => {
-            days >= recent.max(30)
-                && (n.strip_prefix("crash ").is_some_and(obs_timestamp) || n.ends_with(".dmp"))
+            n.strip_prefix("crash ").is_some_and(obs_timestamp) || n.ends_with(".dmp")
         }
         Filter::CadRecovery => files::recovery_file(p),
-        Filter::GradleLog => {
-            days >= recent
-                && n.strip_prefix("daemon-")
-                    .and_then(|v| v.strip_suffix(".out.log"))
-                    .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-        }
+        Filter::GradleLog => n
+            .strip_prefix("daemon-")
+            .and_then(|v| v.strip_suffix(".out.log"))
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())),
         Filter::NugetHttp => {
-            days >= recent.max(30)
-                && n.ends_with(".dat")
+            n.ends_with(".dat")
                 && ["nupkg_", "list_", "registration_", "service_index", "vuln_"]
                     .iter()
                     .any(|prefix| n.starts_with(prefix))
         }
         Filter::DotNet => {
-            days >= recent.max(30)
-                && [".csproj.", ".fsproj.", ".vbproj."]
-                    .iter()
-                    .any(|s| n.contains(s))
+            [".csproj.", ".fsproj.", ".vbproj."]
+                .iter()
+                .any(|s| n.contains(s))
                 && [
                     ".corecompileinputs.cache",
                     ".assemblyinfoinputs.cache",
@@ -460,18 +475,25 @@ fn accepted(kind: Filter, p: &Path, m: &fs::Metadata, rules: &Rules) -> bool {
                 .any(|s| n.ends_with(s))
         }
         Filter::CMake => {
-            days >= recent.max(30)
-                && matches!(
-                    n.as_str(),
-                    "cmakeerror.log" | "cmakeoutput.log" | "cmakeconfigurelog.yaml"
-                )
+            matches!(
+                n.as_str(),
+                "cmakeerror.log" | "cmakeoutput.log" | "cmakeconfigurelog.yaml"
+            )
         }
         Filter::Icon => {
             n.ends_with(".db") && (n.starts_with("thumbcache_") || n.starts_with("iconcache_"))
         }
-        Filter::Spool => n.ends_with(".tmp") && days >= 30,
+        Filter::Spool => n.ends_with(".tmp"),
         Filter::View | Filter::Packages => true,
-    }
+    };
+    let hold = if kind == Filter::ChatLog && n.ends_with(".tlg") {
+        Some(Reason::CurrentLog)
+    } else if kind == Filter::Dump && catalog::chat_process(&n) {
+        Some(Reason::ChatDump)
+    } else {
+        (days < minimum).then_some(Reason::Young(minimum))
+    };
+    recognized.then_some(FileMatch { days, hold })
 }
 fn obs_timestamp(n: &str) -> bool {
     let Some(stem) = n.strip_suffix(".txt") else {
@@ -535,6 +557,7 @@ fn inventory(
     stop: &AtomicBool,
     stats: &mut Stats,
     remaining: &mut usize,
+    retained: &mut Retained,
 ) -> Option<Item> {
     let root = &rule.root;
     if !inside(scope, root) || blocked(root, rules) || !allowed(root, rules) {
@@ -619,7 +642,10 @@ fn inventory(
                 }
                 continue;
             }
-            if !within_rule(rule, &p) || !accepted(rule.kind, &p, &m, rules) {
+            if !within_rule(rule, &p) {
+                continue;
+            }
+            let Some(FileMatch { days, hold }) = match_file(rule.kind, &p, &m, rules) else {
                 if rule.kind == Filter::Web && m.len() > 0 {
                     recent = true;
                     if !web_name(&name(&p)) {
@@ -627,16 +653,26 @@ fn inventory(
                     }
                 }
                 continue;
+            };
+            if let Some(why) = hold {
+                recent |= rule.kind == Filter::Web;
+                if retention::tracked(rule.kind) {
+                    retained.record(why, &p, m.len(), days);
+                }
+                continue;
             }
-            // Explorer often keeps the thumbnail database open. Count directory
-            // metadata only, without acquiring a file handle or a recycle plan.
-            if !rule.kind.actionable() {
+            if rule.kind == Filter::ChatLog && !(rules.extended_apps && rules.user_caches) {
+                retained.record(Reason::Disabled, &p, m.len(), days);
+                continue;
+            }
+            // A running application may hold files open. Metadata is enough
+            // for protected totals. Never acquire handles or plans for them.
+            if !rule.kind.actionable() || active && retention::tracked(rule.kind) {
                 if m.len() > largest {
                     largest = m.len();
                     sample = Some(p);
                 }
-                let age = m.modified().ok()?.elapsed().ok()?.as_secs() / 86400;
-                latest = if count == 0 { age } else { latest.min(age) };
+                latest = if count == 0 { days } else { latest.min(days) };
                 count += 1;
                 bytes = bytes.checked_add(m.len())?;
                 continue;
@@ -648,6 +684,9 @@ fn inventory(
             let Ok((_file, stamp)) = open_file(&p, false) else {
                 stats.skipped += 1;
                 all_valid = false;
+                if retention::tracked(rule.kind) {
+                    retained.record(Reason::Unavailable, &p, m.len(), days);
+                }
                 continue;
             };
             if !payload_header(&p, &_file, rule.kind)
@@ -687,25 +726,37 @@ fn inventory(
     // Mixed-age web caches may offer old payloads individually, never the
     // current index, open files or unrecognized content.
     if rule.kind == Filter::Web && all_valid && recent && !active {
-        rows.retain(|(p, _)| {
+        rows.retain(|(p, stamp)| {
             let n = name(p);
-            n.starts_with("f_")
+            let payload = n.starts_with("f_")
                 || n.split_once('_')
-                    .is_some_and(|(prefix, _)| prefix.len() == 16)
+                    .is_some_and(|(prefix, _)| prefix.len() == 16);
+            if !payload {
+                let days = stamp.time.elapsed().map_or(0, |t| t.as_secs() / 86400);
+                retained.record(Reason::CacheIndex, p, stamp.len, days);
+            }
+            payload
         });
         suggested = false;
-        if !rows.is_empty() {
-            count = rows.len() as u64;
-            bytes = rows.iter().map(|(_, s)| s.len).sum();
-            sample = rows.iter().max_by_key(|(_, s)| s.len)?.0.clone();
-        }
+        count = rows.len() as u64;
+        bytes = rows.iter().map(|(_, s)| s.len).sum();
+        sample = rows.iter().max_by_key(|(_, s)| s.len)?.0.clone();
+        latest = rows
+            .iter()
+            .filter_map(|(_, s)| s.time.elapsed().ok())
+            .map(|d| d.as_secs() / 86400)
+            .min()?;
     }
     let selectable = rule.kind.actionable()
         && !active
         && !rows.is_empty()
         && (rule.kind != Filter::Web || all_valid);
     let advice = if active {
-        "程序在用，保留"
+        if live.is_none() {
+            "无法核实程序占用，保留"
+        } else {
+            "程序运行中，退出后可复查"
+        }
     } else if selectable && suggested {
         "推荐清理"
     } else if selectable {
@@ -714,6 +765,7 @@ fn inventory(
             Filter::Setup => "请确认无需离线重装",
             Filter::VsPackage => "请确认安装、更新和修复已结束",
             Filter::Log => "仅回收过期的应用日志",
+            Filter::ChatLog => "请确认无需排查历史故障",
             Filter::Dump => "确认无需排查崩溃后再选",
             Filter::ObsLog | Filter::ObsCrash | Filter::GradleLog => "请确认无需排查故障",
             Filter::AdobeMedia => "重新打开项目时需生成缓存",
@@ -724,7 +776,7 @@ fn inventory(
         }
     } else {
         match rule.kind {
-            Filter::Web => "近期活动或内容混合，保留",
+            Filter::Web => "缓存内容混合或无法核实，保留",
             Filter::Setup => "安装包，请核对",
             Filter::Dump => "诊断文件，保留",
             Filter::Icon => "由 Windows 管理",
@@ -750,7 +802,7 @@ fn inventory(
         None
     };
     Some(Item {
-        path: if rule.kind == Filter::CadRecovery {
+        path: if matches!(rule.kind, Filter::CadRecovery | Filter::ChatLog) {
             sample.clone()
         } else {
             root.clone()
@@ -772,6 +824,8 @@ fn inventory(
                 Inspection::Windows
             } else if rule.kind == Filter::CadRecovery {
                 Inspection::CadRecovery
+            } else if !selectable && retention::tracked(rule.kind) {
+                Inspection::Retained(advice.to_owned())
             } else {
                 Inspection::Ordinary
             },
@@ -783,10 +837,11 @@ pub(super) fn apply_plan(
     profile: &Path,
     stop: &AtomicBool,
     mut recycle: impl FnMut(&Path) -> Result<()>,
-    mut progress: impl FnMut(usize, usize),
+    mut progress: impl FnMut(usize, usize, u64),
 ) -> (usize, usize, Option<String>, u64) {
     let mut ok = 0;
     let mut moved = 0u64;
+    let mut last_report = Instant::now();
     let mut failed = 0;
     let mut error = None;
     let mut last = None;
@@ -862,14 +917,13 @@ pub(super) fn apply_plan(
             ok += 1;
             moved = moved.saturating_add(stamp.len);
         }
-        if (ok + failed) % 16 == 0 {
-            progress(ok, failed);
+        if last_report.elapsed().as_millis() >= 80 {
+            progress(ok, failed, moved);
+            last_report = Instant::now();
         }
     }
-    if stop.load(Ordering::Acquire) && ok + failed < plan.files.len() {
-        failed = plan.files.len() - ok;
-        error = Some("已停止，剩余文件未处理".into());
-    }
+    // Untouched items stay in the remaining count. Only an attempted
+    // operation that failed is a skip with a reason.
     (ok, failed, error, moved)
 }
 
@@ -919,7 +973,17 @@ pub(super) fn application_overview(
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
-            if let Some(mut row) = inventory(&rule, &d.root, &d, rules, None, stop, stats, budget) {
+            if let Some(mut row) = inventory(
+                &rule,
+                &d.root,
+                &d,
+                rules,
+                None,
+                stop,
+                stats,
+                budget,
+                &mut Retained::default(),
+            ) {
                 row.review = None;
                 row.advice = "仅统计，选盘后核对";
                 if !emit(Event::Hit(row)) {
@@ -985,7 +1049,7 @@ fn execute(
             {
                 return true;
             }
-            if !rows.insert(key(&x.path)) {
+            if !rows.insert(key(x.result_path())) {
                 return true;
             }
             if count >= MAX_ROWS {
@@ -1008,12 +1072,14 @@ fn execute(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        if !paths.insert((key(&rule.root), rule.kind == Filter::CadRecovery)) {
+        if !paths.insert((key(&rule.root), rule.kind)) {
             continue;
         }
-        if i % 4 == 0 && !publish(Event::Progress(i + 1)) {
+        // Directory counts must not include missing rules or duplicate roots.
+        if i % 4 == 0 && !publish(Event::Progress(stats.scanned)) {
             return Ok(());
         }
+        let mut retained = Retained::default();
         if let Some(row) = inventory(
             &rule,
             scope,
@@ -1023,9 +1089,15 @@ fn execute(
             stop,
             &mut stats,
             &mut budget,
+            &mut retained,
         ) {
             if !publish(Event::Hit(row)) {
-                break;
+                return Ok(());
+            }
+        }
+        for row in retained.rows(&rule) {
+            if !publish(Event::Hit(row)) {
+                return Ok(());
             }
         }
     }
@@ -1037,6 +1109,7 @@ fn execute(
             return Ok(());
         }
     }
+    if !publish(Event::Progress(stats.scanned)) { return Ok(()); }
     let (file_roots, dev_roots) = discovery::roots(scope, rules, example);
     // A size-only hint must not mask a verified duplicate/ZIP action.
     let mut large_hints = Vec::new();

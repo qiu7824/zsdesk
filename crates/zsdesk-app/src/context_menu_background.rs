@@ -109,7 +109,11 @@ pub(super) fn warm_extensions(owner:HWND,pidl:&[u8],request:&Request,events:&Eve
         if attributes.0&SFGAO_FILESYSTEM.0==0{continue;}
         let is_folder=attributes.0&SFGAO_FOLDER.0!=0;
         if (is_folder&&folder)||(!is_folder&&file){continue;}
+        // Do not ask an extension to hydrate a cloud placeholder, follow a
+        // directory junction or inspect an offline item just for prewarming.
         let Some(id)=zsdesk_windows::shell::pidl::item_pidl(&child)else{continue;};
+        let Ok(paths)=zsdesk_windows::shell::file_transfer::paths_from_pidls(std::slice::from_ref(&id))else{continue;};
+        if !std::fs::symlink_metadata(&paths[0]).is_ok_and(|m|m.file_attributes() & (0x400|0x1000|0x40000|0x400000)==0){continue;}
         if let Ok(menu)=ShellMenu::for_items(owner,std::slice::from_ref(&id)){let _=menu.populate(true,false);}
         if is_folder{folder=true;}else{file=true;}
     }

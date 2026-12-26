@@ -76,6 +76,9 @@ fn kind(path: &Path) -> Option<GUID> {
         _ => None,
     }
 }
+pub(super) fn media_dimensions(path: &Path) -> Option<(u32, u32)> {
+    dimensions(path, kind(path)?)
+}
 fn dimensions(path: &Path, fmtid: GUID) -> Option<(u32, u32)> {
     let units: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let item: IShellItem2 =

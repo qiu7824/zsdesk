@@ -1001,9 +1001,13 @@ fn dispatch_menu_file_action(request:&menu_worker::Request,action:MenuOutcome)->
     use zsdesk_windows::shell::file_transfer;
     let owner=HWND(request.owner as*mut _);
     with_host(|host|host.bind_operation(request.fence)).ok_or_else(||windows::core::Error::from_hresult(windows::core::HRESULT(0x80070490u32 as i32)))??;
+    if matches!(action, MenuOutcome::Copy | MenuOutcome::Cut) {
+        if let menu_worker::Target::Items { pidls, .. } = &request.target {
+            return file_transfer::copy_items(owner, pidls, action == MenuOutcome::Cut);
+        }
+    }
     let paths=match &request.target{menu_worker::Target::Items{pidls,..}=>file_transfer::paths_from_pidls(pidls)?,_=>Vec::new()};
     match action{
-        MenuOutcome::Copy|MenuOutcome::Cut=>file_transfer::copy_paths(owner,&paths,action==MenuOutcome::Cut),
         MenuOutcome::Delete{permanent}=>file_transfer::delete_paths(owner,paths,permanent),
         MenuOutcome::Paste=>{
             let destination=match &request.target{

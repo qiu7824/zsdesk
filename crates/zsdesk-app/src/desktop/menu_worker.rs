@@ -163,7 +163,7 @@ impl MenuPolicyCache{
         }
         #[cfg(test)]{self.reads+=1;}
         let loaded=crate::storage::load(profile).map(|session| {
-            zsdesk_windows::shell::file_transfer::configure_fast_operations(session.ui.fast_move,session.ui.fast_delete);
+            zsdesk_windows::shell::file_transfer::configure_fast_operations(&session.ui);
             let mut options = crate::context_preferences::native(&session.ui.context_menu);
             options.color_scheme = session.ui.appearance.color_scheme;
             options

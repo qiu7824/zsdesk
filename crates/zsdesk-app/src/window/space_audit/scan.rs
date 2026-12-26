@@ -321,6 +321,21 @@ pub(super) struct Item {
     pub review: Option<Review>,
 }
 impl Item {
+    pub(super) fn retention_reason(&self) -> Option<&str> {
+        match &self.review.as_ref()?.inspection {
+            Inspection::Retained(reason) => Some(reason),
+            _ => None,
+        }
+    }
+    // A directory can contain eligible files and several disjoint groups of
+    // protected files. Each protected group has its own representative file.
+    pub(super) fn result_path(&self) -> &Path {
+        if self.retention_reason().is_some() {
+            &self.sample
+        } else {
+            &self.path
+        }
+    }
     pub(super) fn is_attachment(&self) -> bool {
         self.review
             .as_ref()
@@ -349,7 +364,7 @@ pub(super) enum Event {
     Progress(usize),
     Hit(Item),
     Done(Stats),
-    RecycleProgress(usize, usize),
+    RecycleProgress(usize, usize, u64),
     Settled(PathBuf, usize, usize, Option<String>, u64),
     BatchDone,
 }

@@ -89,7 +89,7 @@ impl ExplorerBrowserHost {
                 if verb!="paste"{return super::file_transfer::new_folder(source,&path);}
                 // MTP, archives and virtual-file providers can offer a Shell
                 // data object without CF_HDROP. Keep their native paste path.
-                if super::file_transfer::try_paste_files(source,&path)?{return Ok(());}
+                if super::file_transfer::try_paste_into_shell_folder(source,&path)?{return Ok(());}
             }
         }
         let menu = ShellMenu::for_view(&view, false)?;

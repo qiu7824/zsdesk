@@ -1,0 +1,367 @@
+//! Native file list geometry in a transient Shell host on a private desktop.
+use super::*;
+use windows::Win32::{
+    Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory},
+    System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+};
+
+fn item(list: HWND, index: usize, part: u32) -> Result<RECT> {
+    let mut rect = RECT {
+        left: part as i32,
+        ..Default::default()
+    };
+    ensure!(
+        unsafe {
+            SendMessageW(
+                list,
+                LVM_GETITEMRECT,
+                Some(WPARAM(index)),
+                Some(LPARAM(&mut rect as *mut _ as isize)),
+            )
+        }
+        .0 != 0,
+        "missing item {index}"
+    );
+    Ok(rect)
+}
+
+fn capture(runner: &Runner, dir: &Path, label: &str) -> Result<()> {
+    let factory: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }?;
+    let shell = unsafe {
+        runner
+            .slot
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .browser
+            .as_ref()
+            .unwrap()
+            .current_view()?
+    };
+    let (width, height, pixels) = thumbnail_regression::capture(&shell)?;
+    if label.ends_with("-list") {
+        // Retain just the first column and six rows for side-by-side review.
+        let dpi = runner.slot.borrow().as_ref().unwrap().dpi;
+        let w = width.min(scale(170, dpi) as u32);
+        let h = height.min(scale(230, dpi) as u32);
+        let sample: Vec<u8> = pixels
+            .chunks_exact(width as usize * 4)
+            .take(h as usize)
+            .flat_map(|row| row[..w as usize * 4].iter().copied())
+            .collect();
+        return thumbnail_regression::png(
+            &factory,
+            &dir.join(format!("{label}.png")),
+            w,
+            h,
+            &sample,
+        );
+    }
+    thumbnail_regression::png(
+        &factory,
+        &dir.join(format!("{label}.png")),
+        width,
+        height,
+        &pixels,
+    )
+}
+
+fn settle(runner: &Runner) -> Result<()> {
+    settled(runner)?;
+    pump(runner.hwnd, 360);
+    settled(runner)?;
+    pump(runner.hwnd, 130);
+    Ok(())
+}
+fn choose(runner: &Runner, id: &str) -> Result<()> {
+    runner
+        .slot
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .apply_interface_choice(id);
+    settle(runner)
+}
+fn mode(runner: &Runner, mode: i32, icon: i32) -> Result<()> {
+    runner
+        .slot
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .set_view_dimensions(mode, icon);
+    settle(runner)?;
+    let actual = runner
+        .slot
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .browser
+        .as_ref()
+        .unwrap()
+        .view_mode();
+    ensure!(
+        actual.map(|v| v.0) == Some(mode),
+        "mode {mode} became {actual:?}"
+    );
+    Ok(())
+}
+fn check_rows(list: HWND) -> Result<i32> {
+    let b = item(list, 0, LVIR_BOUNDS)?;
+    let icon = item(list, 0, LVIR_ICON)?;
+    let label = item(list, 0, LVIR_LABEL)?;
+    println!("row={b:?} icon={icon:?} label={label:?}");
+    for index in 0..6 {
+        let label = item(list, index, LVIR_LABEL)?;
+        let mut hit = LVHITTESTINFO {
+            pt: POINT {
+                x: label.left + 4,
+                y: (label.top + label.bottom) / 2,
+            },
+            ..Default::default()
+        };
+        let found = unsafe {
+            SendMessageW(
+                list,
+                LVM_HITTEST,
+                None,
+                Some(LPARAM(&mut hit as *mut _ as isize)),
+            )
+        }
+        .0;
+        ensure!(found == index as isize, "row {index} hit {found}");
+    }
+    Ok(b.bottom - b.top)
+}
+
+#[test]
+#[ignore = "Unswitched desktop with generated local folders"]
+fn native_file_list_spacing() -> Result<()> {
+    isolated_navigation("file-spacing", |root| {
+        unsafe {
+            OleInitialize(None)?;
+        }
+        let _apartment = Apartment;
+        let runner = create(root)?;
+        let folder = root.join("文件列表");
+        for title in [
+            "01 合同资料",
+            "02 施工图纸",
+            "03 工程量清单",
+            "04 现场照片",
+            "05 验收记录",
+            "06 竣工资料",
+        ] {
+            fs::create_dir_all(folder.join(title))?;
+        }
+        go(&runner, &folder)?;
+        settle(&runner)?;
+        mode(&runner, 3, 16)?;
+        capture(&runner, root, "system-list")?;
+        runner
+            .slot
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .browser
+            .as_ref()
+            .unwrap()
+            .select_all(true);
+        pump(runner.hwnd, 70);
+        let initial = runner.slot.borrow().as_ref().unwrap().layout.browser;
+        let dpi = runner.slot.borrow().as_ref().unwrap().dpi;
+        let mut rows = Vec::new();
+        for (index, id) in ["compact", "normal", "relaxed"].into_iter().enumerate() {
+            choose(&runner, &format!("file-spacing-{id}"))?;
+            let list = size_units::find_list(view(&runner)?).context("expected a native list")?;
+            let height = check_rows(list)?;
+            ensure!(
+                height > rows.last().copied().unwrap_or(0),
+                "density did not increase"
+            );
+            rows.push(height);
+            ensure!(
+                item(list, 0, LVIR_ICON)?.left <= scale(12, dpi),
+                "extra leading status area"
+            );
+            if index == 0 {
+                let selected = runner
+                    .slot
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .browser
+                    .as_ref()
+                    .unwrap()
+                    .status()
+                    .selected;
+                ensure!(selected == 6, "renderer change lost selection {selected}");
+                runner
+                    .slot
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .browser
+                    .as_ref()
+                    .unwrap()
+                    .select_all(false);
+                pump(runner.hwnd, 80);
+            }
+            capture(&runner, root, &format!("{id}-list"))?;
+            if index == 0 {
+                choose(&runner, "file-margin-8")?;
+                let inset = runner.slot.borrow().as_ref().unwrap().layout.browser;
+                ensure!(
+                    inset == file_layout::inset(initial, scale(8, dpi)),
+                    "incorrect margins: {initial:?} -> {inset:?}"
+                );
+            }
+        }
+        runner
+            .slot
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .browser
+            .as_ref()
+            .unwrap()
+            .select_all(true);
+        pump(runner.hwnd, 80);
+        capture(&runner, root, "selected-list")?;
+        runner
+            .slot
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .browser
+            .as_ref()
+            .unwrap()
+            .select_all(false);
+        mode(&runner, 2, 16)?;
+        check_rows(size_units::find_list(view(&runner)?).context("small icons")?)?;
+        capture(&runner, root, "small")?;
+        mode(&runner, 4, 16)?;
+        let row = check_rows(size_units::find_list(view(&runner)?).context("details")?)?;
+        capture(&runner, root, "details")?;
+        {
+            let list = size_units::find_list(view(&runner)?).context("rename list")?;
+            let edit = HWND(
+                unsafe { SendMessageW(list, LVM_EDITLABELW, Some(WPARAM(0)), None) }.0 as *mut _,
+            );
+            ensure!(!edit.is_invalid(), "inline rename did not open");
+            let actual = unsafe { SendMessageW(edit, WM_GETFONT, None, None) }.0;
+            let metrics = unsafe { SendMessageW(list, WM_GETFONT, None, None) }.0;
+            unsafe {
+                SendMessageW(list, LVM_CANCELEDITLABEL, None, None);
+            }
+            ensure!(actual != metrics, "rename inherited the row measuring font");
+        }
+        {
+            let guard = runner.slot.borrow();
+            let browser = guard.as_ref().unwrap().browser.as_ref().unwrap();
+            browser.set_checkboxes(true)?;
+            browser.select_all(true);
+        }
+        choose(&runner, "file-spacing-compact")?;
+        let compact =
+            check_rows(size_units::find_list(view(&runner)?).context("compact details")?)?;
+        ensure!(row > compact);
+        capture(&runner, root, "checked")?;
+        {
+            let guard = runner.slot.borrow();
+            let state = guard.as_ref().unwrap();
+            let browser = state.browser.as_ref().unwrap();
+            ensure!(
+                browser.checkboxes() && browser.status().selected == 6,
+                "checkboxes or selection lost"
+            );
+            browser.select_all(false);
+            let ui = storage::load(&state.config_path)?.ui;
+            ensure!(
+                ui.file_area_margin == 8
+                    && ui.file_list_spacing
+                        == zsdesk_core::model::explorer::FileListSpacing::Compact
+            );
+        }
+        mode(&runner, 8, 32)?;
+        ensure!(
+            size_units::find_list(view(&runner)?).is_none(),
+            "content view did not return to Windows"
+        );
+        capture(&runner, root, "content")?;
+        {
+            let guard = runner.slot.borrow();
+            let browser = guard.as_ref().unwrap().browser.as_ref().unwrap();
+            ensure!(browser.checkboxes(), "renderer switch disabled checkboxes");
+            browser.set_checkboxes(false)?;
+        }
+        mode(&runner, 1, 96)?;
+        ensure!(
+            size_units::find_list(view(&runner)?).is_none(),
+            "icon view did not return to Windows"
+        );
+        mode(&runner, 4, 16)?;
+        ensure!(
+            size_units::find_list(view(&runner)?).is_some(),
+            "density lost after view switch"
+        );
+        choose(&runner, "interface-text-130")?;
+        let enlarged = check_rows(size_units::find_list(view(&runner)?).context("larger text")?)?;
+        ensure!(enlarged > compact, "row height did not scale with text");
+        capture(&runner, root, "large-text")?;
+        choose(&runner, "interface-text-100")?;
+        runner
+            .slot
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .toggle_dual_pane();
+        settle(&runner)?;
+        choose(&runner, "file-spacing-normal")?;
+        {
+            let guard = runner.slot.borrow();
+            let state = guard.as_ref().unwrap();
+            ensure!(state.session.ui.dual_pane);
+            let other = state
+                .other_pane
+                .browser
+                .as_ref()
+                .context("second browser")?;
+            let other_list = other
+                .view_window()
+                .and_then(size_units::find_list)
+                .context("other list")?;
+            let left = check_rows(size_units::find_list(state.view_hwnd).context("first list")?)?;
+            let right = check_rows(other_list)?;
+            ensure!(
+                left.abs_diff(right) <= 2,
+                "different row heights {left} and {right}"
+            );
+            let margin = scale(8, dpi);
+            ensure!(
+                state.layout.browser.right() + margin == state.layout.pane_splitter.x
+                    && state.layout.other_browser.x == state.layout.pane_splitter.right() + margin
+            );
+        }
+        runner
+            .slot
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .toggle_dual_pane();
+        settle(&runner)?;
+        choose(&runner, "file-spacing-system")?;
+        choose(&runner, "file-margin-0")?;
+        ensure!(
+            size_units::find_list(view(&runner)?).is_none(),
+            "system view did not return"
+        );
+        ensure!(
+            runner.slot.borrow().as_ref().unwrap().layout.browser == initial,
+            "margins did not reset"
+        );
+        Ok(
+            serde_json::json!({"heights":rows,"dpi":dpi,"details":[compact,row],"enlarged":enlarged,"dual_pane":true,"content_native":true,"restored":true}),
+        )
+    })
+}
