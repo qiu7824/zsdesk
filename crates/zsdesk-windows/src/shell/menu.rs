@@ -167,7 +167,7 @@ extern "C" { fn zs_menu_shared_host(enabled:i32); fn zs_menu_set_working_directo
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum MenuOutcome { NewTabHere,NewWindowHere,PinTaskbar,ToggleFolderPin,MarkColor,Dismissed, Application(u32), Rename, Open, Explore, RevealResult, NewFolder, PinQuickAccess, UnpinQuickAccess, QuickAccessChanged, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
+pub enum MenuOutcome { NewTabHere,NewWindowHere,PinTaskbar,ToggleFolderPin,MarkColor,QuickCommand(u32),Filee,Dismissed, Application(u32), Rename, Open, Explore, RevealResult, NewFolder, PinQuickAccess, UnpinQuickAccess, QuickAccessChanged, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuInterceptions { pub rename: bool, pub open: bool, pub file_actions:bool }
@@ -286,6 +286,14 @@ impl MenuPhaseTimer{fn bind()->Self{Self{started:std::time::Instant::now(),popul
 impl Drop for MenuPhaseTimer{fn drop(&mut self){let elapsed=self.started.elapsed().as_micros().min(u64::MAX as u128)as u64;if self.populate{PUBLIC_POPULATE_MICROS.with(|value|value.set(elapsed));}else{PUBLIC_BIND_MICROS.with(|value|value.set(elapsed));}}}
 pub(crate) fn public_menu_timings()->(u64,u64){(PUBLIC_BIND_MICROS.with(Cell::get),PUBLIC_POPULATE_MICROS.with(Cell::get))}
 
+/// The isolated menu worker gets a caption and an invocation slot only.
+/// Shell command text and arguments stay with the requesting window.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum QuickMenuCommand {
+    Builtin(String),
+    Custom { slot: u32, label: String },
+}
+
 /// Preferences affect only this application's menus. Both native presentations
 /// retain Shell command identities while hiding the selected functions.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -295,6 +303,10 @@ pub struct ContextMenuOptions {
     pub color_scheme: zsdesk_core::model::explorer::ColorScheme,
     #[serde(default)]
     pub quick_first:bool,
+    #[serde(default)]
+    pub quick_layout: Option<Vec<QuickMenuCommand>>,
+    #[serde(default)]
+    pub filee: bool,
     #[serde(default)]pub pin_folder:Option<bool>,
     #[serde(default)]pub mark_color:bool,
     #[serde(default)]
@@ -309,7 +321,7 @@ pub struct ContextMenuOptions {
     pub show_wps: bool,
 }
 impl Default for ContextMenuOptions {
-    fn default() -> Self { Self { color_scheme: Default::default(),quick_first:false,pin_folder:None,mark_color:false,native_first_page_apps:None,modern:true,drawn:true,hidden_verbs:Vec::new(),shown_verbs:Vec::new(),show_seven_zip:true,show_wps:true } }
+    fn default() -> Self { Self { color_scheme: Default::default(),quick_first:false,quick_layout:None,filee:false,pin_folder:None,mark_color:false,native_first_page_apps:None,modern:true,drawn:true,hidden_verbs:Vec::new(),shown_verbs:Vec::new(),show_seven_zip:true,show_wps:true } }
 }
 /// SHA-256 of the only `Windows.UI.FileExplorer.dll` build whose private
 /// presenter ABI `native/shell_menu.cpp` supports (`kExpectedMenuSha256`).
@@ -540,7 +552,7 @@ pub fn forward_menu_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>
 
 #[path="host_commands.rs"]mod host_commands;
 pub struct ShellMenu {
-    file_host_mask:Cell<u8>,
+    file_host_mask:Cell<u16>,
     file_host:Cell<bool>,
     menu: IContextMenu,
     hmenu: HMENU,
@@ -775,7 +787,12 @@ impl ShellMenu {
         let result = self.track_populated(owner,point,pidls,folder,background,browser,
             application_count + extra.count(),intercept,before)?;
         if let MenuOutcome::Application(id) = result {
-            if self.file_host.get(){if let Some(action)=host_commands::action(id){return Ok(action);}}
+            // Only IDs actually inserted by this menu belong to the host.
+            // Adding Filee to a document must not intercept native Shell verbs.
+            if id.checked_sub(host_commands::TAB).is_some_and(|i|
+                i < host_commands::COUNT && self.file_host_mask.get() & (1 << i) != 0) {
+                if let Some(action)=host_commands::action(id){return Ok(action);}
+            }
             if id == EXPOSED_NEW_FOLDER && self.exposed_new_folder.get() {
                 if self.host_new_folder.get() { return Ok(MenuOutcome::NewFolder); }
                 return self.invoke_exposed_new_folder(owner, before);
@@ -793,7 +810,7 @@ impl ShellMenu {
         let intercept=if self.recycle_contents{MenuInterceptions::default()}else{intercept};
         let mut applications = application_ids(application_count)?;
         if self.exposed_new_folder.get() { applications.push(EXPOSED_NEW_FOLDER); }
-        for i in 0..8{if self.file_host_mask.get()&(1<<i)!=0{applications.push(host_commands::TAB+i);}}
+        for i in 0..host_commands::COUNT{if self.file_host_mask.get()&(1<<i)!=0{applications.push(host_commands::TAB+i);}}
         let options=context_menu_options();
         #[cfg(all(target_arch="x86_64",target_env="msvc"))]
         if !options.drawn&&uses_modern_presenter(options.modern,self.extended.get()&&self.input_flags.get()&2==0,application_count,background,folder.is_some()){

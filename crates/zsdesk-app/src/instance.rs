@@ -101,7 +101,8 @@ pub fn diagnose(profile:&Path,output:&Path)->Result<()>{
     bail!("诊断报告尚未生成")
 }
 pub fn property(path:&Path)->Vec<u16>{
-    let mut h=DefaultHasher::new();path.to_string_lossy().to_lowercase().hash(&mut h);
+    // Use the same Windows spelling as the runtime and routing profile keys.
+    let mut h=DefaultHasher::new();path.to_string_lossy().replace('/', "\\").to_lowercase().hash(&mut h);
     format!("Local\\ZSDesk.Profile.{:016x}",h.finish()).encode_utf16().chain(Some(0)).collect()
 }
 /// Fast path for absolute --select requests from launchers such as Listary.
@@ -127,21 +128,23 @@ pub fn forward_selection(profile:&Path,file:&Path)->Result<bool>{
     Ok(false)
 }
 pub fn enter(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi::OsStr>)->Result<Option<Instance>>{
+    enter_for_class(path, target, selection, w!("ZSDesk.Native.Explorer"))
+}
+fn enter_for_class(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi::OsStr>,class:PCWSTR)->Result<Option<Instance>>{
     let key=property(path);
     let deadline=Instant::now()+Duration::from_secs(3);
     let mut busy_since = None;
     loop {
-        let handle = unsafe { CreateMutexW(None, false, PCWSTR(key.as_ptr()))? };
-        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        let guard = Instance(handle);
-        if !existed { return Ok(Some(guard)); }
-        // Don't keep the previous owner's mutex alive while it is shutting
-        // down. A retry can become the owner if that window disappeared.
-        drop(guard);
+        // A detached window remains a valid receiver even if the primary has
+        // closed and no subsequent session save has claimed the mutex yet.
+        // Reserve the cold-start slot, but check for a receiver before using it.
+        let mut owner = try_own_session(path)?;
         let mut previous=None;
-        while let Ok(hwnd)=unsafe {FindWindowExW(None,previous,w!("ZSDesk.Native.Explorer"),None)} {
+        while let Ok(hwnd)=unsafe {FindWindowExW(None,previous,class,None)} {
             previous=Some(hwnd);
             if unsafe {GetPropW(hwnd,PCWSTR(key.as_ptr()))}.0 as usize!=1 {continue;}
+            // Let the receiver take ownership as soon as it saves the new tab.
+            drop(owner.take());
             let bytes=serde_json::to_vec(&(target,selection.map(|s|s.to_string_lossy().into_owned())))?;
             let data=COPYDATASTRUCT{dwData:OPEN_MAGIC,cbData:bytes.len() as u32,lpData:bytes.as_ptr() as *mut _};
             let mut accepted=0;
@@ -161,6 +164,7 @@ pub fn enter(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi
             let _=request_activation(hwnd);
             return Ok(None);
         }
+        if owner.is_some() { return Ok(owner); }
         if Instant::now()>=deadline {bail!("ZSDesk 正在启动，请稍后重试");}
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -169,6 +173,53 @@ pub struct OpenRequest{pub location:ShellLocation,pub selection:Option<std::ffi:
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn session_identity_agrees_with_runtime_for_mixed_windows_separators() {
+        let profile = Path::new(r"C:\Profiles\下载\explorer-session.json");
+        let alias = Path::new("c:/profiles/下载/explorer-session.json");
+        assert_eq!(property(profile), property(alias));
+        assert_ne!(property(profile), property(Path::new(r"D:\Profiles\下载\explorer-session.json")));
+    }
+    #[test]
+    fn folder_launch_reuses_a_surviving_window_before_its_first_session_save() -> Result<()> {
+        use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        const CLASS: PCWSTR = w!("ZSDesk.Test.SurvivingFileWindow");
+        unsafe extern "system" fn receiver(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if message != WM_COPYDATA || lp.0 == 0 { return unsafe { DefWindowProcW(hwnd, message, wp, lp) }; }
+            let packet = unsafe { &*(lp.0 as *const COPYDATASTRUCT) };
+            if packet.dwData == ACTIVATE_MAGIC { return LRESULT(1); }
+            if packet.dwData != OPEN_MAGIC || packet.lpData.is_null() { return LRESULT(0); }
+            let bytes = unsafe { std::slice::from_raw_parts(packet.lpData.cast::<u8>(), packet.cbData as usize) };
+            let Ok((Some(ShellLocation::Path(folder)), name)) =
+                serde_json::from_slice::<(Option<ShellLocation>, Option<String>)>(bytes) else { return LRESULT(0); };
+            let accepted = folder == Path::new(r"C:\Downloads") && name.as_deref() == Some("下载.zip");
+            if accepted { unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1); } }
+            LRESULT(accepted as isize)
+        }
+        let module = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
+        unsafe { RegisterClassW(&WNDCLASSW { hInstance: module, lpfnWndProc: Some(receiver), lpszClassName: CLASS, ..Default::default() }); }
+        let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, CLASS, w!(""), WS_POPUP,
+            0, 0, 1, 1, None, None, Some(module), None)? };
+        struct Fixture(HWND);
+        impl Drop for Fixture { fn drop(&mut self) { let _ = unsafe { DestroyWindow(self.0) }; } }
+        let _window = Fixture(hwnd);
+        let profile = std::env::temp_dir().join(format!("zsdesk-surviving-{}.json", std::process::id()));
+        let key = property(&profile);
+        unsafe {
+            SetPropW(hwnd, PCWSTR(key.as_ptr()), Some(HANDLE(1usize as _)))?;
+            SetPropW(hwnd, w!("ZSDesk.Activate.v1"), Some(HANDLE(1usize as _)))?;
+        }
+        let folder = ShellLocation::Path(r"C:\Downloads".into());
+        let name = std::ffi::OsStr::new("下载.zip");
+        let other = profile.with_extension("other.json");
+        assert!(enter_for_class(&other, Some(&folder), Some(name), CLASS)?.is_some());
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 0);
+        assert!(enter_for_class(&profile, Some(&folder), Some(name), CLASS)?.is_none());
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 1);
+        assert!(try_own_session(&profile)?.is_some());
+        Ok(())
+    }
     #[test]
     fn retiring_owner_cannot_strand_the_first_new_request() -> Result<()> {
         let profile = std::env::temp_dir().join(format!("zsdesk-retiring-{}.json", std::process::id()));

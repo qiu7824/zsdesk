@@ -19,6 +19,22 @@ const MAX_BYTES:usize=16*1024*1024;
 const CHUNK:usize=128;
 const REFRESH:Duration=Duration::from_secs(30);
 
+/// Sample the first error of each type per scan. A persistently inaccessible
+/// directory should not fill diagnostics on every automatic refresh.
+#[derive(Default)]
+struct ScanErrors<T> {
+    last: Option<T>,
+    current: Option<T>,
+}
+impl<T: Clone + Eq> ScanErrors<T> {
+    fn first_change(&mut self, error: &T) -> bool {
+        if self.current.is_some() { return false; }
+        self.current = Some(error.clone());
+        self.last.as_ref() != Some(error)
+    }
+    fn next_scan(&mut self) { self.last = self.current.take(); }
+}
+
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
 pub(super) enum Status{#[default]Disabled,WaitingForDetails,Reading,Pending{done:usize,total:usize},
     Ready{known:usize,unknown:usize,skipped_links:u64},Unavailable(String)}
@@ -130,6 +146,7 @@ impl Drop for Worker{fn drop(&mut self){self.shared.stop.store(true,Ordering::Re
     worker:Option<Worker>,generation:u64,pending:bool,view:Option<IShellView>,location:Option<PathBuf>,profile:Option<PathBuf>,
     pub(super) captions:std::rc::Rc<super::thumbnail_sizes::Captions>,thumbnail:bool,detail_sizes:bool,
     known:usize,done:usize,skipped:u64,
+    read_errors: ScanErrors<String>, write_errors: ScanErrors<i32>,
     columns:Option<Columns>,notify:Option<ChangeNotify>,watch:Option<FilesystemWatch>,gather:Option<Gather>,rows:Arc<Vec<Row>>,
     originals:Vec<Option<Variant>>,
     #[cfg(test)] values:Vec<Option<Value>>,
@@ -160,6 +177,8 @@ impl FolderSizes{
         self.rows=Arc::new(Vec::new());self.originals=Vec::new();
         #[cfg(test)]{self.values=Vec::new();}
         self.known=0;self.done=0;self.skipped=0;
+        self.read_errors.next_scan();
+        self.write_errors.next_scan();
     }
     pub(super) fn cancel(&mut self){
         self.stop_work();self.notify=None;self.watch=None;self.columns=None;self.view=None;self.location=None;self.profile=None;self.count=None;
@@ -241,21 +260,32 @@ impl FolderSizes{
                     let Some(row)=self.rows.get(index)else{continue;};
                     self.done+=1; self.skipped=self.skipped.saturating_add(value.skipped_links);
                     if let Some(size)=value.bytes{
-                        self.known+=1;
                         if thumb {
                             // Only real folders get captions, never the files whose
                             // size is already present in the native property store.
                             if row.is_folder {
                                 self.captions.insert(&path.join(&row.item.name),size,self.generation);
+                                changed=true;
                             }
                         }
                         if enabled{
                             if self.originals[index].is_none(){self.originals[index]=Some(Variant(unsafe{folder.GetViewProperty(row.pidl.pointer(),&PKEY_TOTAL_SIZE)}.unwrap_or_default()));}
-                            if let Err(error)=write_size(&folder,&row.pidl,size){super::diagnostics::record("folder-sizes",&zsdesk_core::tr_format!("设置总大小：{error}", error=error),Some(error.code().0));self.invalidate();continue;}
+                            if let Err(error)=write_size(&folder,&row.pidl,size){
+                                if self.write_errors.first_change(&error.code().0) {
+                                    super::diagnostics::record("folder-sizes",&zsdesk_core::tr_format!("设置总大小：{error}", error=error),Some(error.code().0));
+                                }
+                                // Keep this row unknown until a real change or the
+                                // next periodic refresh. Do not rescan the entire
+                                // folder after every failed SetViewProperty.
+                                continue;
+                            }
                         }
+                        self.known+=1;
                         changed=true;
                     }
-                    if let Some(error)=value.error.take(){super::diagnostics::record("folder-sizes",&error,None);}
+                    if let Some(error)=value.error.take(){
+                        if self.read_errors.first_change(&error) { super::diagnostics::record("folder-sizes",&error,None); }
+                    }
                     #[cfg(test)]{self.values[index]=Some(value);}
                 },
                 ResultValue::Done(error)=>{

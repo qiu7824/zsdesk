@@ -10,8 +10,7 @@ use anyhow::{Context,Result};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Action {Open,Settings,Resident,Stop,Status,EnableAtLogin,Disable}
 pub(crate) fn dialog_enabled(profile: &Path) -> bool {
-    !crate::edition::desktop_only()
-        && crate::storage::load_or_default(profile).is_ok_and(|session| session.ui.file_dialog_takeover)
+    crate::file_dialog_takeover::Policy::load(profile).enabled()
 }
 
 pub fn launch(profile: &Path, settings: bool) -> Result<()> {

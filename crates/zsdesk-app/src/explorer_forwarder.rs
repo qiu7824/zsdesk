@@ -625,30 +625,32 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
     let mut shell:Option<IShellWindows>=None;let mut guard:Option<Connection>=None;
     let mut candidates=std::collections::BTreeMap::<u64,Candidate>::new();let mut enabled=false;
     let mut dispatch=Dispatch::default();
+    let mut status=ForwardingStatus::default();
+    let mut reconnect_error=None;
     let mut refresh=Instant::now()-Duration::from_secs(3);let mut heartbeat=Instant::now();let mut forwarded=0u64;
     while signal.pulse(){
         if refresh.elapsed()>=Duration::from_secs(2){
             enabled=self::enabled(&profile);
             if signal.stopped(){break;}
             refresh=Instant::now();
-            if !enabled{guard.take();shell=None;candidates.clear();write_status(&profile,false,forwarded,None,None);}
+            if !enabled{guard.take();shell=None;candidates.clear();status.publish(&profile,false,forwarded,None,None);}
             else if guard.is_none(){
                 match Connection::spawn().and_then(|connection|{connection.enable(true)?;Ok(connection)}){
-                    Ok(connection)=>{write_status(&profile,true,forwarded,None,Some(connection.pid()));guard=Some(connection);},
-                    Err(error)=>write_status(&profile,false,forwarded,Some(&format!("{error:#}")),None),
+                    Ok(connection)=>{status.publish(&profile,true,forwarded,None,Some(connection.pid()));guard=Some(connection);},
+                    Err(error)=>status.publish(&profile,false,forwarded,Some(&format!("{error:#}")),None),
                 }
             }
         }
         // A temporary session must not reopen ZSDesk after its last window closes.
         if enabled&&find_target(&profile).is_none()&&!owns_integration(&profile){
-            enabled=false;guard.take();shell=None;candidates.clear();write_status(&profile,false,forwarded,None,None);
+            enabled=false;guard.take();shell=None;candidates.clear();status.publish(&profile,false,forwarded,None,None);
         }
         if enabled{
             let beat=heartbeat.elapsed()>=Duration::from_millis(250);
             if guard.as_mut().is_some_and(|g|g.exited()||(beat&&g.heartbeat().is_err())){
                 guard.take();shell=None;candidates.clear();
                 let reason="窗口可见性守护已断开，正在重新连接";
-                write_status(&profile,false,forwarded,Some(reason),None);
+                status.publish(&profile,false,forwarded,Some(reason),None);
                 crate::window::diagnostics::record("explorer-forwarding","guard-disconnected",None);
                 // Keep the two-second retry cadence if startup itself fails.
             }
@@ -669,7 +671,7 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                                 &format!("source-closed selected={count} cold={} mask_ms={hidden_at} elapsed_ms={elapsed} wechat={} origin_hint={:?} ready_ms={ready:?} accepted_ms={delivered:?} first_count={:?} first_file_ms={selected_at:?} recovered={}",
                                     done.launched,done.wechat,done.lease.origin,done.selection.first_count,done.selection.recovered),None);
                         }
-                        forwarded+=1;write_status(&profile,true,forwarded,None,Some(guard.pid()));
+                        forwarded+=1;status.publish(&profile,true,forwarded,None,Some(guard.pid()));
                     },
                     Event::Restored{lease,reason}=>{
                         let Some(candidate)=candidates.remove(&lease) else { continue; };
@@ -689,7 +691,7 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                             _=>"waiting-for-source-folder",
                         };
                         let error=format!("系统窗口已恢复：{reason} ({stage}) origin={:?} elapsed_ms={}", candidate.lease.origin, visibility_guard::now().saturating_sub(candidate.prepared_at));
-                        write_status(&profile,true,forwarded,Some(&error),Some(guard.pid()));
+                        status.publish(&profile,true,forwarded,Some(&error),Some(guard.pid()));
                         crate::window::diagnostics::record("explorer-forwarding",&error,None);
                     },
                 }}
@@ -705,6 +707,7 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                         .map(|c|(c.lease.identity.window,Observation{origin:c.lease.origin,awaiting_display:c.displayed_at.is_none()})).collect();
                     if let Some(value)=shell.as_ref().filter(|_|!requested.is_empty()){match snapshots_for(value,Some(&requested)){
                         Ok(mut batch)=>{
+                            reconnect_error=None;
                             if signal.stopped(){break;}
                             let mut cancel=Vec::new();
                             for(id,candidate)in &mut candidates{
@@ -735,21 +738,24 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                                     candidate.observed=None;
                                 }
                             }
-                            for(id,error)in cancel{guard.restore(id);candidates.remove(&id);write_status(&profile,true,forwarded,Some(&error),Some(guard.pid()));crate::window::diagnostics::record("explorer-forwarding",&error,None);}
+                            for(id,error)in cancel{guard.restore(id);candidates.remove(&id);status.publish(&profile,true,forwarded,Some(&error),Some(guard.pid()));crate::window::diagnostics::record("explorer-forwarding",&error,None);}
                         },
                         Err(error)=>{
                             // Reconnect on the next pass within the original deadlines.
                             // Never replay a sent request or extend an existing lease.
                             shell=None;
                             for candidate in candidates.values_mut(){candidate.observed=None;}
-                            crate::window::diagnostics::record("explorer-forwarding","shell-reconnect",
-                                error.downcast_ref::<windows::core::Error>().map(|e|e.code().0));
+                            let code=error.downcast_ref::<windows::core::Error>().map(|e|e.code().0);
+                            if reconnect_error!=Some(code) {
+                                crate::window::diagnostics::record("explorer-forwarding","shell-reconnect",code);
+                                reconnect_error=Some(code);
+                            }
                         },
                     }}
                 }
             }
         }
-        if candidates.is_empty() { shell=None;dispatch = Dispatch::default(); }
+        if candidates.is_empty() { shell=None;dispatch = Dispatch::default();reconnect_error=None; }
         // Each pass crosses process boundaries. Once a folder is
         // confirmed we only need to catch a late /select, not poll at 200 Hz.
         let interval = if candidates.is_empty() { 25 }
@@ -763,19 +769,64 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
     // exits; a host crash is independently detected by that helper.
     drop(guard);
 }
-fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard_pid:Option<u32>){
-    if let Ok(bytes)=serde_json::to_vec(&serde_json::json!({"schema":2,"pid":std::process::id(),"active":active,"forwarded":forwarded,
+// One writer per worker. A restarted worker publishes its initial state even
+// when the previous worker stopped with identical counters.
+#[derive(Default)]
+struct ForwardingStatus {
+    last: Option<(bool, u64, Option<String>, Option<u32>)>,
+    retry_after: Option<Instant>,
+}
+impl ForwardingStatus {
+    fn publish(&mut self, profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard_pid:Option<u32>){
+        let state = (active, forwarded, error.map(str::to_owned), guard_pid);
+        if self.last.as_ref() == Some(&state) && self.retry_after.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        self.last = Some(state);
+        self.retry_after = self.write(profile,active,forwarded,error,guard_pid)
+            .err().map(|_|Instant::now()+Duration::from_secs(30));
+    }
+
+    fn write(&self,profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard_pid:Option<u32>)->anyhow::Result<()>{
+        let bytes=serde_json::to_vec(&serde_json::json!({"schema":2,"pid":std::process::id(),"active":active,"forwarded":forwarded,
         "last_error":error,"visibility_guard_pid":guard_pid,"maximum_hidden_ms":visibility_guard::LEASE_MS,
         "maximum_prepare_ms":visibility_guard::PREPARE_MS,"first_paint_ms":visibility_guard::FIRST_PAINT_MS,"wechat_paint_ms":visibility_guard::WECHAT_PAINT_MS,"wechat_display_wait_ms":0,"selection_settle_ms":EMPTY_STABLE_MS,
         "codex_paint_ms":visibility_guard::CODEX_PAINT_MS,"codex_display_wait_ms":0,"wps_display_wait_ms":60,
         "empty_observation_ms":MAX_EMPTY_OBSERVATION_MS,"empty_verify_budget_ms":EMPTY_VERIFY_BUDGET_MS,"selected_observation_ms":SELECTED_OBSERVATION_MS,
-        "selection_stable_ms":SELECTION_STABLE_MS,"minimum_close_budget_ms":CLOSE_RESERVE_MS})){
-        let _=crate::quick_search::control::atomic_write(&profile.with_file_name("explorer-forwarding-status.json"),&bytes);
+        "selection_stable_ms":SELECTION_STABLE_MS,"minimum_close_budget_ms":CLOSE_RESERVE_MS}))?;
+        crate::quick_search::control::atomic_write(&profile.with_file_name("explorer-forwarding-status.json"),&bytes)
     }
 }
 
 #[cfg(test)] mod tests{
     use super::*;
+    #[test]
+    fn idle_refresh_does_not_replace_the_status_file() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("zsdesk-idle-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let profile = dir.join("session.json");
+        let path = dir.join("explorer-forwarding-status.json");
+        let mut writer = ForwardingStatus::default();
+        for (active, forwarded, error, pid) in [
+            (false,0,None,None), (false,0,Some("start failed"),None),
+            (true,0,None,Some(4)), (true,1,None,Some(4)), (true,1,None,Some(7)),
+            (false,1,None,None)
+        ] {
+            writer.publish(&profile, active, forwarded, error, pid);
+            let bytes=std::fs::read(&path)?;
+            let snapshot:serde_json::Value=serde_json::from_slice(&bytes)?;
+            assert_eq!(snapshot["forwarded"],forwarded);
+            assert_eq!(snapshot["active"],active);
+            assert_eq!(snapshot["last_error"],serde_json::json!(error));
+            assert_eq!(snapshot["visibility_guard_pid"],serde_json::json!(pid));
+            std::fs::write(&path, b"unchanged")?;
+            for _ in 0..10 { writer.publish(&profile,active,forwarded,error,pid); }
+            assert_eq!(std::fs::read(&path)?,b"unchanged");
+        }
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
     #[test]fn filesystem_snapshots_require_direct_children_and_a_supported_folder(){
         let folder=Path::new(r"E:\Downloads");
         assert!(supported_source(folder,&[folder.join("报告.pdf")]));

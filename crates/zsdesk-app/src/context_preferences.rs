@@ -16,7 +16,7 @@ pub fn native(options:&ContextMenuPreferences)->ContextMenuOptions {
         (options.show_new,&["new"][..]),
     ] {if !show {hidden.extend(verbs.iter().map(|v|(*v).to_string()));}}
     hidden.extend(options.hidden_commands.iter().cloned());
-    ContextMenuOptions{color_scheme:zsdesk_windows::theme::menu_scheme(),quick_first:options.quick_first,pin_folder:None,mark_color:false,native_first_page_apps:Some(options.native_first_page_apps.clone()),modern:modern(options),drawn:modern(options),hidden_verbs:hidden,shown_verbs:options.shown_commands.clone(),show_seven_zip:options.show_seven_zip,show_wps:options.show_wps}
+    ContextMenuOptions{color_scheme:zsdesk_windows::theme::menu_scheme(),quick_first:options.quick_first,pin_folder:None,mark_color:false,native_first_page_apps:Some(options.native_first_page_apps.clone()),modern:modern(options),drawn:modern(options),hidden_verbs:hidden,shown_verbs:options.shown_commands.clone(),show_seven_zip:options.show_seven_zip,show_wps:options.show_wps,..Default::default()}
 }
 /// Visual style is independent of registered commands and customization rules.
 pub fn modern(options:&ContextMenuPreferences)->bool{

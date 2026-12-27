@@ -124,7 +124,7 @@ pub(super) fn choose(owner: HWND, browser: &ExplorerBrowserHost, dark: bool) -> 
     Ok(true)
 }
 
-fn check(list: HWND, row: usize, value: bool) {
+pub(super) fn check(list: HWND, row: usize, value: bool) {
     let item = LVITEMW {
         stateMask: LVIS_STATEIMAGEMASK,
         state: LIST_VIEW_ITEM_STATE_FLAGS(if value { 0x2000 } else { 0x1000 }),
@@ -139,7 +139,7 @@ fn check(list: HWND, row: usize, value: bool) {
         );
     }
 }
-fn checked(list: HWND, row: usize) -> bool {
+pub(super) fn checked(list: HWND, row: usize) -> bool {
     unsafe {
         SendMessageW(
             list,

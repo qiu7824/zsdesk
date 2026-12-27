@@ -24,7 +24,8 @@ fn footer_dpi_checks(fixture:&Fixture)->Result<()>{
         pump(30);
         let slot=fixture.slot.borrow();let state=slot.as_ref().context("picker state")?;let picker=state.picker.as_ref().context("picker footer")?;
         let (width,height)=state.client_size();let top=height-state.picker_height();
-        ensure!(control_text(picker.accept)==picker.options.kind.title(),"picker action label does not match file/folder mode");
+        let expected=if picker.options.kind.save(){zsdesk_core::i18n::text("保存")}else{picker.options.kind.title()};
+        ensure!(control_text(picker.accept)==expected,"picker action label does not match mode");
         for button in [picker.accept,picker.cancel]{
             ensure!(unsafe{IsWindowVisible(button)}.as_bool()&&unsafe{IsWindowEnabled(button)}.as_bool(),"picker action is hidden/disabled at {dpi} DPI");
             let mut rect=RECT::default();unsafe{GetWindowRect(button,&mut rect)}?;
@@ -153,6 +154,45 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
         let expected=if selected_child{first.join("child")}else{first.clone()};
         ensure!(matches!(submitted,Outcome::Selected{paths,..} if paths==vec![expected]),"wrong selected/current folder");
         ensure!(fs::read(&profile)?==before,"folder picker overwrote session");drop(fixture);
+    }
+    {
+        let (tx,rx)=std::sync::mpsc::channel();
+        let options=Options{owner:None,token:300,title:"另存为".into(),initial:ShellLocation::Path(first.clone()),
+            multiple:false,kind:SelectionKind::Save,initial_name:"一 份报告.txt".into(),
+            types:vec![FileType{label:"Text (*.txt)".into(),pattern:"*.txt".into()},
+                       FileType{label:"CSV (*.csv)".into(),pattern:"*.csv".into()}],filter:0,events:tx};
+        let mut state=WindowState::new(saved.clone(),profile.clone(),None,false);
+        state.picker=Some(State::new(options,Rc::new(RefCell::new(Outcome::Cancelled))));
+        state.secondary_window=true;
+        let slot=Box::new(RefCell::new(Some(state)));
+        let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,name,windows::core::w!("Save fixture"),
+            WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,-30000,-30000,1100,780,None,None,Some(instance),
+            Some((&*slot as*const Slot).cast()))}?;
+        let fixture=Fixture{window,slot};
+        unsafe{fixture.slot.borrow_mut().as_mut().unwrap().create(window)?;let _=ShowWindow(window,SW_SHOWNOACTIVATE);}
+        ready(&fixture)?;
+        footer_dpi_checks(&fixture)?;
+        unsafe{fixture.slot.borrow_mut().as_mut().unwrap().new_tab(ShellLocation::Path(second.clone()));}
+        ready(&fixture)?;
+        let (field,combo,button)={
+            let state=fixture.slot.borrow();
+            let picker=state.as_ref().unwrap().picker.as_ref().unwrap();
+            ensure!(unsafe{IsWindowVisible(picker.original)}.as_bool(),"no return to native Save As");
+            (picker.name,picker.filter,picker.accept)
+        };
+        ensure!(control_text(field)=="一 份报告.txt","lost proposed name on tab switch");
+        unsafe{
+            SendMessageW(combo,CB_SETCURSEL,Some(WPARAM(1)),None);
+            SendMessageW(window,WM_COMMAND,Some(WPARAM(FILTER|((CBN_SELCHANGE as usize)<<16))),Some(LPARAM(combo.0 as isize)));
+        }
+        ready(&fixture)?;
+        ensure!(control_text(field)=="一 份报告.csv","Save As filter extension mismatch");
+        unsafe{SendMessageW(button,BM_CLICK,None,None);}
+        pump(150);
+        let expected=second.join("一 份报告.csv");
+        ensure!(rx.try_iter().any(|event|matches!(event,Event::Submit{token:300,outcome:Outcome::Selected{paths,filter:1}}
+            if paths.as_slice()==std::slice::from_ref(&expected))),"wrong Save As path or filter");
+        ensure!(!expected.exists()&&fs::read(&profile)?==before,"Save As wrote file or window session");
     }
     storage::save_file_dialog_takeover(&profile,false)?;
     let mut stale=WindowState::new(saved.clone(),profile.clone(),None,false);stale.save();

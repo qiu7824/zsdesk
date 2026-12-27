@@ -1067,6 +1067,9 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     state.status.timing.worker_setup_microseconds=micros(setup.elapsed());
     let result=(||->Result<MenuOutcome>{
         let mut request=state.request.clone();
+        if request.options.filee && !common::filee_targets(&request) {
+            std::rc::Rc::make_mut(&mut request).options.filee = false;
+        }
         let classic_gesture=request.extended&&!request.view_context.as_ref().is_some_and(|context|context.keyboard&&context.f10);
         let mut requested=request.options.clone();
         if classic_gesture {requested.modern=false;requested.drawn=false;}
@@ -1243,7 +1246,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         }
         menu.populate(request.rename,request.extended)?;
         let (folder,exe)=common::selected_kind(&request);
-        if folder||exe{
+        if folder||exe||effective_options.filee{
             let pinned=if folder{crate::quick_access::target(&request.pidls).and_then(|p|crate::quick_access::pinned(&p).ok())}else{None};
             menu.file_manager_commands_with_pin(folder,exe,&effective_options,pinned)?;
         }
@@ -1325,7 +1328,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             state.allow(true)?;
             return crate::quick_access::execute(&request.pidls,outcome==MenuOutcome::PinQuickAccess);
         }
-        if matches!(outcome,MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer){state.allow(true)?;return Ok(outcome);}
+        if matches!(outcome,MenuOutcome::Filee|MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer){state.allow(true)?;return Ok(outcome);}
         if reveal && outcome == MenuOutcome::Application(zsdesk_windows::shell::menu::APP_FIRST) {
             state.allow(true)?;
             return Ok(MenuOutcome::RevealResult);
@@ -1384,7 +1387,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             Err(_)=>break false,
         }
     };
-    let host_action=matches!(state.status.outcome,Some(MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer|MenuOutcome::Application(_)|MenuOutcome::Rename|MenuOutcome::Open|
+    let host_action=matches!(state.status.outcome,Some(MenuOutcome::QuickCommand(_)|MenuOutcome::Filee|MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer|MenuOutcome::Application(_)|MenuOutcome::Rename|MenuOutcome::Open|
         MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::Delete{..}));
     if state.status.before_invoke&&!host_action{
         // Property sheets and similar command UI appear asynchronously; let

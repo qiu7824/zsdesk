@@ -374,7 +374,9 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
         requested = Some(location);
     }
     if opts.focus_search&&crate::instance::focus_search(&config,opts.search_settings)?{return Ok(());}
-    let _instance = if opts.new_window { None } else {
+    // An explicit window is still independent, but when it is the first
+    // window, reserve the profile during startup until its HWND is published.
+    let instance = if opts.new_window { crate::instance::try_own_session(&config)? } else {
         let Some(instance)=crate::instance::enter(&config, requested.as_ref(), selection.as_deref())? else {return Ok(());}; Some(instance)
     };
     if !opts.new_window && !opts.focus_search && requested.is_none() && opts.profile.is_none() {
@@ -382,7 +384,7 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     }
     let loaded = if config.try_exists()? { Some(storage::load(&config)?) } else { None };
     let session=prepare_window_session(loaded,requested,opts.new_window);
-    window::run(session, config, selection, !opts.classic,opts.new_window,opts.focus_search.then_some(opts.search_settings))
+    window::run(session, config, selection, !opts.classic,instance.is_none(),opts.focus_search.then_some(opts.search_settings))
 }
 
 fn prepare_window_session(saved:Option<ExplorerSession>,requested:Option<ShellLocation>,independent:bool)->ExplorerSession{

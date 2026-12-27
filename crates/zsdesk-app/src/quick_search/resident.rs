@@ -110,7 +110,8 @@ unsafe extern "system" fn proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESU
             state.resident_integration=resident_integration(&state.profile);
             state.persistent=state.resident_integration||control::load(&state.profile).is_ok_and(|configuration|configuration.preferences.enabled)||super::needs_background(&state.profile);
         }
-        if window_scoped(visible,state.start_with_windows,state.resident_integration) && crate::runtime::stop_unowned_background(){
+        let scoped = window_scoped(visible, state.start_with_windows, state.resident_integration);
+        if !visible && crate::runtime::stop_unowned_background(scoped){
             let _=unsafe{DestroyWindow(hwnd)};return LRESULT(0);
         }
         if state.visible!=visible{state.visible=visible;control::write_status(&state.profile,state.error.as_deref(),visible,&state.hotkey,state.registered);}
@@ -175,6 +176,10 @@ pub(super) fn run(profile:PathBuf,action:Action,instance:&control::Instance)->Re
         check(supported && crate::storage::default_session().ui.file_dialog_takeover);
         assert!(!profile.exists(), "checking defaults must not create a session");
         crate::storage::save_file_dialog_takeover(&profile, false)?;
+        check(false);
+        crate::storage::update_shared_ui(&profile,|ui|ui.save_dialog_takeover=true)?;
+        check(supported);
+        crate::storage::update_shared_ui(&profile,|ui|ui.save_dialog_takeover=false)?;
         check(false);
         crate::storage::save_file_dialog_takeover(&profile, true)?;
         check(supported);

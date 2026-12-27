@@ -75,6 +75,7 @@ struct SharedState {
     wanted: Vec<Entry>, revision: u64, generation: u64,
     requests: VecDeque<SelectRequest>, request_bytes: usize,
     last_error: Option<String>,
+    active_error: Option<HRESULT>,
 }
 struct Shared {
     owner: isize, wake: isize, stopped: AtomicBool, thread_id: AtomicU32,
@@ -84,7 +85,14 @@ struct Shared {
 impl Shared {
     fn signal(&self) { if self.wake != 0 { let _ = unsafe { SetEvent(HANDLE(self.wake as *mut _)) }; } }
     fn error(&self, error: &Error) {
-        if let Ok(mut state) = self.state.lock() { state.last_error = Some(error.to_string()); }
+        if let Ok(mut state) = self.state.lock() {
+            if state.active_error.replace(error.code()) != Some(error.code()) {
+                state.last_error = Some(error.to_string());
+            }
+        }
+    }
+    fn recovered(&self) {
+        if let Ok(mut state) = self.state.lock() { state.active_error = None; }
     }
     fn post(&self, request: SelectRequest, generation: u64) -> Result<()> {
         if self.stopped.load(Ordering::Acquire) { return Err(Error::from_hresult(E_FAIL)); }
@@ -536,7 +544,7 @@ fn worker_main(shared: Arc<Shared>) {
                 failure.map_or(Ok(()), Err)
             })();
             match result {
-                Ok(()) => { dirty = false; retry = Duration::from_millis(250); },
+                Ok(()) => { shared.recovered(); dirty = false; retry = Duration::from_millis(250); },
                 Err(error) => {
                     shared.error(&error);
                     if disconnected(&error) {
@@ -720,6 +728,21 @@ mod tests {
     }
     fn shared(owner: isize) -> Arc<Shared> {
         Arc::new(Shared { owner, wake: 0, stopped: AtomicBool::new(false), thread_id: AtomicU32::new(0), state: Mutex::new(SharedState::default()), cancellation: Mutex::new(()),probe_shell:Mutex::new(None) })
+    }
+
+    #[test]
+    fn shell_registration_retries_report_only_new_failures_and_recurrences() {
+        let shared = shared(0);
+        let registry = Registry { shared: shared.clone(), worker: None };
+        shared.error(&Error::from_hresult(E_FAIL));
+        assert!(registry.take_error().is_some());
+        shared.error(&Error::from_hresult(E_FAIL));
+        assert!(registry.take_error().is_none());
+        shared.error(&Error::from_hresult(E_INVALIDARG));
+        assert!(registry.take_error().is_some());
+        shared.recovered();
+        shared.error(&Error::from_hresult(E_INVALIDARG));
+        assert!(registry.take_error().is_some());
     }
 
     #[test]

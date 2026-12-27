@@ -41,6 +41,7 @@ impl WindowState {
         let executable=std::env::current_exe().ok();
         let owned=default_profile&&executable.as_ref().is_some_and(|exe|zsdesk_windows::integration::owns_folder_integration(exe));
         if !owned {
+            self.shell_registration_failure = None;
             if let Some(mut registry)=self.shell_registry.take(){registry.stop();}
             let changed=default_profile&&executable.as_ref().is_some_and(|exe|zsdesk_windows::integration::folder_integration_needs_attention(exe));
             if changed&&!self.shell_registration_warning {
@@ -51,9 +52,21 @@ impl WindowState {
         }
         self.shell_registration_warning=false;
         if self.shell_registry.is_none(){
+            if self.shell_registration_failure.is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(5)) {
+                return;
+            }
             match Registry::new(self.hwnd){
-                Ok(registry)=>self.shell_registry=Some(registry),
-                Err(error)=>diagnostics::record("shell-registration","start-failed",Some(error.code().0)),
+                Ok(registry)=>{
+                    self.shell_registration_failure = None;
+                    self.shell_registry=Some(registry);
+                },
+                Err(error)=>{
+                    let code = error.code().0;
+                    if self.shell_registration_failure.is_none_or(|(_, previous)| previous != code) {
+                        diagnostics::record("shell-registration","start-failed",Some(code));
+                    }
+                    self.shell_registration_failure = Some((std::time::Instant::now(), code));
+                },
             }
         }
         if let Some(registry)=&self.shell_registry {

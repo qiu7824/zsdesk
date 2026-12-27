@@ -2,8 +2,8 @@
 101 ICON "resources\\zsdesk.ico"
 102 ICON "resources\\cleanup.ico"
 1 VERSIONINFO
-FILEVERSION 0,5,5,0
-PRODUCTVERSION 0,5,5,0
+FILEVERSION 0,5,6,0
+PRODUCTVERSION 0,5,6,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -13,8 +13,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "ZSdesk\0"
       VALUE "ProductName", "ZSdesk\0"
-      VALUE "FileVersion", "0.5.5\0"
-      VALUE "ProductVersion", "0.5.5\0"
+      VALUE "FileVersion", "0.5.6\0"
+      VALUE "ProductVersion", "0.5.6\0"
       VALUE "OriginalFilename", "ZSDesk.exe\0"
     END
   END
@@ -136,4 +136,24 @@ BEGIN
     LTEXT "", 309, 14, 168, 310, 34, 0x00000080
     DEFPUSHBUTTON "Save", 1, 170, 211, 75, 20
     PUSHBUTTON "Close", 2, 251, 211, 73, 20
+END
+
+330 DIALOGEX 0, 0, 342, 278
+STYLE 0x80C808C8
+EXSTYLE 0x00000001
+CAPTION "Customize common commands"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Menu for", 331, 12, 13, 68, 12
+    COMBOBOX 332, 84, 10, 150, 96, 0x50210003
+    CONTROL "", 333, "SysListView32", 0x5081480D, 12, 33, 222, 184
+    PUSHBUTTON "Move up", 334, 242, 33, 88, 18
+    PUSHBUTTON "Move down", 335, 242, 56, 88, 18
+    PUSHBUTTON "Add command...", 336, 242, 92, 88, 18
+    PUSHBUTTON "Edit command...", 337, 242, 115, 88, 18
+    PUSHBUTTON "Remove", 338, 242, 138, 88, 18
+    PUSHBUTTON "Reset group", 339, 242, 199, 88, 18
+    LTEXT "", 340, 12, 223, 318, 24
+    DEFPUSHBUTTON "Save and enable", 1, 150, 250, 98, 18
+    PUSHBUTTON "Cancel", 2, 254, 250, 76, 18
 END

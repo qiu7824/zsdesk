@@ -360,8 +360,61 @@ fn native_file_list_spacing() -> Result<()> {
             runner.slot.borrow().as_ref().unwrap().layout.browser == initial,
             "margins did not reset"
         );
+        mode(&runner, 3, 16)?;
+        runner
+            .slot
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .browser
+            .as_ref()
+            .unwrap()
+            .set_checkboxes(true)?;
+        let mut system_rows = Vec::new();
+        for percent in [115, 130, 150] {
+            choose(&runner, &format!("interface-text-{percent}"))?;
+            let list = size_units::find_list(view(&runner)?).context("scaled list")?;
+            let rect = item(list, 0, LVIR_BOUNDS)?;
+            let row = rect.bottom - rect.top;
+            let left = item(list, 0, LVIR_ICON)?.left;
+            {
+                let guard = runner.slot.borrow();
+                let state = guard.as_ref().unwrap();
+                ensure!(
+                    state.browser.as_ref().unwrap().checkboxes(),
+                    "text change lost checkboxes"
+                );
+                ensure!(
+                    row >= scale(30, state.interface_dpi()),
+                    "{percent}% became compact: {row}"
+                );
+                ensure!(row > system_rows.last().copied().unwrap_or(0));
+            }
+            system_rows.push(row);
+            if percent == 115 {
+                let system_area = runner.slot.borrow().as_ref().unwrap().layout.browser;
+                choose(&runner, "file-spacing-compact")?;
+                let compact_area = runner.slot.borrow().as_ref().unwrap().layout.browser;
+                ensure!(
+                    system_area == list_spacing::inset(compact_area, 3, dpi),
+                    "system indent lost at 115%: {system_area:?}, compact={compact_area:?}"
+                );
+                let list = size_units::find_list(view(&runner)?).context("scaled compact list")?;
+                let compact_rect = item(list, 0, LVIR_BOUNDS)?;
+                ensure!(compact_rect.bottom - compact_rect.top < row);
+                ensure!(item(list, 0, LVIR_ICON)?.left == left, "checkbox shifted");
+                choose(&runner, "file-spacing-system")?;
+                ensure!(runner.slot.borrow().as_ref().unwrap().layout.browser == system_area);
+            }
+        }
+        choose(&runner, "interface-text-100")?;
+        ensure!(
+            size_units::find_list(view(&runner)?).is_none(),
+            "scaled list persisted"
+        );
+        ensure!(runner.slot.borrow().as_ref().unwrap().layout.browser == initial);
         Ok(
-            serde_json::json!({"heights":rows,"dpi":dpi,"details":[compact,row],"enlarged":enlarged,"dual_pane":true,"content_native":true,"restored":true}),
+            serde_json::json!({"heights":rows,"dpi":dpi,"details":[compact,row],"enlarged":enlarged,"system_rows":system_rows,"dual_pane":true,"content_native":true,"restored":true}),
         )
     })
 }

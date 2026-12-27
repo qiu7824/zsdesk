@@ -32,7 +32,7 @@ impl WindowState {
         if let Some(browser) = &self.browser {
             match browser.set_view_mode(mode, size) {
                 Ok(()) => { self.view_mode = browser.view_mode().unwrap_or((mode, size)); unsafe { self.capture_active(); } self.save(); self.invalidate();
-                    if self.file_layout.enabled() { self.apply_content_font(); self.schedule_file_layout(); }
+                    self.file_view_mode_changed();
                 }
                 Err(error) => self.show_message(zsdesk_core::tr_format!("无法切换视图：{error}", error=error)),
             }

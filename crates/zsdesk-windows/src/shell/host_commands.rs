@@ -10,6 +10,8 @@ const LOCAL_PIN:u32=TAB+4;
 const MARK_COLOR:u32=TAB+5;
 const QUICK_PIN:u32=TAB+6;
 const QUICK_UNPIN:u32=TAB+7;
+const FILEE:u32=TAB+8;
+pub(super) const COUNT:u32=FILEE-TAB+1;
 pub(super) fn action(id: u32) -> Option<MenuOutcome> {
     Some(match id {
         TAB => MenuOutcome::NewTabHere,
@@ -20,6 +22,7 @@ pub(super) fn action(id: u32) -> Option<MenuOutcome> {
         MARK_COLOR=>MenuOutcome::MarkColor,
         QUICK_PIN=>MenuOutcome::PinQuickAccess,
         QUICK_UNPIN=>MenuOutcome::UnpinQuickAccess,
+        FILEE=>MenuOutcome::Filee,
         _ => return None,
     })
 }
@@ -33,6 +36,7 @@ pub(super) fn canonical(id: u32) -> Option<&'static str> {
         MARK_COLOR=>"zsdesk-color",
         QUICK_PIN=>"pintohome",
         QUICK_UNPIN=>"unpinfromhome",
+        FILEE=>"zsdesk-filee",
         _ => return None,
     })
 }
@@ -56,10 +60,10 @@ pub(super) fn normalize(
     options: &ContextMenuOptions,
     pinned: Option<bool>,
 ) -> Result<()> {
-    if menu.background || menu.recycle_bin || menu.recycle_contents || (!folder && !exe) {
+    if menu.background || menu.recycle_bin || menu.recycle_contents || (!folder && !exe && !options.filee) {
         return Ok(());
     }
-    let mut have = [false; 8];
+    let mut have = [false; COUNT as usize];
     let mut insert = 0;
     let count = unsafe { GetMenuItemCount(Some(menu.hmenu)) }.max(0);
     for i in (0..count).rev() {
@@ -114,6 +118,7 @@ pub(super) fn normalize(
         (MARK_COLOR,"设置颜色标签…",folder&&options.mark_color),
         (QUICK_PIN,"固定到快速访问",folder&&pinned==Some(false)),
         (QUICK_UNPIN,"从快速访问取消固定",folder&&pinned==Some(true)),
+        (FILEE,"用 Filee 转换…",options.filee),
     ]
     .into_iter()
     .enumerate()
@@ -143,6 +148,9 @@ mod tests {
     use super::*;
     #[test]
     fn single_target_menu_intents_do_not_invoke_unrelated_providers() {
+        assert_eq!(canonical(FILEE), Some("zsdesk-filee"));
+        assert_eq!(action(FILEE), Some(MenuOutcome::Filee));
+        assert_eq!(verb_action("zsdesk-filee"), None);
         for id in TAB..=TASKBAR {
             assert_eq!(verb_action(canonical(id).unwrap()), action(id));
         }

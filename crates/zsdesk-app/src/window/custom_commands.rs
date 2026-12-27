@@ -202,6 +202,12 @@ impl WindowState {
             self.show_message(tr("此位置没有文件系统工作目录，请先打开文件夹").into()); return;
         };
         let selected = if self.view_status.selected > 0 { self.browser.as_ref().map(|b| b.selection_paths()).unwrap_or_default() } else { Vec::new() };
+        self.run_command_at(command, dir, selected);
+    }
+
+    /// A context-menu invocation carries the validated original target, even
+    /// when the user right-clicks empty space next to a retained selection.
+    pub(super) fn run_command_at(&mut self, command: CustomCommand, dir: PathBuf, selected: Vec<String>) {
         let other = self.other_folder_destination();
         let owner = self.hwnd;
         let title = if command.name.trim().is_empty() { tr("运行命令").to_owned() } else { command.name.trim().to_owned() };
@@ -351,11 +357,19 @@ fn dark_colors(msg: u32, wp: WPARAM) -> isize {
     }
 }
 
-struct Editor { initial: CustomCommand, adding: bool, result: RefCell<Option<CustomCommand>>, dark: bool }
+struct Editor { initial: CustomCommand, adding: bool, menu: bool, result: RefCell<Option<CustomCommand>>, dark: bool }
 
 /// Shows the editor; `None` when cancelled.
 pub(super) fn edit_command(owner: HWND, initial: &CustomCommand, adding: bool) -> Option<CustomCommand> {
-    let state = Editor { initial: initial.clone(), adding, result: RefCell::new(None), dark: dark_dialog() };
+    editor(owner, initial, adding, false)
+}
+
+pub(super) fn edit_menu_command(owner: HWND, initial: &CustomCommand, adding: bool) -> Option<CustomCommand> {
+    editor(owner, initial, adding, true)
+}
+
+fn editor(owner: HWND, initial: &CustomCommand, adding: bool, menu: bool) -> Option<CustomCommand> {
+    let state = Editor { initial: initial.clone(), adding, menu, result: RefCell::new(None), dark: dark_dialog() };
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.ok()?.0);
     unsafe { DialogBoxParamW(Some(instance), PCWSTR(EDITOR as usize as *const u16), Some(owner), Some(editor_procedure), LPARAM(&state as *const _ as isize)) };
     state.result.into_inner()
@@ -376,6 +390,14 @@ unsafe extern "system" fn editor_procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp:
         for (id, label) in [(241, "按钮名称"), (243, "图标"), (245, "命令（工作目录为当前文件夹；可写多行）"), (INSERT, "插入变量…"),
             (248, "用哪个 Shell 运行"), (250, "窗口"), (SHOW_LABEL, "在按钮上显示名称"), (1, "保存"), (2, "取消")] {
             set_text(hwnd, id, tr(label));
+        }
+        if state.menu {
+            set_text(hwnd, 241, tr("菜单名称"));
+            for id in [243, ICON, SHOW_LABEL] {
+                if let Ok(control) = unsafe { GetDlgItem(Some(hwnd), id) } {
+                    let _ = unsafe { ShowWindow(control, SW_HIDE) };
+                }
+            }
         }
         set_text(hwnd, NAME, &state.initial.name);
         set_text(hwnd, COMMAND, &state.initial.command.replace("\r\n", "\n").replace('\n', "\r\n"));

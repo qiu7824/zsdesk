@@ -98,6 +98,7 @@ pub fn save_new_tab_location(path:&Path,location:&zsdesk_core::model::explorer::
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
     let mut session=if path.try_exists()?{load(path)?}else{default_session()};session.ui.new_tab_location=location.clone();save_unlocked(path,&session)
 }
+#[cfg(test)]
 pub fn save_file_dialog_takeover(path:&Path,enabled:bool)->Result<()>{
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
     let mut session=if path.try_exists()?{load(path)?}else{default_session()};session.ui.file_dialog_takeover=enabled;save_unlocked(path,&session)
@@ -146,7 +147,7 @@ pub(crate) fn seed_initial_extensions(path: &Path, ids: Vec<String>) -> Result<(
 
 pub fn save_context_menu(path:&Path,options:&zsdesk_core::model::explorer::ContextMenuPreferences)->Result<()> {
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
-    let mut session=load(path)?;session.ui.context_menu=options.clone();save_unlocked(path,&session)?;
+    let mut session=load_or_default(path)?;session.ui.context_menu=options.clone();save_unlocked(path,&session)?;
     crate::context_preferences::publish(path,options);Ok(())
 }
 
@@ -237,6 +238,9 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.navigation_style=saved.ui.navigation_style;
         next.ui.file_size_unit=saved.ui.file_size_unit;
         next.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
+        next.ui.save_dialog_takeover=saved.ui.save_dialog_takeover;
+        next.ui.filee_enabled=saved.ui.filee_enabled;
+        next.ui.filee_executable.clone_from(&saved.ui.filee_executable);
         next.ui.navigation_show_network=saved.ui.navigation_show_network;
         next.ui.navigation_show_recycle_bin=saved.ui.navigation_show_recycle_bin;
         next.ui.navigation_expand_this_pc=saved.ui.navigation_expand_this_pc;
@@ -244,6 +248,7 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.mouse_gestures=saved.ui.mouse_gestures;
         next.ui.double_click_close_tab=saved.ui.double_click_close_tab;
         next.ui.close_window_on_last_tab=saved.ui.close_window_on_last_tab;
+        next.ui.exit_on_last_window=saved.ui.exit_on_last_window;
         next.ui.confirm_close_tab=saved.ui.confirm_close_tab;
         next.ui.confirm_close_window=saved.ui.confirm_close_window;
         next.ui.local_shortcuts.clone_from(&saved.ui.local_shortcuts);
@@ -351,6 +356,7 @@ mod tests {
             ui.file_dialog_takeover=false;
             ui.double_click_close_tab=false;
             ui.close_window_on_last_tab=false;
+            ui.exit_on_last_window=true;
         })?;
         for secondary in [true,false] {
             save_window_with_shared_preferences(&path,&stale,secondary,&stale.ui.search_preferences(),&stale.bookmarks)?;
@@ -365,6 +371,7 @@ mod tests {
             assert_eq!(ui.navigation_style,zsdesk_core::model::explorer::NavigationStyle::Classic);
             assert!(ui.tab_sources().bookmarks && ui.tab_sources().tree && !ui.tab_sources().files);
             assert!(!ui.file_dialog_takeover && !ui.double_click_close_tab && !ui.close_window_on_last_tab);
+            assert!(ui.exit_on_last_window);
         }
         fs::remove_file(path)?;
         Ok(())

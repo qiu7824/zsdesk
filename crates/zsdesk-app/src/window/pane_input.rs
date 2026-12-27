@@ -9,7 +9,10 @@ static BLANK_CONTEXTS:OnceLock<Mutex<HashMap<isize,usize>>>=OnceLock::new();
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct Identity {pub source:usize,pub tab:u64,pub epoch:u64}
-pub(super) enum Intent {MarkFolder(PathBuf,bool),Action(usize),Wheel(i32),FreshFolder(PathBuf),OpenFolder(PathBuf),OpenFolders(Vec<PathBuf>),RevealResult(PathBuf),RevealStorage(PathBuf),OpenExplicit{path:PathBuf,new_window:bool},NavigateFolder(ShellLocation),SubmitAddress(String),CreatedItem(zsdesk_windows::shell::new_menu::CreatedItem),ContextCatalog(Vec<zsdesk_windows::shell::menu::MenuCatalogItem>),NativeApps(Vec<(String,String)>),ContextMenu(POINT),RenameChild(PathBuf),TransferMessage(String)}
+pub(super) enum Intent {MarkFolder(PathBuf,bool),Action(usize),Wheel(i32),FreshFolder(PathBuf),OpenFolder(PathBuf),OpenFolders(Vec<PathBuf>),RevealResult(PathBuf),RevealStorage(PathBuf),OpenExplicit{path:PathBuf,new_window:bool},NavigateFolder(ShellLocation),SubmitAddress(String),CreatedItem(zsdesk_windows::shell::new_menu::CreatedItem),ContextCatalog(Vec<zsdesk_windows::shell::menu::MenuCatalogItem>),NativeApps(Vec<(String,String)>),ContextMenu(POINT),RenameChild(PathBuf),TransferMessage(String),
+    QuickCommand { command:zsdesk_core::model::explorer::CustomCommand, dir:PathBuf, paths:Vec<PathBuf> },
+    Filee(Vec<PathBuf>),
+}
 struct Envelope {owner:isize,identity:Identity,intent:Intent}
 
 pub(super) fn post(owner:HWND,identity:Identity,intent:Intent)->bool {
@@ -266,6 +269,20 @@ impl WindowState {
         let Some(envelope)=take(self.hwnd,token)else{return;};
         if self.identity_for_source(envelope.identity.source)!=Some(envelope.identity){return;}
         match envelope.intent {
+            Intent::Filee(paths) => {
+                if self.picker.is_none() && self.pending.is_none() {
+                    if let Err(error)=super::filee::convert(&self.config_path,&paths) {
+                        self.show_message(format!("{error:#}"));
+                    }
+                }
+            }
+            Intent::QuickCommand { command, dir, paths } => {
+                if envelope.identity.source!=self.browser_source { self.activate_pane(!self.active_pane_right); }
+                if self.browser_source!=envelope.identity.source || self.session.active_tab().id!=envelope.identity.tab
+                    || self.pending.is_some() || self.picker.is_some() { return; }
+                let selected = paths.iter().map(|path|path.to_string_lossy().into_owned()).collect();
+                self.run_command_at(command,dir,selected);
+            }
             Intent::MarkFolder(path,pin)=>{
                 if envelope.identity.source!=self.browser_source{self.activate_pane(!self.active_pane_right);}
                 if self.browser_source==envelope.identity.source && self.session.active_tab().id==envelope.identity.tab

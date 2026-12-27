@@ -22,10 +22,15 @@ pub(crate) fn native_reply(window:isize,token:u64,reply:NativeReply)->bool{
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 pub(crate) struct FileType{pub label:String,pub pattern:String}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum SelectionKind{Files,Folders}
+pub(crate) enum SelectionKind{Files,Folders,Save}
 impl SelectionKind{
     pub fn folders(self)->bool{self==Self::Folders}
-    pub fn title(self)->&'static str{if self.folders(){zsdesk_core::i18n::text("选择文件夹")}else{zsdesk_core::i18n::text("选择文件")}}
+    pub fn save(self)->bool{self==Self::Save}
+    pub fn title(self)->&'static str{match self {
+        Self::Files => zsdesk_core::i18n::text("选择文件"),
+        Self::Folders => zsdesk_core::i18n::text("选择文件夹"),
+        Self::Save => zsdesk_core::i18n::text("另存为"),
+    }}
 }
 #[derive(Clone)]pub(crate) struct Options{
     pub owner:Option<(isize,u32)>,pub token:u64,pub title:String,pub initial:ShellLocation,pub multiple:bool,pub kind:SelectionKind,
@@ -124,9 +129,11 @@ impl WindowState{
             SetPropW(self.hwnd,MARKER,Some(windows::Win32::Foundation::HANDLE(picker.options.token as usize as*mut _)))?;
             picker.name=child(self.hwnd,"EDIT",&picker.options.initial_name,NAME,ES_AUTOHSCROLL as u32,true)?;
             picker.filter=child(self.hwnd,"COMBOBOX","",FILTER,(CBS_DROPDOWNLIST|WS_VSCROLL.0 as i32)as u32,!picker.options.kind.folders())?;
-            picker.accept=child(self.hwnd,"BUTTON",picker.options.kind.title(),ACCEPT,BS_DEFPUSHBUTTON as u32,true)?;
+            picker.accept=child(self.hwnd,"BUTTON",if picker.options.kind.save(){zsdesk_core::i18n::text("保存")}else{picker.options.kind.title()},ACCEPT,BS_DEFPUSHBUTTON as u32,true)?;
             picker.cancel=child(self.hwnd,"BUTTON",zsdesk_core::i18n::text("取消"),CANCEL,BS_PUSHBUTTON as u32,true)?;
-            picker.original=child(self.hwnd,"BUTTON",zsdesk_core::i18n::text("其他上传方式…"),USE_ORIGINAL,BS_PUSHBUTTON as u32,false)?;
+            let save=picker.options.kind.save();
+            let original=if save {zsdesk_core::i18n::text("返回系统选择窗口")}else{zsdesk_core::i18n::text("其他上传方式…")};
+            picker.original=child(self.hwnd,"BUTTON",original,USE_ORIGINAL,BS_PUSHBUTTON as u32,save)?;
             crate::utility_panel::themed_actions(self.hwnd,self.dark,ACCEPT as i32,&[ACCEPT as i32,CANCEL as i32,USE_ORIGINAL as i32],&[]);
             for value in &picker.options.types{SendMessageW(picker.filter,CB_ADDSTRING,Some(WPARAM(0)),Some(LPARAM(wide(&value.label).as_ptr()as isize)));}
             SendMessageW(picker.filter,CB_SETCURSEL,Some(WPARAM(picker.options.filter)),Some(LPARAM(0)));
@@ -157,6 +164,19 @@ impl WindowState{
     pub(super) fn picker_selection_changed(&mut self){
         let Some(picker)=self.picker.as_ref()else{return;};if picker.edited&&unsafe{GetFocus()}==picker.name{return;}
         let paths=self.browser.as_ref().map(|browser|browser.selection_paths_limit(257)).unwrap_or_default();
+        if picker.options.kind.save() {
+            // A directory selection or an empty view during navigation must
+            // never replace the proposed filename.
+            if let [target]=paths.as_slice() {
+                let path=Path::new(target);
+                if path.is_file() {
+                    if let Some(leaf)=path.file_name().and_then(|name|name.to_str()) {
+                        let _=unsafe{SetWindowTextW(picker.name,PCWSTR(wide(leaf).as_ptr()))};
+                    }
+                }
+            }
+            return;
+        }
         if picker.edited&&paths.is_empty(){return;}
         let value=paths.iter().filter_map(|path|Path::new(path).file_name()).map(|name|format!("\"{}\"",name.to_string_lossy())).collect::<Vec<_>>().join(" ");
         let name=picker.name;if let Some(picker)=self.picker.as_mut(){picker.edited=false;}
@@ -180,20 +200,34 @@ impl WindowState{
             NAME=>{if code==EN_CHANGE{if let Some(picker)=self.picker.as_mut(){if unsafe{GetFocus()}==picker.name{picker.edited=true;}}}true},
             FILTER=>{if code==CBN_SELCHANGE as u32{
                 let index=unsafe{SendMessageW(self.picker.as_ref().unwrap().filter,CB_GETCURSEL,None,None)}.0;
-                if index>=0{let picker=self.picker.as_mut().unwrap();picker.options.filter=index as usize;
+                if index>=0{let picker=self.picker.as_mut().unwrap();
+                    if picker.options.kind.save() {
+                        if let Some(next)=picker.options.types.get(index as usize) {
+                            let name=control_text(picker.name);
+                            if let Some(updated)=save_extension(&name,picker.pattern(),&next.pattern) {
+                                let _=unsafe{SetWindowTextW(picker.name,PCWSTR(wide(&updated).as_ptr()))};
+                            }
+                        }
+                    }
+                    picker.options.filter=index as usize;
                     if let Some(browser)=&self.browser{browser.set_picker(picker.pattern(),picker.options.multiple,picker.options.kind.folders());}
                     post(self.hwnd,WM_ACTION,Command::Refresh.id()as usize,0);
                 }
             }true},_=>false,
         }
     }
-    pub(super) fn picker_accept_view(&mut self){if let Some(picker)=self.picker.as_mut(){picker.edited=false;}self.picker_accept();}
-    pub(super) fn picker_accept(&mut self){
+    pub(super) fn picker_accept_view(&mut self){self.picker_accept_from(true);}
+    pub(super) fn picker_accept(&mut self){self.picker_accept_from(false);}
+    fn picker_accept_from(&mut self, from_view:bool){
         let Some(picker)=self.picker.as_ref()else{return;};
         if picker.submission.waiting{return;}
         if self.pending.is_some()||self.queued.is_some(){self.show_message(zsdesk_core::i18n::text("文件夹正在加载，请稍后选择").into());return;}
         let kind=picker.options.kind;
-        let mut paths=if picker.edited{let text=control_text(picker.name);if kind.folders()&&text.trim().is_empty(){Vec::new()}else{match parse_names(&text,self.current_location().as_path()){Ok(paths)=>paths,Err(error)=>{self.show_message(error);return;}}}}
+        let mut paths=if kind.save() && !from_view {
+            match save_path(&control_text(picker.name),self.current_location().as_path()) {
+                Ok(path)=>vec![path],Err(error)=>{self.show_message(error);return;}
+            }
+        } else if !from_view && picker.edited{let text=control_text(picker.name);if kind.folders()&&text.trim().is_empty(){Vec::new()}else{match parse_names(&text,self.current_location().as_path()){Ok(paths)=>paths,Err(error)=>{self.show_message(error);return;}}}}
             else{self.browser.as_ref().map(|browser|browser.selection_paths_limit(257).into_iter().map(PathBuf::from).collect()).unwrap_or_default()};
         // Double clicking a folder still navigates through the ordinary Shell
         // view. Only the explicit footer action selects it in folder mode.
@@ -212,6 +246,30 @@ impl WindowState{
     }
 }
 fn control_text(window:HWND)->String{let mut value=vec![0u16;32768];let len=unsafe{GetWindowTextW(window,&mut value)}.max(0)as usize;String::from_utf16_lossy(&value[..len])}
+fn save_extension(name:&str,old:&str,new:&str)->Option<String>{
+    let (base,ext)=name.rsplit_once('.')?;
+    if base.is_empty() || ext.is_empty() || !old.split(';').any(|mask|mask.strip_prefix("*.")
+        .is_some_and(|e|e.eq_ignore_ascii_case(ext))) { return None; }
+    let next=new.split(';').next()?.strip_prefix("*.")?;
+    if next.is_empty() || next.contains(['*','?','/','\\',':','"']) || next.eq_ignore_ascii_case(ext) {return None;}
+    Some(format!("{base}.{next}"))
+}
+
+// An unsaved file may have spaces and no extension. Never tokenize this
+// field as a list, create the file, or pre-approve replacement of a file.
+fn save_path(text:&str,folder:Option<&Path>)->Result<PathBuf,String>{
+    let value=text.trim();
+    let value=value.strip_prefix('"').and_then(|v|v.strip_suffix('"')).unwrap_or(value);
+    if value.is_empty() || value.contains(['"','*','?','<','>','|','\0']) {
+        return Err(zsdesk_core::i18n::text("请输入有效的文件名").into());
+    }
+    let path=Path::new(value);
+    if path.is_absolute(){return Ok(path.to_owned());}
+    if path.has_root() || value.contains(':') {
+        return Err(zsdesk_core::i18n::text("请输入有效的文件名").into());
+    }
+    folder.map(|dir|dir.join(path)).ok_or_else(||zsdesk_core::i18n::text("请打开文件夹后选择文件").into())
+}
 fn parse_names(text:&str,folder:Option<&Path>)->Result<Vec<PathBuf>,String>{
     let text=text.trim();if text.is_empty(){return Err(zsdesk_core::i18n::text("请选择文件").into());}
     let resolve=|value:&str|->Result<PathBuf,String>{let path=PathBuf::from(value);if path.is_absolute(){Ok(path)}else{folder.map(|folder|folder.join(path)).ok_or_else(||zsdesk_core::i18n::text("请打开文件夹后选择文件").into())}};
@@ -222,9 +280,16 @@ fn parse_names(text:&str,folder:Option<&Path>)->Result<Vec<PathBuf>,String>{
 }
 pub(crate) fn validate_paths(paths:&[PathBuf],multiple:bool,kind:SelectionKind)->Result<(),String>{
     if paths.is_empty(){return Err(kind.title().into());}
-    if !multiple&&paths.len()!=1{return Err(if kind.folders(){zsdesk_core::i18n::text("此窗口每次只能选择一个文件夹")}else{zsdesk_core::i18n::text("此窗口每次只能选择一个文件")}.into());}
+    if (!multiple||kind.save())&&paths.len()!=1{return Err(if kind.folders(){zsdesk_core::i18n::text("此窗口每次只能选择一个文件夹")}else{zsdesk_core::i18n::text("此窗口每次只能选择一个文件")}.into());}
     if paths.len()>256{return Err(zsdesk_core::i18n::text("一次最多选择 256 个项目").into());}
-    if paths.iter().any(|path|!path.is_absolute()||if kind.folders(){!path.is_dir()}else{!path.is_file()}){return Err(if kind.folders(){zsdesk_core::i18n::text("所选文件夹已移动、不可用或不是文件夹")}else{zsdesk_core::i18n::text("所选文件已移动、不可用或不是普通文件")}.into());}
+    if kind.save(){
+        let target=&paths[0];
+        if !target.is_absolute() || target.file_name().is_none() || target.is_dir()
+            || !target.parent().is_some_and(Path::is_dir) || target.to_str().is_none()
+            || target.file_name().is_some_and(|name|name.to_string_lossy().contains(['*','?',':','"','<','>','|'])) {
+            return Err(zsdesk_core::i18n::text("请输入有效的文件名").into());
+        }
+    }else if paths.iter().any(|path|!path.is_absolute()||if kind.folders(){!path.is_dir()}else{!path.is_file()}){return Err(if kind.folders(){zsdesk_core::i18n::text("所选文件夹已移动、不可用或不是文件夹")}else{zsdesk_core::i18n::text("所选文件已移动、不可用或不是普通文件")}.into());}
     if paths.iter().map(|path|path.as_os_str().len()+3).sum::<usize>()>30000{return Err(zsdesk_core::i18n::text("所选文件路径过长，请分批选择").into());}
     Ok(())
 }
@@ -274,6 +339,22 @@ pub(super) fn pre_translate(slot:&Slot,message:&MSG)->bool{
         assert!(submission.begin(&selected));assert!(submission.begin(&Outcome::Cancelled));
         assert!(!submission.begin(&Outcome::Cancelled));assert!(matches!(submission.reply(NativeReply::Cancelled),Some(Outcome::Cancelled)));
         assert!(submission.confirmed);
+    }
+    #[test]
+    fn save_as_accepts_one_new_name_with_spaces_and_preserves_explicit_extensions(){
+        let root=std::env::temp_dir();
+        let path=save_path("新 建 文档.txt",Some(&root)).unwrap();
+        assert_eq!(path,root.join("新 建 文档.txt"));
+        assert!(validate_paths(std::slice::from_ref(&path),false,SelectionKind::Save).is_ok());
+        assert!(validate_paths(&[root.clone()],false,SelectionKind::Save).is_err());
+        assert!(validate_paths(&[path.clone(),path],true,SelectionKind::Save).is_err());
+        assert_eq!(save_path("新 建 文档",Some(&root)).unwrap(),root.join("新 建 文档"));
+        for name in ["",r#""a" "b""#,"*.txt",r"C:ambiguous",r"\rooted"] {
+            assert!(save_path(name,Some(&root)).is_err(),"{name}");
+        }
+        assert_eq!(save_extension("图 片.JPEG","*.jpg;*.jpeg","*.png").as_deref(),Some("图 片.png"));
+        assert_eq!(save_extension("图.abc","*.jpg","*.png"),None);
+        assert_eq!(save_extension("图.jpg","*.jpg","*.*"),None);
     }
     #[test]fn filenames_keep_spaces_and_unicode_without_executing_text(){
         let paths=parse_names("\"甲 乙.txt\" \"丙.txt\"",Some(Path::new(r"E:\目录"))).unwrap();

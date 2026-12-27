@@ -134,6 +134,17 @@ fn contents(path: &Path, cancelled: &impl Fn() -> bool) -> Option<String> {
     Some(text)
 }
 
+fn append_media(rows: &mut Vec<(&'static str, String)>, media: media_sort::HoverMedia) {
+    if let Some((width, height)) = media.dimensions {
+        rows.push(("分辨率", format!("{width} × {height}")));
+    }
+    if let Some(rate) = media.frame_rate_milli.filter(|&rate| rate > 0) {
+        let hundredths = (u64::from(rate) + 5) / 10;
+        let fps = format!("{}.{:02}", hundredths / 100, hundredths % 100);
+        rows.push(("帧速率", zsdesk_core::tr_format!("{} 帧/秒", fps)));
+    }
+}
+
 pub(super) fn read(path: &Path, cancelled: impl Fn() -> bool) -> Option<Details> {
     use crate::quick_search::details::date;
     let meta = local_metadata(path, &cancelled)?;
@@ -165,8 +176,8 @@ pub(super) fn read(path: &Path, cancelled: impl Fn() -> bool) -> Option<Details>
         if cancelled() {
             return None;
         }
-        if let Some((width, height)) = media_sort::media_dimensions(path) {
-            rows.push(("分辨率", format!("{width} × {height}")));
+        if let Some(media) = media_sort::hover_media(path) {
+            append_media(&mut rows, media);
         }
     }
     rows.push(("修改时间", date(meta.last_write_time())));

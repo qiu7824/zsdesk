@@ -2,7 +2,7 @@
 //! starts only when the full menu is requested.
 use super::{Mode, Request};
 use zsdesk_ui::menus::{self, MenuItemSpec, MenuSpec};
-use zsdesk_windows::shell::{file_transfer, menu::{ContextMenuOptions, MenuOutcome}};
+use zsdesk_windows::shell::{file_transfer, menu::{ContextMenuOptions, MenuOutcome, QuickMenuCommand}};
 
 pub(super) fn enabled(request: &Request) -> bool {
     request.options.quick_first && !request.extended && matches!(request.mode, Mode::More | Mode::Background)
@@ -36,13 +36,27 @@ pub(super) fn selected_kind(request:&Request)->(bool,bool) {
     let folder=attrs.contains(SFGAO_FOLDER)&&!attrs.contains(SFGAO_STREAM);
     (folder,!folder&&p.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("exe")))
 }
+/// Filee accepts both files and directories. Reject a virtual selection as
+/// a whole when any item lacks a filesystem path.
+pub(super) fn filee_targets(request: &Request) -> bool {
+    request.mode == Mode::More && request.view_context.is_some() && request.file_actions
+        && !request.pidls.is_empty() && file_transfer::paths_from_pidls(&request.pidls)
+            .is_ok_and(|paths| paths.iter().all(|p| p.is_absolute() && p.file_name().is_some()))
+}
+
 pub(super) fn specification(request: &Request) -> MenuSpec {
     let background = request.mode == Mode::Background;
     let files = request.file_actions && (background || file_transfer::paths_from_pidls(&request.pidls).is_ok());
     let paste = background && file_transfer::has_paste_content();
     let mut spec=command_menu(&request.options, background, request.pidls.len(), files, request.open, request.rename, paste);
     let (folder,exe)=selected_kind(request);
-    let mut at=usize::from(!spec.items.is_empty());
+    let mut at=usize::from(matches!(spec.items.first(),
+        Some(MenuItemSpec::Command{command:menus::UiCommand::Custom{id,..},..}) if id=="open"));
+    if request.options.filee && files && !background &&
+        zsdesk_windows::shell::menu::common_command_visible(&request.options,"zsdesk-filee","用 Filee 转换…") {
+        spec.items.insert(at,menus::item(zsdesk_core::i18n::text("用 Filee 转换…"),"zsdesk-filee"));
+        at+=1;
+    }
     for (verb,label,show) in [("opennewtab","在新标签页中打开",folder),("opennewwindow","在新窗口中打开",folder),
         ("pintostartscreen","固定到“开始”",folder||exe),("taskbarpin","固定到任务栏…",exe)]{
         if show&&zsdesk_windows::shell::menu::common_command_visible(&request.options,verb,label){
@@ -72,7 +86,34 @@ pub(super) fn specification(request: &Request) -> MenuSpec {
     if request.folder.is_none(){
         spec.items.retain(|item| !matches!(item, MenuItemSpec::Command{command:menus::UiCommand::Custom{id,..},..} if id=="new-folder"));
     }
+    if let Some(layout) = &request.options.quick_layout {
+        return apply_layout(spec, layout, files);
+    }
     spec
+}
+
+/// Only reorder commands that the live Shell target actually permits.
+/// Preserve the current action for toggle pairs, and always retain More.
+fn apply_layout(mut spec: MenuSpec, layout: &[QuickMenuCommand], files: bool) -> MenuSpec {
+    let mut items = Vec::new();
+    for action in layout {
+        match action {
+            QuickMenuCommand::Builtin(key) if key != "more" => {
+                if let Some(pos) = spec.items.iter().position(|row| matches!(row,
+                    MenuItemSpec::Command { command: menus::UiCommand::Custom { id, .. }, .. }
+                        if id == key || (key == "pintohome" && id == "unpinfromhome"))) {
+                    items.push(spec.items.remove(pos));
+                }
+            }
+            QuickMenuCommand::Custom { slot, label } if files => {
+                items.push(menus::item(&label.replace('&', "&&"), &format!("quick-custom-{slot}")));
+            }
+            _ => {}
+        }
+    }
+    if !items.is_empty() { items.push(MenuItemSpec::Separator); }
+    items.push(menus::item(zsdesk_core::i18n::text("完整右键菜单…"), "more"));
+    menus::menu(items)
 }
 
 fn command_menu(options: &ContextMenuOptions, background: bool, count: usize, files: bool, open: bool, rename: bool, paste: bool) -> MenuSpec {
@@ -98,7 +139,11 @@ fn command_menu(options: &ContextMenuOptions, background: bool, count: usize, fi
 }
 
 pub(super) fn outcome(id: &str) -> Option<MenuOutcome> {
+    if let Some(slot) = id.strip_prefix("quick-custom-") {
+        return slot.parse().ok().map(MenuOutcome::QuickCommand);
+    }
     Some(match id {
+        "zsdesk-filee" => MenuOutcome::Filee,
         "open" => MenuOutcome::Open,
         "opennewtab"=>MenuOutcome::NewTabHere,
         "opennewwindow"=>MenuOutcome::NewWindowHere,
@@ -148,12 +193,21 @@ mod tests {
         };
         request.options.quick_first = true;
         assert_eq!(ids(specification(&request))[1], "reveal-result");
+        assert!(filee_targets(&request));
+        assert!(!ids(specification(&request)).contains(&"zsdesk-filee".into()));
+        request.options.filee = true;
+        assert!(ids(specification(&request)).contains(&"zsdesk-filee".into()));
         let exe_commands=ids(specification(&request));
         assert!(exe_commands.contains(&"taskbarpin".into()));
         assert!(!exe_commands.contains(&"paste".into()));
         let parent = std::env::temp_dir();
         let dir=zsdesk_windows::shell::pidl::location_pidl(&zsdesk_core::model::explorer::ShellLocation::Path(parent)).unwrap();
+        request.pidls=vec![dir.clone(),id.clone()];
+        assert!(filee_targets(&request));
         request.pidls=vec![dir];
+        assert!(filee_targets(&request));
+        assert!(ids(specification(&request)).contains(&"zsdesk-filee".into()));
+        request.options.filee = false;
         let commands=ids(specification(&request));
         assert!(commands.contains(&"opennewtab".into())&&commands.contains(&"opennewwindow".into()));
         assert_eq!(outcome("opennewtab"),Some(MenuOutcome::NewTabHere));
@@ -165,6 +219,7 @@ mod tests {
         request.pidls.pop();
         assert!(!native_background_paste(&request, false));
         request.mode = Mode::Background;
+        assert!(!filee_targets(&request));
         assert!(!native_background_paste(&request, true));
         assert!(native_background_paste(&request, false));
         request.file_actions = false;
@@ -173,6 +228,21 @@ mod tests {
         assert!(!native_background_paste(&request, false));
         assert!(!ids(specification(&request)).contains(&"reveal-result".into()));
         Ok(())
+    }
+
+    #[test]
+    fn custom_page_preserves_availability_and_cannot_hide_the_full_menu() {
+        let base = || command_menu(&ContextMenuOptions::default(), false, 2, true, true, true, false);
+        let mut layout = ["delete","open","copy","copy","nonexistent","more"].map(|id| QuickMenuCommand::Builtin(id.into())).to_vec();
+        layout.insert(1, QuickMenuCommand::Custom { slot: 3, label: "A & B".into() });
+        assert_eq!(ids(apply_layout(base(), &layout, true)), ["delete","quick-custom-3","copy","more"]);
+        assert_eq!(ids(apply_layout(base(), &layout, false)), ["delete","copy","more"]);
+        let empty = apply_layout(base(), &[], true);
+        assert_eq!(empty.items.len(), 1);
+        assert_eq!(ids(empty), ["more"]);
+        assert_eq!(outcome("quick-custom-3"), Some(MenuOutcome::QuickCommand(3)));
+        assert_eq!(outcome("quick-custom--1"), None);
+        assert_eq!(outcome("zsdesk-filee"), Some(MenuOutcome::Filee));
     }
 
     #[test]

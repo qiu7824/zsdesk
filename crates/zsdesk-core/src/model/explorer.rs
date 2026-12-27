@@ -394,11 +394,37 @@ pub enum ContextMenuMode {
     DrawnWindows11,
 }
 
+/// A local command is kept with its menu row so editing or reordering toolbar
+/// buttons can never change what a context menu entry runs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickMenuAction {
+    Builtin(String),
+    Custom(CustomCommand),
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuickMenuRow {
+    pub action: QuickMenuAction,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// An empty group inherits the default layout. A group with every row hidden
+/// still has the non-removable link to the complete Shell menu.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct QuickMenuLayouts {
+    pub files: Vec<QuickMenuRow>,
+    pub folder: Vec<QuickMenuRow>,
+    pub background: Vec<QuickMenuRow>,
+}
+
 /// Menu visibility does not disable commands or keyboard shortcuts.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ContextMenuPreferences {
     pub quick_first:bool,
+    pub quick_layouts: QuickMenuLayouts,
     pub native_first_page_apps:Vec<String>,
     pub hidden_commands:Vec<String>,
     pub shown_commands:Vec<String>,
@@ -416,7 +442,7 @@ pub struct ContextMenuPreferences {
 
 impl Default for ContextMenuPreferences {
     fn default() -> Self {
-        Self { quick_first:false,native_first_page_apps:Vec::new(),hidden_commands:Vec::new(),shown_commands:Vec::new(),mode: ContextMenuMode::Windows11, show_cut_copy_paste: true, show_copy_path: true,
+        Self { quick_first:false,quick_layouts:QuickMenuLayouts::default(),native_first_page_apps:Vec::new(),hidden_commands:Vec::new(),shown_commands:Vec::new(),mode: ContextMenuMode::Windows11, show_cut_copy_paste: true, show_copy_path: true,
             show_rename: true, show_delete: true, show_properties: true, show_share: true,
             show_new: true, show_seven_zip: true, show_wps: true }
     }
@@ -596,6 +622,8 @@ pub struct ExplorerUi {
     /// Right bookmark panel width in DIP.
     pub bookmarks_width: i32,
     pub explorer_tray: bool,
+    /// End the local tray, hotkey and dialog listeners after the last file window closes.
+    pub exit_on_last_window: bool,
     pub show_preview: bool,
     pub preview_width: Option<i32>,
     /// Independent of the document preview. Stored in logical pixels.
@@ -629,6 +657,10 @@ pub struct ExplorerUi {
     pub forward_while_running: bool,
     #[serde(alias="file_dialog_tabs")]
     pub file_dialog_takeover: bool,
+    /// Only ordinary native Save As windows. The source app still saves the file.
+    pub save_dialog_takeover: bool,
+    pub filee_enabled: bool,
+    pub filee_executable: Option<PathBuf>,
     pub preview_provider: PreviewProviderPreference,
     pub navigation_auto_expand: Option<bool>,
     pub navigation_show_libraries: Option<bool>,
@@ -690,7 +722,7 @@ impl Default for ExplorerUi {
             navigation_spacing:NavigationSpacing::System, navigation_style:NavigationStyle::System, file_size_unit:FileSizeUnit::System, mouse_gestures:true, everything_folder_sizes:false,
             file_list_spacing:FileListSpacing::System, file_area_margin:0,
             confirm_close_tab:false, confirm_close_window:false,
-            close_window_on_last_tab:true,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
+            close_window_on_last_tab:true,exit_on_last_window:false,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
             show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, details_width: None, system_details_pane: false, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),
             command_bar: CommandBarPreferences::default(), context_menu: ContextMenuPreferences::default(),
             search_all_files: true, search_switch_scope: false, search_applications: false, search_backend: SearchBackendPreference::NativeNtfs, space_preview: true,
@@ -700,6 +732,7 @@ impl Default for ExplorerUi {
             forward_unhandled_windows: true,
             forward_while_running: false,
             file_dialog_takeover: true,
+            save_dialog_takeover: false, filee_enabled: false, filee_executable: None,
             navigation_auto_expand: None,navigation_show_libraries:None,navigation_show_recycle_bin:true,navigation_show_network:true,navigation_expand_this_pc:None,
             appearance: AppearancePreferences::default(),
             window: None }

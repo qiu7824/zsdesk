@@ -76,16 +76,33 @@ fn kind(path: &Path) -> Option<GUID> {
         _ => None,
     }
 }
-pub(super) fn media_dimensions(path: &Path) -> Option<(u32, u32)> {
-    dimensions(path, kind(path)?)
-}
-fn dimensions(path: &Path, fmtid: GUID) -> Option<(u32, u32)> {
+fn shell_item(path: &Path) -> Option<IShellItem2> {
     let units: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let item: IShellItem2 =
-        unsafe { SHCreateItemFromParsingName(PCWSTR(units.as_ptr()), None) }.ok()?;
+    unsafe { SHCreateItemFromParsingName(PCWSTR(units.as_ptr()), None) }.ok()
+}
+fn dimensions(item: &IShellItem2, fmtid: GUID) -> Option<(u32, u32)> {
     let w = unsafe { item.GetUInt32(&PROPERTYKEY { fmtid, pid: 3 }) }.ok()?;
     let h = unsafe { item.GetUInt32(&PROPERTYKEY { fmtid, pid: 4 }) }.ok()?;
     (w > 0 && h > 0).then_some((w, h))
+}
+pub(super) struct HoverMedia {
+    pub dimensions: Option<(u32, u32)>,
+    pub frame_rate_milli: Option<u32>,
+}
+pub(super) fn hover_media(path: &Path) -> Option<HoverMedia> {
+    let fmtid = kind(path)?;
+    let item = shell_item(path)?;
+    // System.Video.FrameRate is a UI4 in thousandths of a frame per second.
+    // A handler may expose it independently of the two dimension properties.
+    let frame_rate_milli = if fmtid == VIDEO {
+        unsafe { item.GetUInt32(&PROPERTYKEY { fmtid, pid: 6 }) }.ok()
+    } else {
+        None
+    };
+    Some(HoverMedia {
+        dimensions: dimensions(&item, fmtid),
+        frame_rate_milli,
+    })
 }
 fn reader(dir: PathBuf, view: HWND) -> anyhow::Result<Reader> {
     use std::os::windows::fs::MetadataExt;
@@ -130,7 +147,7 @@ fn reader(dir: PathBuf, view: HWND) -> anyhow::Result<Reader> {
                 }) {
                     continue;
                 }
-                if let Some((w, h)) = dimensions(&path, fmtid) {
+                if let Some((w, h)) = shell_item(&path).and_then(|item| dimensions(&item, fmtid)) {
                     if tx.send((entry.file_name(), w, h)).is_err() {
                         break;
                     }

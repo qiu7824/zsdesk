@@ -260,6 +260,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
         ]),
         entry(zsdesk_core::i18n::text("收藏栏"), "interface-bookmarks", true, ui.show_bookmarks),
         entry(zsdesk_core::i18n::text("资源管理器托盘图标"), "explorer-tray", true, ui.explorer_tray),
+        entry(zsdesk_core::i18n::text("关闭最后一个文件窗口时退出后台"), "exit-on-last-window", true, ui.exit_on_last_window),
         submenu(zsdesk_core::i18n::text("收藏栏位置"),vec![
             entry(zsdesk_core::i18n::text("上方"),"bookmarks-placement-top",true,!ui.bookmarks_on_right),
             entry(zsdesk_core::i18n::text("右侧"),"bookmarks-placement-right",true,ui.bookmarks_on_right),
@@ -465,6 +466,7 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "language-zh"=>ui.language=zsdesk_core::i18n::LanguagePreference::Chinese,
         "language-en"=>ui.language=zsdesk_core::i18n::LanguagePreference::English,
         "explorer-tray" => ui.explorer_tray=!ui.explorer_tray,
+        "exit-on-last-window" => ui.exit_on_last_window = !ui.exit_on_last_window,
         "interface-bookmarks" => ui.show_bookmarks = !ui.show_bookmarks,
         "interface-text-100"=>ui.interface_text_percent=100,
         "interface-text-115"=>ui.interface_text_percent=115,
@@ -598,6 +600,8 @@ pub fn context_menu_settings_menu_for(options: &ContextMenuPreferences, _modern_
         modern,
         entry(zsdesk_core::i18n::text("Windows 10 经典风格"), "context-menu-original", true, original),
         entry(zsdesk_core::i18n::text("优先显示常用命令"), "context-menu-quick-first", true, options.quick_first),
+        item(zsdesk_core::i18n::text("自定义常用命令…"),"manage-quick-layout"),
+        item(zsdesk_core::i18n::text("管理此处的完整右键菜单…"),"manage-context-commands"),
         item(zsdesk_core::i18n::text("管理应用扩展…"),"manage-native-first-page"),
         MenuItemSpec::Separator,
         submenu(zsdesk_core::i18n::text("显示的命令"), vec![
@@ -687,6 +691,12 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
         entry(zsdesk_core::i18n::text("默认打开文件夹、磁盘和此电脑"), "integration-default", true, state.integration == 2),
         entry(zsdesk_core::i18n::text("接管新出现的系统浏览窗口"), "integration-forward-unhandled", true, if state.integration==2{state.forward_unhandled_windows}else{ui.forward_while_running}),
         entry(zsdesk_core::i18n::text("接管文件选择窗口（多标签）"), "integration-file-dialog-takeover", true, ui.file_dialog_takeover),
+        entry(zsdesk_core::i18n::text("接管另存为窗口（多标签）"), "integration-save-dialog-takeover", true, ui.save_dialog_takeover),
+        submenu(zsdesk_core::i18n::text("Filee 格式转换"),vec![
+            entry(zsdesk_core::i18n::text("启用 Filee 转换（Ctrl+Shift+E）"),"filee-enabled",true,ui.filee_enabled),
+            entry(zsdesk_core::i18n::text("自动查找 Filee"),"filee-auto",true,ui.filee_executable.is_none()),
+            item(zsdesk_core::i18n::text("选择 Filee.exe…"),"filee-choose"),
+        ]),
         MenuItemSpec::Separator,
         item(zsdesk_core::i18n::text("开机启动与全局快捷键…"), "quick-search-settings"),
         item(zsdesk_core::i18n::text("快速搜索…"), "quick-search-open"),
@@ -1076,6 +1086,19 @@ mod tests {
     }
 
     #[test]
+    fn exit_after_last_window_is_opt_in_and_keeps_integration_preferences() {
+        let mut ui = ExplorerUi { explorer_tray: true, file_dialog_takeover: true, ..Default::default() };
+        let original = ui.clone();
+        let id = "exit-on-last-window";
+        assert!(!ui.exit_on_last_window);
+        assert!(nested_ids(&menu(vec![layout_settings(&ui)])).iter().any(|x| x == id));
+        assert!(apply_interface_setting(&mut ui, id));
+        assert!(ui.exit_on_last_window && ui.explorer_tray && ui.file_dialog_takeover);
+        assert!(apply_interface_setting(&mut ui, id));
+        assert_eq!(ui, original);
+    }
+
+    #[test]
     fn empty_strip_close_does_not_change_tab_or_window_close_preferences() {
         let mut ui = ExplorerUi::default();
         let original = ui.clone();
@@ -1148,7 +1171,7 @@ mod tests {
         let options = ContextMenuPreferences { mode: ContextMenuMode::Original, ..Default::default() };
         for id in nested_ids(&context_menu_settings_menu(&options)) {
             // These commands open management dialogs in the application window.
-            if matches!(id.as_str(), "manage-context-commands" | "manage-native-first-page") { continue; }
+            if matches!(id.as_str(), "manage-context-commands" | "manage-native-first-page" | "manage-quick-layout") { continue; }
             assert!(apply_context_menu_setting(&mut options.clone(), &id), "unhandled context setting {id}");
         }
         assert!(options.show_wps);
@@ -1179,6 +1202,8 @@ mod tests {
         let spec = context_menu_settings_menu(&options);
         let available = nested_ids(&spec);
         assert!(available.contains(&"context-action-delete".into()));
+        assert!(available.contains(&"manage-context-commands".into()));
+        assert!(available.contains(&"manage-quick-layout".into()));
         assert!(apply_context_menu_setting(&mut options, "context-action-delete"));
         assert!(!options.show_delete);
         assert_eq!(options.mode, ContextMenuMode::Windows11);

@@ -983,7 +983,12 @@ impl WindowState {
         };
         // The menu shows the effective navigation expansion (system default included).
         let mut menu_ui=self.session.ui.clone();
-        if let Ok(saved)=storage::load(&self.config_path){menu_ui.language=saved.ui.language;menu_ui.file_dialog_takeover=saved.ui.file_dialog_takeover;}
+        if let Ok(saved)=storage::load(&self.config_path){menu_ui.language=saved.ui.language;menu_ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
+            menu_ui.save_dialog_takeover=saved.ui.save_dialog_takeover;
+            menu_ui.exit_on_last_window=saved.ui.exit_on_last_window;
+            menu_ui.explorer_tray=saved.ui.explorer_tray;
+            menu_ui.filee_enabled=saved.ui.filee_enabled;
+            menu_ui.filee_executable=saved.ui.filee_executable;}
         menu_ui.navigation_auto_expand=Some(self.navigation_auto_expand());
         let mut spec=menus::app_menu_with_capabilities(state, &menu_ui, crate::edition::themed());
         if self.picker.is_none() && storage::portable::active(&self.config_path) {
@@ -1005,6 +1010,9 @@ impl WindowState {
             return true;
         }
         if id.starts_with("context-menu-") || id.starts_with("context-action-") {
+            if id=="context-menu-defaults" && super::context_layout::has_custom(&self.session.ui.context_menu.quick_layouts) {
+                return false;
+            }
             if menus::apply_context_menu_setting(&mut self.session.ui.context_menu,id){
                 if !self.persist_context_menu(){return true;}
                 self.modern=crate::context_preferences::modern(&self.session.ui.context_menu);
@@ -1016,8 +1024,11 @@ impl WindowState {
             return true;
         }
         if id.starts_with("appearance-") { if crate::edition::themed() || id.starts_with("appearance-color-") { self.apply_appearance_choice(id); } return true; }
-        if id=="integration-file-dialog-takeover" {
-            self.toggle_file_dialog_takeover();return true;
+        if matches!(id, "integration-file-dialog-takeover" | "integration-save-dialog-takeover") {
+            self.toggle_file_dialog_takeover(id=="integration-save-dialog-takeover");return true;
+        }
+        if id=="filee-enabled" {
+            self.configure_filee(id);return true;
         }
         if id=="integration-forward-unhandled" {
             self.toggle_explorer_forwarding();return true;
@@ -1084,6 +1095,7 @@ impl WindowState {
             Some("quick-search-settings") => unsafe { self.search_settings_menu(); },
             Some("quick-search-open")=>if let Err(error)=crate::quick_search::launch(&self.config_path,false){self.show_message(zsdesk_core::tr_format!("无法打开快速搜索：{error:#}", error=error));},
             Some("manage-context-commands")=>self.load_context_catalog(),
+            Some("manage-quick-layout")=>self.edit_quick_menu(),
             Some("manage-native-first-page")=>self.load_native_apps(),
             Some(id @ ("startup-restore"|"startup-this-pc"|"startup-folder")) => {
                 use zsdesk_core::model::explorer::StartupLocation;
@@ -1129,6 +1141,8 @@ impl WindowState {
             Some(id) if id.starts_with("custom-command-") => self.custom_command_action(&id["custom-command-".len()..]),
             Some(id) if id.starts_with("appearance-") => if crate::edition::themed() || id.starts_with("appearance-color-") { self.apply_appearance_choice(id); },
             Some(id) if id.starts_with("context-menu-") || id.starts_with("context-action-") => {
+                if id=="context-menu-defaults" && super::context_layout::has_custom(&self.session.ui.context_menu.quick_layouts)
+                    && !super::context_layout::confirm_reset(self.hwnd) {return;}
                 if menus::apply_context_menu_setting(&mut self.session.ui.context_menu,id){
                     if !self.persist_context_menu(){return;}
                     self.modern=crate::context_preferences::modern(&self.session.ui.context_menu);
@@ -1149,7 +1163,9 @@ impl WindowState {
             Some("desktop-tray") => self.launch_desktop(&["--tray".into()]),
             Some(id @ ("integration-off" | "integration-context" | "integration-default" | "integration-restore")) => self.set_integration(id),
             Some("integration-forward-unhandled") => self.toggle_explorer_forwarding(),
-            Some("integration-file-dialog-takeover") => self.toggle_file_dialog_takeover(),
+            Some("integration-file-dialog-takeover") => self.toggle_file_dialog_takeover(false),
+            Some("integration-save-dialog-takeover") => self.toggle_file_dialog_takeover(true),
+            Some(id @ ("filee-enabled" | "filee-choose" | "filee-auto")) => self.configure_filee(id),
             Some("bookmark") => self.add_current_bookmark(),
             Some("folder-options") => open_folder_options(),
             Some(id) if menus::apply_interface_setting(&mut self.session.ui.clone(), id) => self.apply_interface_choice(id),
@@ -1249,6 +1265,7 @@ impl WindowState {
         old.file_area_margin = ui.file_area_margin;
         old.navigation_style = ui.navigation_style;
         old.close_window_on_last_tab = ui.close_window_on_last_tab;
+        old.exit_on_last_window = ui.exit_on_last_window;
         if refresh {self.native_theme_dark=None;self.other_pane.native_theme_dark=None;self.rebuild_color_scheme_views();}
         if density_changed { self.sync_file_spacing(); }
         if margin_changed && !changed { self.relayout();self.position_children(); }
@@ -1266,7 +1283,7 @@ impl WindowState {
 
     pub(super) fn apply_interface_choice(&mut self, id: &str) {
         if matches!(id,"navigation-recycle-bin"|"navigation-network"|"navigation-auto-expand"|
-            "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab"|
+            "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab"|"exit-on-last-window"|
             "reuse-folder-tabs"|"limit-folder-tabs"|"auto-name-width"|"fast-copy"|"fast-move"|"fast-delete"|
             "quick-sort-bar"|"media-resolution"|"folder-pin-bar"|"folder-color-marks"|"thumbnail-folder-sizes"|"ctrl-click-folder-tab"|
             "hover-preview"|"hover-info")
@@ -1285,6 +1302,9 @@ impl WindowState {
                         self.edit_history(storage::closed_tabs::Change::Trim);
                     }
                     if id=="auto-name-width" && ui.auto_name_width { self.schedule_name_fit(); }
+                    if id == "exit-on-last-window" && ui.exit_on_last_window {
+                        self.show_message(zsdesk_core::i18n::text("关闭最后一个文件窗口后将停止托盘、全局搜索快捷键和后台接管。桌面格子运行时除外。").into());
+                    }
                     if id=="fast-copy" {
                         self.show_message(zsdesk_core::i18n::text(if ui.fast_copy {
                             "已开启快速复制。小文件复制不生成系统撤销记录，同名冲突交给 Windows 处理。"

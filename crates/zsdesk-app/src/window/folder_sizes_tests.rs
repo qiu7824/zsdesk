@@ -28,6 +28,19 @@ fn ready(controller:&mut FolderSizes,browser:&ExplorerBrowserHost,path:&Path,pro
         if matches!(controller.status(),Status::Ready{unknown:0,..})&&!controller.busy(){return Ok(());}
         ensure!(Instant::now()<until,"folder totals did not finish: {:?}",controller.status());thread::sleep(Duration::from_millis(15));}
 }
+#[test]
+fn repeated_folder_size_failures_do_not_log_per_row_or_per_idle_refresh() {
+    let mut errors = ScanErrors::<i32>::default();
+    assert!(errors.first_change(&5));
+    for code in 0..1000 { assert!(!errors.first_change(&code)); }
+    errors.next_scan();
+    assert!(!errors.first_change(&5));
+    errors.next_scan();
+    assert!(errors.first_change(&6));
+    errors.next_scan();
+    errors.next_scan(); // One successful pass clears the previous failure.
+    assert!(errors.first_change(&6));
+}
 #[test]fn disabled_folder_sizes_have_no_worker_or_query(){let mut controller=FolderSizes::default();
     assert!(controller.poll(None,&ShellLocation::ThisPc,false,false,Path::new(r"C:\profile.json")).is_none());assert!(controller.worker.is_none());assert!(!controller.busy());assert_eq!(controller.status(),&Status::Disabled);}
 #[test]fn cancellation_discards_queued_and_completed_size_replies(){

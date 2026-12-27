@@ -22,7 +22,7 @@ pub(super) struct InactivePane {
     queued: Option<NavigationRequest>,
     shown_tab: Option<u64>,
     view_status: ViewStatus,
-    view_mode: (i32, i32),
+    pub(super) view_mode: (i32, i32),
     search_panel: search_panel::SearchPanel,
     search_scope: Option<ShellLocation>,
     search_result: Option<ShellLocation>,

@@ -37,7 +37,7 @@ fn entries(items:&[MenuCatalogItem],settings:&ContextMenuPreferences,flat:&mut V
 fn specification(catalog:&[MenuCatalogItem],settings:&ContextMenuPreferences)->(MenuSpec,Vec<MenuCatalogItem>){
     let mut flat=Vec::new();let mut items=vec![menus::entry(zsdesk_core::i18n::text("勾选表示显示；仅影响 ZSDesk"),"catalog-heading",false,false),MenuItemSpec::Separator];
     items.extend(entries(catalog,settings,&mut flat,true));
-    items.extend([MenuItemSpec::Separator,menus::item(zsdesk_core::i18n::text("还原所有菜单命令"),"catalog-reset")]);
+    items.extend([MenuItemSpec::Separator,menus::item(zsdesk_core::i18n::text("还原系统菜单的显示设置"),"catalog-reset")]);
     (menus::menu(items),flat)
 }
 fn toggle(settings:&mut ContextMenuPreferences,item:&MenuCatalogItem,flat:&[MenuCatalogItem]){
@@ -186,7 +186,10 @@ impl WindowState{
         let (spec,_)=specification(&catalog,&self.session.ui.context_menu);
         let hwnd=self.hwnd;let anchor=Some(self.layout.app_menu);
         super::input::popup_persistent(hwnd,&spec,anchor,&mut|action|{
-            if action=="catalog-reset"{self.session.ui.context_menu=ContextMenuPreferences::default();}
+            if action=="catalog-reset"{
+                self.session.ui.context_menu.hidden_commands.clear();
+                self.session.ui.context_menu.shown_commands.clear();
+            }
             else{
                 let (_,flat)=specification(&catalog,&self.session.ui.context_menu);
                 let index=action.strip_prefix("catalog-")?.parse::<usize>().ok()?;let item=flat.get(index)?;

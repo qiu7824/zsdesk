@@ -1,4 +1,4 @@
-//! Routes compatible Open dialogs into the existing ZSDesk explorer window.
+//! Routes compatible Open and Save As dialogs into the existing ZSDesk explorer window.
 //! The original caller still performs its own validation and receives results.
 use std::{collections::{HashSet,HashMap},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},thread::{self,JoinHandle},time::{Duration,Instant}};
 use anyhow::{Context,Result,ensure};
@@ -8,6 +8,19 @@ use crate::window::picker::{Event,FileType,NativeReply,Options,Outcome,Selection
 pub(crate) mod guard;
 static DIALOG_BUSY:AtomicBool=AtomicBool::new(false);
 pub(crate) fn has_active_dialog()->bool{DIALOG_BUSY.load(Ordering::Acquire)}
+#[derive(Clone,Copy,Default,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub(crate) struct Policy { open: bool, save: bool }
+impl Policy {
+    pub(crate) fn load(profile: &Path) -> Self {
+        if crate::edition::desktop_only() { return Self::default(); }
+        crate::storage::load_or_default(profile).map(|session| Self {
+            open: session.ui.file_dialog_takeover,
+            save: session.ui.save_dialog_takeover,
+        }).unwrap_or_default()
+    }
+    pub(crate) fn enabled(self) -> bool { self.open || self.save }
+    fn allows(self, kind: SelectionKind) -> bool { if kind.save() { self.save } else { self.open } }
+}
 mod watcher;
 mod capabilities;
 mod excel;
@@ -32,7 +45,10 @@ fn wide(value:&str)->Vec<u16>{value.encode_utf16().chain(Some(0)).collect()}
 fn class(window:HWND)->String{let mut value=[0u16;128];let n=unsafe{GetClassNameW(window,&mut value)}.max(0)as usize;String::from_utf16_lossy(&value[..n])}
 fn send(window:HWND,message:u32,wp:usize,lp:isize)->Option<usize>{let mut result=0;(unsafe{SendMessageTimeoutW(window,message,WPARAM(wp),LPARAM(lp),SMTO_ABORTIFHUNG|SMTO_BLOCK,250,Some(&mut result))}.0!=0).then_some(result)}
 fn text(window:HWND)->Option<String>{let mut value=vec![0u16;32768];let n=send(window,WM_GETTEXT,value.len(),value.as_mut_ptr()as isize)?;Some(String::from_utf16_lossy(&value[..n.min(value.len()-1)]))}
-#[derive(Default)]struct Parts{name:HWND,types:HWND,address:HWND,shell:bool,native:bool,folder_label:bool}
+#[derive(Default)]struct Parts{
+    name:HWND,types:HWND,address:HWND,shell:bool,native:bool,folder_label:bool,
+    direct_name:HWND,direct_types:HWND,ambiguous_fields:bool,
+}
 
 fn dialog_automation() -> windows::core::Result<IUIAutomation> {
     let automation: IUIAutomation2 =
@@ -70,6 +86,25 @@ fn control_label(value:&str)->String{
 }
 fn directory_label(value:&str)->bool{matches!(control_label(value).as_str(),"文件夹"|"目录"|"folder"|"directory")}
 fn folder_title(value:&str)->bool{matches!(control_label(value).as_str(),"选择文件夹"|"选择目录"|"select folder"|"choose folder"|"select directory"|"choose directory")}
+// IFileSaveDialog can host both combos with ID 0. Restrict the fallback
+// to the footer's FloatNotifySink hierarchy. Search and address edits also
+// appear in the dialog and must never receive a proposed filename.
+fn direct_combo(combo:HWND,part:&mut Parts) {
+    let Ok(sink)=(unsafe{GetParent(combo)})else{return;};
+    if class(sink)!="FloatNotifySink" || !control_visible(combo) {return;}
+    let Ok(host)=(unsafe{GetParent(sink)})else{return;};
+    if class(host)!="DirectUIHWND" || !unsafe{GetParent(host)}.is_ok_and(|p|class(p)=="DUIViewWndClassName"){return;}
+    let style=unsafe{GetWindowLongPtrW(combo,GWL_STYLE)} as u32 & 3;
+    if style==CBS_DROPDOWNLIST as u32 {
+        part.ambiguous_fields |= !part.direct_types.is_invalid();
+        part.direct_types=combo;
+    } else if let Ok(edit)=unsafe{GetDlgItem(Some(combo),1001)} {
+        if class(edit)=="Edit" && control_visible(edit) {
+            part.ambiguous_fields |= !part.direct_name.is_invalid();
+            part.direct_name=edit;
+        }
+    }
+}
 fn parts(dialog:HWND)->Parts{
     unsafe extern "system" fn visit(window:HWND,p:LPARAM)->BOOL{let value=unsafe{&mut*(p.0 as*mut Parts)};let kind=class(window);let id=unsafe{GetDlgCtrlID(window)};
         // Common dialogs use either cmb13 (1148) or edt1 (1152). Folder
@@ -77,17 +112,29 @@ fn parts(dialog:HWND)->Parts{
         if [1148,1152].contains(&id)&&kind=="Edit"{
             if value.name.0.is_null()||class(value.name)!="Edit"||control_visible(window){value.name=window;}
         }else if id==1148&&value.name.0.is_null()&&kind=="ComboBox"{value.name=window;}
+        if id==0&&kind=="ComboBox"{direct_combo(window,value);}
         if id==1136&&kind=="ComboBox"{value.types=window;}if id==1001&&kind=="ToolbarWindow32"{value.address=window;}
         if id==1090&&kind=="Static"&&control_visible(window)&&text(window).is_some_and(|value|directory_label(&value)){value.folder_label=true;}
         if kind=="DUIViewWndClassName"{value.native=true;}
         if kind=="SHELLDLL_DefView"{value.shell=true;}true.into()}
-    let mut value=Parts::default();let _=unsafe{EnumChildWindows(Some(dialog),Some(visit),LPARAM(&mut value as*mut _ as isize))};value
+    let mut value=Parts::default();let _=unsafe{EnumChildWindows(Some(dialog),Some(visit),LPARAM(&mut value as*mut _ as isize))};
+    if value.native && !value.ambiguous_fields && value.name.is_invalid() && !value.direct_name.is_invalid() {
+        value.name=value.direct_name;
+        if value.types.is_invalid(){value.types=value.direct_types;}
+    }
+    value
 }
 fn open_label(value:&str)->bool{let value=control_label(value);
     if value.contains("文件夹")||value.contains("folder"){return false;}
     excel::ordinary_open(&value)||value.starts_with("打开")||value.starts_with("open")||value.starts_with("选择文件")||value.starts_with("select file")}
+fn plain_save(label:&str)->bool {
+    matches!(label, "保存" | "另存为" | "儲存" | "另存新檔" | "save" | "save as")
+}
 fn selection_kind(accept:&str,file_controls:bool,folder_field:bool)->Option<SelectionKind>{
     let accept=control_label(accept);
+    if plain_save(&accept) {
+        return (file_controls && !folder_field).then_some(SelectionKind::Save);
+    }
     if accept.is_empty()||accept.starts_with("保存")||accept.starts_with("另存")||accept.starts_with("save")
         ||matches!(accept.as_str(),"取消"|"cancel"|"替换"|"replace"){return None;}
     let folder=accept.starts_with("选择文件夹")||accept.starts_with("选择此文件夹")||accept.starts_with("选择目录")
@@ -110,10 +157,18 @@ fn dialog_kind(dialog:HWND,parts:&Parts,automation:Option<&IUIAutomation>)->Opti
     // IFileOpenDialog omits the type combo when the caller has no filters.
     // Its filename combo still distinguishes it from the folder edit (1152).
     let file_controls = control_visible(parts.types)
-        || (parts.native && control_visible(parts.name) && unsafe { GetDlgCtrlID(parts.name) } == 1148);
+        || (parts.native && control_visible(parts.name) &&
+            (unsafe { GetDlgCtrlID(parts.name) } == 1148 || parts.name==parts.direct_name));
     let folder_field=parts.folder_label||text(dialog).is_some_and(|title|folder_title(&title))
         ||(!file_controls&&automation.is_some_and(|automation|folder_field_label(automation,parts.name)));
-    selection_kind(&accept,file_controls,folder_field)
+    let kind=selection_kind(&accept,file_controls,folder_field)?;
+    if kind.save() {
+        // A Save button alone can also occur in an export wizard. Require
+        // the native Shell view, filename field and an ordinary save action.
+        if !parts.native || !parts.shell || parts.ambiguous_fields || !control_visible(parts.name)
+            || !text(dialog).is_some_and(|title| !watcher::export_action(&control_label(&title))) { return None; }
+    }
+    Some(kind)
 }
 
 fn shell_item_name(item: &windows::Win32::UI::Shell::IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> Option<String> {
@@ -345,16 +400,43 @@ impl Session{
                     && send(self.types, CB_GETCURSEL, 0, 0) != Some(filter) {
                     ensure!(send(self.types,CB_SETCURSEL,filter,0)==Some(filter), "文件类型切换失败");
                     let owner=unsafe{GetParent(self.types)}.context("文件类型控件父窗口不可用")?;
-                    send(owner,WM_COMMAND,1136|((CBN_SELCHANGE as usize)<<16),self.types.0 as isize).context("文件类型通知失败")?;
-                    send(owner,WM_COMMAND,1136|((CBN_SELENDOK as usize)<<16),self.types.0 as isize).context("文件类型确认失败")?;
-                    send(owner,WM_COMMAND,1136|((CBN_CLOSEUP as usize)<<16),self.types.0 as isize).context("文件类型收尾失败")?;
+                    let id=unsafe{GetDlgCtrlID(self.types)} as u16 as usize;
+                    send(owner,WM_COMMAND,id|((CBN_SELCHANGE as usize)<<16),self.types.0 as isize).context("文件类型通知失败")?;
+                    send(owner,WM_COMMAND,id|((CBN_SELENDOK as usize)<<16),self.types.0 as isize).context("文件类型确认失败")?;
+                    send(owner,WM_COMMAND,id|((CBN_CLOSEUP as usize)<<16),self.types.0 as isize).context("文件类型收尾失败")?;
                     ensure!(send(self.types,CB_GETCURSEL,0,0)==Some(filter),"原程序没有接受文件类型");
                     #[cfg(test)]eprintln!("filter owner={} control_id={} selected={:?}",class(owner),unsafe{GetDlgCtrlID(self.types)},send(self.types,CB_GETCURSEL,0,0));
                 }
                 let current_folder=self.kind.folders()&&paths.len()==1&&same_folder(text(actual.address).and_then(|value|initial_location(&value)),&paths[0]);
-                let value=if current_folder{String::new()}else{paths.iter().map(|path|format!("\"{}\"",path.to_string_lossy())).collect::<Vec<_>>().join(" ")};let value=wide(&value);
-                ensure!(send(self.name,WM_SETTEXT,0,value.as_ptr()as isize).is_some_and(|result|result!=0),"文件选择结果未能返回");
-                // Only the caller's Open command can validate and accept paths.
+                // Pass an unquoted single name to Save As so the caller can
+                // apply its default extension and its own overwrite policy.
+                let value=if current_folder{String::new()}else if self.kind.save(){
+                    paths[0].to_str().context("文件路径包含无法表示的字符")?.to_owned()
+                }else{paths.iter().map(|path|format!("\"{}\"",path.to_string_lossy())).collect::<Vec<_>>().join(" ")};
+                let encoded=wide(&value);
+                ensure!(self.source.matches() && parts(self.source.hwnd()).name==self.name,"文件选择窗口已改变");
+                if self.kind.save() && actual.direct_name==self.name {
+                    // A DirectUI edit can display the new text while its
+                    // combo still holds the previous filename after a format
+                    // change. Notify the same host a user edit would notify.
+                    let combo=unsafe{GetParent(self.name)}?;
+                    let host=unsafe{GetParent(combo)}?;
+                    let id=unsafe{GetDlgCtrlID(combo)} as u16 as usize;
+                    ensure!(send(combo,WM_SETTEXT,0,encoded.as_ptr()as isize).is_some_and(|r|r!=0),"保存名称未更新");
+                    send(host,WM_COMMAND,id|((CBN_EDITCHANGE as usize)<<16),combo.0 as isize).context("保存名称通知失败")?;
+                } else {
+                    ensure!(send(self.name,WM_SETTEXT,0,encoded.as_ptr()as isize).is_some_and(|result|result!=0),"文件选择结果未能返回");
+                }
+                if self.kind.save() {
+                    // Never accept a truncated, reverted or redirected name.
+                    thread::sleep(Duration::from_millis(80));
+                    let settled=parts(self.source.hwnd());
+                    ensure!(self.source.matches() && settled.name==self.name &&
+                        dialog_kind(self.source.hwnd(),&settled,Some(&automation))==Some(SelectionKind::Save)
+                        && (self.types.is_invalid() || (settled.types==self.types && send(self.types,CB_GETCURSEL,0,0)==Some(filter)))
+                        && text(self.name).as_deref()==Some(value.as_str()),"原程序已更改保存目标，请返回系统窗口确认");
+                }
+                // Only the caller can validate and accept paths.
                 native_choice(self.source.hwnd(),1)?;
             },
         }Ok(())
@@ -392,14 +474,15 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
     struct ActiveDialogs;impl Drop for ActiveDialogs{fn drop(&mut self){DIALOG_BUSY.store(false,std::sync::atomic::Ordering::Release);}}let _busy=ActiveDialogs;
     let mut automation:Option<IUIAutomation>=None;
     let(tx,rx)=mpsc::channel();let mut sessions=Vec::<Session>::new();let mut preparing=Vec::<watcher::Claim>::new();let mut contracts=HashMap::<u64,StableContract>::new();
-    let mut watcher:Option<watcher::Connection>=None;let mut enabled=false;let mut returning=HashMap::<u64,PendingReturn>::new();
-    let mut refresh=Instant::now()-Duration::from_secs(3);let mut last_error=None::<String>;let mut previous=String::new();let mut completed=0u64;
+    let mut watcher:Option<watcher::Connection>=None;let mut policy=Policy::default();let mut enabled=false;let mut returning=HashMap::<u64,PendingReturn>::new();
+    let mut refresh=Instant::now()-Duration::from_secs(3);let mut last_error=None::<String>;let mut previous=None;let mut retry_after:Option<Instant>=None;let mut completed=0u64;
     let mut last_kind=None::<&'static str>;let mut last_confirmation=None::<&'static str>;
     let mut preserved_native=0u64;let mut last_preservation=None::<&'static str>;
     let mut bridge_state = None;
     while !stop.load(Ordering::Acquire){
         if refresh.elapsed()>=Duration::from_secs(1){
-            let requested=crate::quick_search::dialog_enabled(profile);
+            policy=Policy::load(profile);
+            let requested=policy.enabled();
             // An Explorer-only resident must not claim the file dialog watcher,
             // or prevent another enabled profile from handling Open dialogs.
             if requested && owner.is_none() && sessions.is_empty() {
@@ -416,7 +499,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
             }
             if enabled&&watcher.is_none(){match watcher::Connection::spawn(){Ok(value)=>watcher=Some(value),Err(error)=>last_error=Some(error.to_string())}}
             if let Some(connection)=&watcher {
-                if connection.enable(enabled).and_then(|_|connection.heartbeat()).is_err() {
+                if connection.configure(if enabled {policy} else {Policy::default()}).and_then(|_|connection.heartbeat()).is_err() {
                     diagnostic("watcher-disconnected");watcher.take();
                 }
             }
@@ -441,7 +524,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
             Event::Ready{token,window}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
                 trace(format!("TRACE ready token={token}"));
                 session.picker=Some(window);
-                if enabled&&!session.fallback&&session.source.matches()&&session.early.as_ref().is_none_or(watcher::Claim::active){
+                if enabled&&policy.allows(session.kind)&&!session.fallback&&session.source.matches()&&session.early.as_ref().is_none_or(watcher::Claim::active){
                     let dialog = session.source.hwnd();
                     let part = parts(dialog);
                     if part.name != session.name || dialog_kind(dialog, &part, automation.as_ref()) != Some(session.kind) {
@@ -489,6 +572,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
             },
             Event::Submit{token,outcome}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
                 if session.fallback||!session.source.matches(){continue;}
+                if !policy.allows(session.kind) {session.fallback("takeover-disabled");continue;}
                 if returning.contains_key(&token)&&!matches!(outcome,Outcome::Cancelled){continue;}
                 let native=parts(session.source.hwnd());let folder_navigation=folder_navigation_pending(session.kind,&outcome,text(native.address).and_then(|value|initial_location(&value)));
                 match session.finish(outcome.clone()){
@@ -554,7 +638,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                     if let Some(window)=session.picker{let _=crate::window::picker::native_reply(window,token,NativeReply::Waiting);}
                 }
             }
-            session.poll(enabled);if session.fallback{returning.remove(&token);}index+=1;
+            session.poll(enabled && policy.allows(session.kind));if session.fallback{returning.remove(&token);}index+=1;
         }
         if let Some(watcher)=&watcher{preparing.extend(watcher.claims());}
         preparing.retain(|claim| {
@@ -608,8 +692,11 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                     continue;
                 };
                 entry.unrecognized_since = None;
+                if !policy.allows(kind) {
+                    contracts.remove(&token);drop(preparing.remove(index));continue;
+                }
                 if let Some(initial) = entry.initial_location(part.address) {
-                    let Some(multiple) = automation.as_ref().and_then(|automation|multiple(automation,dialog)) else {
+                    let Some(multiple) = (if kind.save() {Some(false)} else {automation.as_ref().and_then(|automation|multiple(automation,dialog))}) else {
                         entry.waiting_for = Some("waiting-selection-mode");
                         entry.reset();index+=1;continue;
                     };
@@ -658,7 +745,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                             .map_err(|_|"文件选择窗口异常退出".to_owned()).and_then(|result|result.map_err(|error|format!("{error:#}")));
                         let _=report.send(Event::Finished{token,result});
                     }).inspect_err(|_|early.record("picker-thread-failed"))?;
-                    last_kind=Some(if kind.folders(){"folder"}else{"file"});last_confirmation=None;
+                    last_kind=Some(if kind.save(){"save"}else if kind.folders(){"folder"}else{"file"});last_confirmation=None;
                     sessions.push(Session{excel,source,name:part.name,types:file_types,kind,multiple,accept,token,picker:None,guard:None,early:Some(early),worker:Some(worker),fallback:false});
                 }else{
                     entry.waiting_for = Some("waiting-initial-location");
@@ -667,8 +754,16 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
             }
         }
         DIALOG_BUSY.store(!sessions.is_empty()||!returning.is_empty()||!preparing.is_empty(),std::sync::atomic::Ordering::Release);
-        let status=serde_json::json!({"pid":std::process::id(),"enabled":enabled,"bridge_state":bridge_state,"active_pickers":sessions.len(),"awaiting_caller":returning.len(),"last_kind":last_kind,"last_confirmation":last_confirmation,"completed":completed,"last_error":last_error,"early_masking":watcher.is_some(),"preserved_native":preserved_native,"last_preservation":last_preservation}).to_string();
-        if status!=previous{let _=crate::quick_search::control::atomic_write(&profile.with_file_name("file-dialog-takeover-status.json"),status.as_bytes());previous=status;}
+        // The idle loop wakes for dialog events. Avoid allocating and
+        // encoding JSON on every tick while the status remains unchanged.
+        let snapshot=(policy,enabled,bridge_state,sessions.len(),returning.len(),last_kind,last_confirmation,
+                      completed,last_error.clone(),watcher.is_some(),preserved_native,last_preservation);
+        if previous.as_ref()!=Some(&snapshot) || retry_after.is_some_and(|at|Instant::now()>=at) {
+            let status=serde_json::json!({"pid":std::process::id(),"enabled":enabled,"open":policy.open,"save":policy.save,"bridge_state":bridge_state,"active_pickers":sessions.len(),"awaiting_caller":returning.len(),"last_kind":last_kind,"last_confirmation":last_confirmation,"completed":completed,"last_error":last_error,"early_masking":watcher.is_some(),"preserved_native":preserved_native,"last_preservation":last_preservation}).to_string();
+            retry_after=crate::quick_search::control::atomic_write(&profile.with_file_name("file-dialog-takeover-status.json"),status.as_bytes())
+                .err().map(|_|Instant::now()+Duration::from_secs(30));
+            previous=Some(snapshot);
+        }
         thread::sleep(Duration::from_millis(10));
     }
     for session in &mut sessions{session.close_picker();}Ok(())
@@ -767,7 +862,22 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
             assert!(!inspection_retry(reason,start,start),"definite caller contracts must never be retried into a takeover");
         }
     }
-    #[test]fn only_open_dialogs_are_admitted(){for value in ["打开(&O)","Open","选择文件"]{assert!(open_label(value));}for value in ["保存(&S)","Save","确定","Cancel","选择文件夹","Select Folder"]{assert!(!open_label(value));}}
+    #[test]
+    fn save_takeover_is_independent_and_rejects_exports_and_ambiguous_controls(){
+        let open=Policy{open:true,save:false};
+        let save=Policy{open:false,save:true};
+        assert!(!open.allows(SelectionKind::Save) && save.allows(SelectionKind::Save));
+        assert!(open.allows(SelectionKind::Files) && !save.allows(SelectionKind::Folders));
+        for label in ["保存(&S)","另存为","&Save","Save As"]{
+            assert_eq!(selection_kind(label,true,false),Some(SelectionKind::Save));
+            assert_eq!(selection_kind(label,false,false),None);
+            assert_eq!(selection_kind(label,true,true),None);
+        }
+        for label in ["Publish","Export","导出","发布","Save a copy","替换","Replace"] {
+            assert_eq!(selection_kind(label,true,false),None);
+        }
+    }
+    #[test]fn open_label_excludes_saves_and_folders(){for value in ["打开(&O)","Open","选择文件"]{assert!(open_label(value));}for value in ["保存(&S)","Save","确定","Cancel","选择文件夹","Select Folder"]{assert!(!open_label(value));}}
     #[test]fn folder_selection_requires_an_explicit_folder_contract(){
         for label in ["选择文件夹","选择此文件夹","Select Folder","Choose directory"]{
             assert_eq!(selection_kind(label,false,false),Some(SelectionKind::Folders));assert_eq!(selection_kind(label,true,false),None);

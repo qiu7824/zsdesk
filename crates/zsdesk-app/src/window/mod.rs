@@ -34,6 +34,7 @@ mod preview_handlers;
 mod hover_preview;
 mod paint;
 pub(crate) mod picker;
+pub(crate) mod filee;
 mod global_search;
 mod search_panel;
 mod integrated_search;
@@ -42,6 +43,7 @@ mod context_menu;
 mod navigation_menu;
 mod name_width;
 mod context_manager;
+mod context_layout;
 #[cfg(test)]mod context_menu_regression;
 #[cfg(test)]mod session_regression;
 mod listary;
@@ -233,6 +235,7 @@ pub fn run(session: ExplorerSession, config_path: PathBuf, selection: Option<std
     crate::runtime::trace("window-ole-init");
     unsafe { OleInitialize(None).context("OleInitialize failed")?; }
     let result = unsafe { run_inner(session, config_path, selection, modern, secondary_window,focus_search) };
+    if result.is_ok() { crate::runtime::file_window_closed(); }
     crate::runtime::trace("window-loop-return");
     let clipboard=zsdesk_windows::shell::file_transfer::persist_thread_clipboard();
     unsafe { OleUninitialize(); }
@@ -435,6 +438,8 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
                 }}
             }
             if !editing && local_keys::dispatch(&slot, hwnd, &msg, modifiers) {continue;}
+            if !editing && modifiers.control && modifiers.shift && !modifiers.alt
+                && msg.wParam.0==VK_E.0 as usize && filee::shortcut(&slot,&msg) {continue;}
             if let Some(action) = keyboard::resolve(msg.wParam.0 as u16, modifiers, true, editing) {
                 let loading=slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|state|state.file_input_loading(msg.hwnd)));
                 if loading{if let Ok(mut slot)=slot.try_borrow_mut(){if let Some(state)=slot.as_mut(){state.show_message(zsdesk_core::i18n::text("文件夹正在加载，请完成后再操作").into());}}continue;}
@@ -573,6 +578,7 @@ struct WindowState {
     session_ending:bool,
     shell_registry: Option<crate::shell_window_registry::Registry>,
     shell_registration_warning: bool,
+    shell_registration_failure: Option<(std::time::Instant, i32)>,
     modern: bool,
     browser: Option<ExplorerBrowserHost>,
     destroyed:bool,
@@ -680,6 +686,7 @@ impl WindowState {
         if !modern{session.ui.context_menu.mode=zsdesk_core::model::explorer::ContextMenuMode::Original;}
         let modern=crate::context_preferences::modern(&session.ui.context_menu);
         crate::context_preferences::register(&config_path,&session.ui.context_menu);
+        filee::register(&config_path, session.ui.filee_enabled);
         Self {
             picker:None,
             search_panel:search_panel::SearchPanel::default(),
@@ -705,6 +712,7 @@ impl WindowState {
             preview_rect:None,
             shell_registry:None,
             shell_registration_warning:false,
+            shell_registration_failure:None,
         }
     }
 
@@ -760,7 +768,7 @@ impl WindowState {
                 self.show_message(zsdesk_core::tr_format!("文件位置绑定检查失败：{error}", error=error));
             }
             if let Err(error) = crate::quick_search::start_if_enabled(&self.config_path) {
-                if self.session.ui.file_dialog_takeover {
+                if self.session.ui.file_dialog_takeover || self.session.ui.save_dialog_takeover {
                     diagnostics::record("file-dialog", "background-start-failed", None);
                 }
                 self.show_message(zsdesk_core::tr_format!("后台搜索启动失败：{error:#}", error=error));
@@ -877,6 +885,10 @@ impl WindowState {
         }
         self.layout_dual_pane();
         self.layout_organizer();
+        if self.picker.is_none() && !self.columns.active && list_spacing::keep_gutter(&self.session.ui) {
+            self.layout.browser=list_spacing::inset(self.layout.browser,self.view_mode.0,self.dpi);
+            self.layout.other_browser=list_spacing::inset(self.layout.other_browser,self.other_pane.view_mode.0,self.dpi);
+        }
         if self.picker.is_none() && !self.columns.active && self.session.ui.file_area_margin != 0 {
             let margin=scale(i32::from(self.session.ui.file_area_margin),self.dpi);
             self.layout.browser=file_layout::inset(self.layout.browser,margin);
@@ -957,9 +969,7 @@ impl WindowState {
         unsafe { self.update_font(); }
         self.crumbs_for = None;
         if switch_renderer {
-            self.native_theme_dark = None;
-            self.other_pane.native_theme_dark = None;
-            self.rebuild_color_scheme_views();
+            self.switch_file_layout(true, self.session.ui.dual_pane);
         }
     }
     unsafe fn update_font(&mut self) {
@@ -1083,13 +1093,11 @@ impl WindowState {
             self.bin_contents.observe(Some(status.items));
         }
         if status != self.view_status || mode != self.view_mode {
-            if mode!=self.view_mode {
-                if self.session.ui.interface_text_percent!=100 || self.file_layout.enabled() { self.apply_content_font(); }
-                if self.file_layout.enabled() { self.schedule_file_layout(); }
-            }
+            let mode_changed = mode != self.view_mode;
             let selection_changed = (status.selected > 0) != (self.view_status.selected > 0);
             self.view_status = status;
             self.view_mode = mode;
+            if mode_changed { self.file_view_mode_changed(); }
             self.invalidate_rect(self.layout.status);
             if selection_changed { self.invalidate_rect(self.layout.command_row); }
         }
@@ -1122,6 +1130,9 @@ impl WindowState {
         }
         if let Ok(saved)=storage::load(&self.config_path) {
             self.session.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
+            self.session.ui.save_dialog_takeover=saved.ui.save_dialog_takeover;
+            self.session.ui.filee_enabled=saved.ui.filee_enabled;
+            self.session.ui.filee_executable=saved.ui.filee_executable;
             self.session.ui.folder_layouts=saved.ui.folder_layouts;
         }
         if let Some(options)=crate::context_preferences::current(&self.config_path){self.session.ui.context_menu=options;}
@@ -1145,11 +1156,15 @@ impl WindowState {
         Ok(remap)
     }
 
-    fn toggle_file_dialog_takeover(&mut self){
-        let value=!storage::load(&self.config_path).map_or(self.session.ui.file_dialog_takeover,|saved|saved.ui.file_dialog_takeover);
-        match storage::save_file_dialog_takeover(&self.config_path,value) {
-            Ok(()) => {
-                self.session.ui.file_dialog_takeover=value;
+    fn toggle_file_dialog_takeover(&mut self, save_as: bool){
+        match storage::update_shared_ui(&self.config_path, |ui| {
+            let flag=if save_as { &mut ui.save_dialog_takeover } else { &mut ui.file_dialog_takeover };
+            *flag=!*flag;
+            (ui.file_dialog_takeover,ui.save_dialog_takeover)
+        }) {
+            Ok((open,save)) => {
+                self.session.ui.file_dialog_takeover=open;
+                self.session.ui.save_dialog_takeover=save;
                 let _=crate::quick_search::control::signal(&self.config_path,"reload");
                 if let Err(error)=crate::quick_search::start_if_enabled(&self.config_path) {
                     diagnostics::record("file-dialog", "background-start-failed", None);
@@ -1175,6 +1190,16 @@ impl WindowState {
 
     unsafe fn destroy(&mut self) {
         if std::mem::replace(&mut self.destroyed,true){return;}
+        // A close has now been accepted. Withdraw the destination before
+        // Shell teardown can re-enter our procedure and accept a lost open.
+        if self.picker.is_none() {
+            let key = crate::instance::property(&self.config_path);
+            let route = crate::routing_control::profile_property(&self.config_path);
+            unsafe {
+                let _ = RemovePropW(self.hwnd, PCWSTR(key.as_ptr()));
+                let _ = RemovePropW(self.hwnd, PCWSTR(route.as_ptr()));
+            }
+        }
         if let Some(picker)=&self.picker{
             // Return while the UI is closing, before Shell COM teardown can
             // delay completion and cause the original caller to reappear.

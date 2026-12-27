@@ -45,6 +45,12 @@ fn same_confirmation_row(primary:windows::Win32::Foundation::RECT,other:windows:
 }
 fn has_dropdown(split_control:bool,state:Option<i32>)->bool{state.map_or(split_control,|state|state!=ExpandCollapseState_LeafNode.0)}
 
+// IFileSaveDialog puts a navigation toggle on the confirmation row.
+// It expands the browsing area, without accepting a filename.
+fn folder_toggle(label:&str)->bool{
+    matches!(control_label(label).as_str(),"隐藏文件夹"|"显示文件夹"|"隱藏資料夾"|"顯示資料夾"|"hide folders"|"show folders"|"browse folders")
+}
+
 fn field_root(mut window:HWND)->HWND{
     if let Ok(parent)=unsafe{GetParent(window)}{
         if matches!(class(parent).as_str(),"ComboBox"|"ComboBoxEx32"){window=parent;}
@@ -110,6 +116,9 @@ pub(super) fn inspect(dialog:HWND,part:&Parts,kind:SelectionKind,automation:Opti
             if inside_field(automation,&walker,&item,&fields)?{continue;}
             let label=unsafe{item.CurrentName()}?.to_string();
             let is_primary=unsafe{automation.CompareElements(&item,&primary)}?.as_bool();
+            if kind.save() && !is_primary && folder_toggle(&label)
+                && unsafe{item.CurrentAutomationId()}?.is_empty()
+                && unsafe{item.CurrentClassName()}?.is_empty() {continue;}
             // Excel's split arrow and Tools menu are still reachable through
             // the dedicated return button. Other confirmation actions, mixed
             // folder selection and non-Excel dropdowns stay native.
@@ -129,6 +138,12 @@ pub(super) fn inspect(dialog:HWND,part:&Parts,kind:SelectionKind,automation:Opti
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn save_navigation_is_distinct_from_caller_confirmations(){
+        assert!(folder_toggle("隐藏文件夹") && folder_toggle("Hide folders"));
+        assert!(!folder_toggle("选择文件夹") && !folder_toggle("Save a copy"));
+        let mut other=action("Export",false);other.secondary_confirmation=true;
+        assert_eq!(preserve(Some(SelectionKind::Save),&[action("Save",true),other]),Some(Preservation::AdditionalSelectionAction));
+    }
     fn action(label:&str,primary:bool)->Action{Action{kind:action_kind(label),primary,dropdown:false,secondary_confirmation:false}}
     #[test]fn browser_upload_offers_native_alternative_without_disabling_local_file_selection(){
         for caption in ["从移动设备上传","Upload from mobile","從行動裝置上傳"]{

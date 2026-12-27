@@ -19,7 +19,7 @@ impl Lease {
 #[derive(serde::Serialize,serde::Deserialize)]
 enum Event{Ready,Prepared(Lease),Hidden(Lease),Released(u64)}
 #[derive(serde::Serialize,serde::Deserialize)]
-enum Control{Enable(bool),Heartbeat,Hide(u64),Launching(u64),Bind(u64,isize),Complete(u64),Restore(u64),Shutdown}
+enum Control{Enable(Policy),Heartbeat,Hide(u64),Launching(u64),Bind(u64,isize),Complete(u64),Restore(u64),Shutdown}
 type Pipe=Arc<Mutex<Option<ChildStdin>>>;
 fn command(pipe:&Pipe,value:&Control)->Result<()>{
     let mut locked=pipe.lock().map_err(|_|anyhow::anyhow!("dialog guard lock"))?;
@@ -89,7 +89,9 @@ impl Connection{
         let result=Self{pipe,events,child,reader:Some(reader)};
         ensure!(ready_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false),"文件选择接管监听未就绪");Ok(result)
     }
-    pub fn enable(&self,value:bool)->Result<()>{command(&self.pipe,&Control::Enable(value))}
+    pub fn configure(&self,policy:Policy)->Result<()>{command(&self.pipe,&Control::Enable(policy))}
+    #[cfg(test)]
+    fn enable(&self,value:bool)->Result<()>{self.configure(Policy{open:value,save:false})}
     pub fn heartbeat(&self)->Result<()>{command(&self.pipe,&Control::Heartbeat)}
     pub fn exited(&mut self)->bool{self.child.try_wait().ok().flatten().is_some()}
     pub fn claims(&self)->Vec<Claim>{self.events.try_iter().map(|lease|Claim{lease,pipe:self.pipe.clone(),transferred:false}).collect()}
@@ -108,7 +110,7 @@ struct Pending {
     pid: u32,
     reason: Option<&'static str>,
 }
-struct Watcher{parent:u32,target:Option<u32>,enabled:bool,heartbeat:u64,serial:u64,known:HashSet<isize>,pending:HashMap<isize,Pending>,entries:HashMap<u64,Entry>,output:mpsc::SyncSender<Event>}
+struct Watcher{parent:u32,target:Option<u32>,policy:Policy,heartbeat:u64,serial:u64,known:HashSet<isize>,pending:HashMap<isize,Pending>,entries:HashMap<u64,Entry>,output:mpsc::SyncSender<Event>}
 thread_local!{
     static WATCHER:RefCell<Option<Watcher>>=const{RefCell::new(None)};
     static COMMANDS:RefCell<Option<mpsc::Receiver<Control>>>=const{RefCell::new(None)};
@@ -148,8 +150,11 @@ unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPA
     }
     windows::Win32::Foundation::LRESULT(0)
 }
+pub(super) fn export_action(label:&str)->bool{
+    ["导出","发布","匯出","發佈","export","publish"].iter().any(|prefix|label.starts_with(prefix))
+}
 pub(super) fn save_action(label:&str)->bool{
-    ["保存","另存","导出","发布","save","export","publish"].iter().any(|prefix|label.starts_with(prefix))
+    export_action(label) || ["保存","另存","儲存","save"].iter().any(|prefix|label.starts_with(prefix))
 }
 #[test]
 fn word_export_stays_in_its_original_dialog(){
@@ -160,7 +165,7 @@ impl Watcher{
     fn release(&mut self,token:u64){if let Some(entry)=self.entries.remove(&token){restore(&entry.lease);let _=self.output.try_send(Event::Released(token));}}
     fn clear(&mut self){let tokens:Vec<_>=self.entries.keys().copied().collect();for token in tokens{self.release(token);}self.pending.clear();}
     fn observe(&mut self,window:HWND){
-        if !self.enabled{return;}let root=unsafe{GetAncestor(window,GA_ROOT)};
+        if !self.policy.enabled(){return;}let root=unsafe{GetAncestor(window,GA_ROOT)};
         if root.0.is_null()||class(root)!="#32770"{return;}let key=root.0 as isize;
         if self.known.contains(&key)||self.entries.len()>=4{return;}
         let mut pid=0;unsafe{GetWindowThreadProcessId(root,Some(&mut pid));}
@@ -181,15 +186,18 @@ impl Watcher{
         }
         if self.entries.len() >= 4 { return; }
 
-        // Save/export dialogs must stay native. Avoid walking all of Word's
-        // child controls on every tick while it changes the destination.
+        // Skip exports and disabled modes without masking their windows.
         let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text)
             .map(|value|control_label(&value)).unwrap_or_default();
-        if save_action(&accept) {
+        let save=plain_save(&accept);
+        if (save && !self.policy.save) || (!save && save_action(&accept)) {
             self.pending.remove(&key);
             self.known.insert(key);
             return;
         }
+        // Common dialogs can still be initializing with an Open label
+        // before the caller has supplied its final Save action.
+        if !save && !self.policy.open { return; }
         let part=parts(window);
         let provisional = part.native && (open_label(&accept) || matches!(accept.as_str(), "上传" | "upload")
             || accept.starts_with("选择文件夹") || accept.starts_with("select folder"));
@@ -250,7 +258,8 @@ impl Watcher{
         for key in pending { self.prepare(key); }
     }
     fn control(&mut self,value:Control)->bool{match value{
-        Control::Enable(enabled)=>{self.heartbeat=now();if self.enabled!=enabled{self.clear();self.enabled=enabled;self.known.clear();
+        Control::Enable(policy)=>{self.heartbeat=now();let was_enabled=self.policy.enabled();self.policy=policy;
+            if was_enabled!=policy.enabled(){self.clear();self.known.clear();
             // Baseline existing dialogs; switching a setting never steals one.
             unsafe extern "system" fn visit(window:HWND,value:LPARAM)->BOOL{if class(window)=="#32770"{unsafe{(*(value.0 as*mut HashSet<isize>)).insert(window.0 as isize);}}true.into()}
             let _=unsafe{EnumWindows(Some(visit),LPARAM(&mut self.known as*mut _ as isize))};}},
@@ -316,13 +325,13 @@ fn run()->Result<()>{
     thread::spawn(move||{let mut stream=std::io::stdout().lock();
         for event in events{if serde_json::to_writer(&mut stream,&event).is_err()||stream.write_all(b"\n").is_err()||stream.flush().is_err(){break;}}signal.store(true,Ordering::Release);});
     let target=std::env::args().nth(4).map(|value|value.parse()).transpose()?;
-    WATCHER.with(|slot|*slot.borrow_mut()=Some(Watcher{parent:parent_pid,target,enabled:false,heartbeat:now(),serial:now().saturating_mul(65536),known:HashSet::new(),pending:HashMap::new(),entries:HashMap::new(),output}));
+    WATCHER.with(|slot|*slot.borrow_mut()=Some(Watcher{parent:parent_pid,target,policy:Policy::default(),heartbeat:now(),serial:now().saturating_mul(65536),known:HashSet::new(),pending:HashMap::new(),entries:HashMap::new(),output}));
     COMMANDS.with(|slot|*slot.borrow_mut()=Some(commands));
     struct Recovery;impl Drop for Recovery{fn drop(&mut self){WATCHER.with(|slot|{if let Some(mut watcher)=slot.borrow_mut().take(){watcher.clear();}});}}let _recovery=Recovery;
     let _early=crate::early_window_hook::Hook::install(w!("ZSDesk.EarlyDialog.Guard"),Some(early_message),false)?;
     struct Hooks(Vec<HWINEVENTHOOK>);impl Drop for Hooks{fn drop(&mut self){for hook in &self.0{unsafe{UnhookWinEvent(*hook);}}}}let mut hooks=Hooks(Vec::new());
     for kind in [EVENT_OBJECT_CREATE,EVENT_OBJECT_SHOW,EVENT_OBJECT_NAMECHANGE,EVENT_SYSTEM_FOREGROUND,EVENT_OBJECT_DESTROY]{let hook=unsafe{SetWinEventHook(kind,kind,None,Some(event),0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS)};ensure!(!hook.0.is_null(),"file dialog event hook unavailable");hooks.0.push(hook);}
-    WATCHER.with(|slot|{if let Some(watcher)=slot.borrow_mut().as_mut(){watcher.control(Control::Enable(true));let _=watcher.output.try_send(Event::Ready);}});
+    WATCHER.with(|slot|{if let Some(watcher)=slot.borrow_mut().as_mut(){let _=watcher.output.try_send(Event::Ready);}});
     while !dead.load(Ordering::Acquire)&&unsafe{WaitForSingleObject(parent.0,0)}==WAIT_TIMEOUT{
         if !process_commands(){break;}
         let mut message=MSG::default();for _ in 0..512{if !unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){break;}unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}

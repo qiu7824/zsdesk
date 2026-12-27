@@ -1,5 +1,5 @@
-//! Opt-in file list density. DefView still owns the row rectangles, images,
-//! editing, selection and input. Only our own browser opts into the list view.
+//! File list density and scaled text. DefView still owns the row rectangles,
+//! images, editing, selection and input.
 use super::*;
 use std::path::{Component, Path, Prefix};
 use windows::Win32::{
@@ -161,6 +161,9 @@ impl WindowState {
         }
         self.switch_file_layout(active, other);
         self.apply_content_font();
+        // The system gutter can change even if both choices use SysListView32.
+        self.relayout();
+        self.position_children();
     }
 
     pub(super) fn settle_file_layout(&mut self) {
@@ -195,12 +198,15 @@ impl WindowState {
                 .as_ref()
                 .is_some_and(|browser| self.other_pane.file_layout.needs_switch(browser, ui));
         self.switch_file_layout(active, other);
-        if self.file_layout.enabled || self.other_pane.file_layout.enabled {
+        if self.file_layout.enabled
+            || self.other_pane.file_layout.enabled
+            || self.session.ui.interface_text_percent != 100
+        {
             self.apply_content_font();
         }
     }
 
-    fn switch_file_layout(&mut self, active: bool, other: bool) {
+    pub(super) fn switch_file_layout(&mut self, active: bool, other: bool) {
         if !active && !other {
             return;
         }
@@ -403,12 +409,16 @@ fn set_font(list: HWND, font: HFONT) {
     }
 }
 
-fn height(mode: u32, spacing: Spacing, dpi: u32) -> Option<i32> {
+fn height(mode: u32, spacing: Spacing, dpi: u32, custom_text: bool) -> Option<i32> {
     if !matches!(mode, LV_VIEW_DETAILS | LV_VIEW_SMALLICON | LV_VIEW_LIST) {
         return None;
     }
     let dip = match spacing {
-        Spacing::System => return None,
+        // At 100% Windows draws its own DirectUI rows. A larger label needs
+        // SysListView32, whose default row is only as tall as its glyphs.
+        Spacing::System if !custom_text => return None,
+        Spacing::System if mode != LV_VIEW_DETAILS => 32,
+        Spacing::System => 28,
         Spacing::Compact => 22,
         Spacing::Normal => 28,
         Spacing::Relaxed => 36,
@@ -439,7 +449,12 @@ pub(super) fn apply(
         return;
     };
     let mode = unsafe { SendMessageW(list, LVM_GETVIEW, None, None) }.0 as u32;
-    let target = height(mode, spacing, dpi).filter(|_| policy.enabled);
+    let spacing = if policy.enabled {
+        spacing
+    } else {
+        Spacing::System
+    };
+    let target = height(mode, spacing, dpi, custom);
     let mut data = 0;
     if unsafe { GetWindowSubclass(parent, Some(notify), ID, Some(&mut data)) }.as_bool() {
         let existing = unsafe { &*(data as *const RowFont) };
@@ -470,10 +485,8 @@ pub(super) fn apply(
     }
     let Some(height) = target else {
         apply_view_font(view, font, custom);
-        list_spacing::sync(list, custom.then_some(dpi));
         return;
     };
-    list_spacing::sync(list, None);
     let mut desc = LOGFONTW::default();
     unsafe {
         if GetObjectW(
@@ -531,14 +544,25 @@ mod tests {
             assert!(row_view(mode));
         }
         for mode in [LV_VIEW_ICON, LV_VIEW_TILE] {
-            assert_eq!(height(mode, Spacing::Relaxed, 96), None);
+            assert_eq!(height(mode, Spacing::Relaxed, 96, false), None);
+            assert_eq!(height(mode, Spacing::System, 144, true), None);
         }
         for mode in [LV_VIEW_LIST, LV_VIEW_SMALLICON, LV_VIEW_DETAILS] {
-            assert_eq!(height(mode, Spacing::System, 96), None);
+            assert_eq!(height(mode, Spacing::System, 96, false), None);
             for dpi in [96, 120, 144, 192, 240] {
                 let sizes = [Spacing::Compact, Spacing::Normal, Spacing::Relaxed]
-                    .map(|s| height(mode, s, dpi).unwrap());
+                    .map(|s| height(mode, s, dpi, false).unwrap());
                 assert!(sizes[0] < sizes[1] && sizes[1] < sizes[2]);
+                let mut previous = 0;
+                for percent in [115, 130, 150] {
+                    ui.interface_text_percent = percent;
+                    let scaled = ui.interface_dpi(dpi);
+                    let system = height(mode, Spacing::System, scaled, true).unwrap();
+                    assert!(system > previous);
+                    assert!(system >= height(mode, Spacing::Normal, scaled, true).unwrap());
+                    assert!(system > height(mode, Spacing::Compact, scaled, true).unwrap());
+                    previous = system;
+                }
             }
         }
     }

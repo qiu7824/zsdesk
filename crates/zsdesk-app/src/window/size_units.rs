@@ -35,7 +35,11 @@ pub(super) fn menu(unit: Unit) -> menus::MenuItemSpec {
 }
 
 pub(super) fn needs_list(ui: &ExplorerUi) -> bool {
-    ui.interface_text_percent != 100 || ui.file_size_unit != Unit::System || ui.folder_color_marks || ui.thumbnail_folder_sizes
+    ui.interface_text_percent != 100 || needs_list_at_default_size(ui)
+}
+
+pub(super) fn needs_list_at_default_size(ui: &ExplorerUi) -> bool {
+    ui.file_size_unit != Unit::System || ui.folder_color_marks || ui.thumbnail_folder_sizes
 }
 
 impl WindowState {

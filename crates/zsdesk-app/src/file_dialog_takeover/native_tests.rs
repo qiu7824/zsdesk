@@ -142,6 +142,89 @@ fn settled_capabilities(window: HWND, part: &Parts, kind: SelectionKind, automat
     }
 }
 
+fn original_save(directory:PathBuf,ready:mpsc::Sender<isize>)->Result<Option<(PathBuf,u32)>> {
+    let hook=unsafe{SetWindowsHookExW(WH_CBT,Some(offscreen),None,GetCurrentThreadId())}?;
+    struct Hook(HHOOK);
+    impl Drop for Hook{fn drop(&mut self){let _=unsafe{UnhookWindowsHookEx(self.0)};}}
+    let _hook=Hook(hook);
+    unsafe{OleInitialize(None)}?;
+    struct Apartment;
+    impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}
+    let _apartment=Apartment;
+    let dialog:IFileSaveDialog=unsafe{CoCreateInstance(&FileSaveDialog,None,CLSCTX_INPROC_SERVER)}?;
+    let folder:IShellItem=unsafe{SHCreateItemFromParsingName(PCWSTR(wide(&directory.to_string_lossy()).as_ptr()),None)}?;
+    let sink:IFileDialogEvents=Events{ready,sent:Cell::new(false)}.into();
+    let cookie=unsafe{dialog.Advise(&sink)}?;
+    unsafe{
+        dialog.SetOptions(FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_OVERWRITEPROMPT|FOS_DONTADDTORECENT)?;
+        dialog.SetFolder(&folder)?;
+        dialog.SetFileTypes(&[
+            Common::COMDLG_FILTERSPEC{pszName:w!("Text"),pszSpec:w!("*.txt")},
+            Common::COMDLG_FILTERSPEC{pszName:w!("CSV"),pszSpec:w!("*.csv")}])?;
+        dialog.SetDefaultExtension(w!("txt"))?;
+        dialog.SetFileName(w!("原 文件.txt"))?;
+    }
+    let shown=unsafe{dialog.Show(None)};
+    unsafe{dialog.Unadvise(cookie)}?;
+    if let Err(error)=shown{
+        ensure!(error.code().0 as u32==0x800704c7,"Save dialog failed: {error}");
+        return Ok(None);
+    }
+    let item=unsafe{dialog.GetResult()}?;
+    let raw=unsafe{item.GetDisplayName(SIGDN_FILESYSPATH)}?;
+    let path=unsafe{raw.to_string()};
+    unsafe{CoTaskMemFree(Some(raw.0.cast()))};
+    Ok(Some((PathBuf::from(path?),unsafe{dialog.GetFileTypeIndex()}?)))
+}
+
+#[test]
+#[ignore="Owned offscreen IFileSaveDialog with default extension and caller-owned confirmation"]
+fn native_save_as_preserves_name_extension_filter_and_cancellation()->Result<()>{
+    unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;
+    struct Apartment;
+    impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}
+    let _apartment=Apartment;
+    let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?)
+        .join(format!("native-save-{}",std::process::id()));
+    ensure!(root.is_absolute());
+    let to=root.join("目录 乙");
+    fs::create_dir_all(&to)?;
+    let automation=dialog_automation()?;
+    for (leaf,filter) in [("新 文件",0),("数据 汇总.csv",1),("",0)] {
+        let (tx,rx)=mpsc::channel();
+        let (done,reply)=mpsc::channel();
+        let folder=root.clone();
+        let source=thread::spawn(move||{let _=done.send(original_save(folder,tx));});
+        let window=HWND(rx.recv_timeout(Duration::from_secs(10)).context("Save As not ready")?as*mut _);
+        struct Cancel(HWND);
+        impl Drop for Cancel{fn drop(&mut self){if unsafe{IsWindow(Some(self.0))}.as_bool(){let _=native_choice(self.0,2);}}}
+        let _cancel=Cancel(window);
+        let deadline=Instant::now()+Duration::from_secs(4);
+        let part=loop{
+            let part=parts(window);
+            if dialog_kind(window,&part,Some(&automation))==Some(SelectionKind::Save)
+                && text(part.name).as_deref()==Some("原 文件.txt") {break part;}
+            ensure!(Instant::now()<deadline,"Save As not recognized, name={:?}, primary={:?}",
+                text(part.name),unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text));
+            thread::sleep(Duration::from_millis(40));
+        };
+        let result=settled_capabilities(window,&part,SelectionKind::Save,&automation);
+        ensure!(result==Ok(false),"ordinary save was rejected: {result:?}");
+        let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("save button")?;
+        let mut session=Session{excel:false,source:guard::Identity::capture(window).context("identity")?,
+            name:part.name,types:part.types,kind:SelectionKind::Save,multiple:false,accept,
+            token:19,picker:None,guard:None,early:None,worker:None,fallback:false};
+        let path=to.join(leaf);
+        let expected=if leaf.is_empty(){None}else if filter==0{Some((path.with_extension("txt"),1))}else{Some((path.clone(),2))};
+        session.finish(if leaf.is_empty(){Outcome::Cancelled}else{Outcome::Selected{paths:vec![path],filter}})?;
+        let result=reply.recv_timeout(Duration::from_secs(8)).context("Save As did not return")??;
+        source.join().map_err(|_|anyhow::anyhow!("Save As fixture failed"))?;
+        ensure!(result==expected,"Save As received {result:?}, expected {expected:?}");
+        if let Some((target,_))=result {ensure!(!target.exists(),"picker wrote a file");}
+    }
+    Ok(())
+}
+
 fn exercise(root:&Path)->Result<serde_json::Value>{
     unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}let _apartment=Apartment;
     let automation=dialog_automation()?;
