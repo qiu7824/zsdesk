@@ -2,6 +2,44 @@
 //! lives in the sibling ZSDesk.exe. The process never resolves a target via PATH.
 #![windows_subsystem = "windows"]
 #![cfg_attr(not(test), no_main)]
+#![cfg_attr(
+    all(
+        not(test),
+        target_arch = "x86_64",
+        target_env = "msvc",
+        panic = "abort"
+    ),
+    no_std
+)]
+
+// The packaged shortcut uses only Win32 calls and stack buffers. Keep the
+// regular CRT entry point for test builds and the normal unwind profile.
+#[cfg(all(
+    not(test),
+    target_arch = "x86_64",
+    target_env = "msvc",
+    panic = "abort"
+))]
+mod compact {
+    use windows_sys::Win32::System::Threading::ExitProcess;
+
+    // LLVM can lower buffer initialization to memset. Link the static MSVC
+    // implementation without requiring a redistributable DLL on the target.
+    #[link(name = "libvcruntime", kind = "static", modifiers = "-bundle")]
+    extern "C" {}
+
+    #[export_name = "mainCRTStartup"]
+    pub extern "system" fn start() -> ! {
+        let status = super::main(0, core::ptr::null_mut());
+        unsafe { ExitProcess(status as u32) }
+    }
+
+    #[panic_handler]
+    fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+        super::report_error();
+        unsafe { ExitProcess(1) }
+    }
+}
 
 const LIMIT: usize = 32768;
 fn prepare(module: &mut [u16], n: usize, folder: Option<&[u16]>, cmd: &mut [u16]) -> Option<()> {
@@ -58,7 +96,7 @@ fn launch() -> bool {
     let mut cmd = [0u16; LIMIT];
     unsafe {
         let n =
-            GetModuleFileNameW(std::ptr::null_mut(), module.as_mut_ptr(), LIMIT as u32) as usize;
+            GetModuleFileNameW(core::ptr::null_mut(), module.as_mut_ptr(), LIMIT as u32) as usize;
         if n == 0 || n >= LIMIT {
             return false;
         }
@@ -73,7 +111,7 @@ fn launch() -> bool {
             while len < LIMIT && *s.add(len) != 0 {
                 len += 1;
             }
-            Some(std::slice::from_raw_parts(s, len))
+            Some(core::slice::from_raw_parts(s, len))
         } else {
             None
         };
@@ -82,18 +120,18 @@ fn launch() -> bool {
         if !ok {
             return false;
         }
-        let mut startup: STARTUPINFOW = std::mem::zeroed();
-        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        let mut child: PROCESS_INFORMATION = std::mem::zeroed();
+        let mut startup: STARTUPINFOW = core::mem::zeroed();
+        startup.cb = core::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut child: PROCESS_INFORMATION = core::mem::zeroed();
         if CreateProcessW(
             module.as_ptr(),
             cmd.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
             0,
             0,
-            std::ptr::null(),
-            std::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
             &startup,
             &mut child,
         ) == 0
@@ -109,22 +147,27 @@ fn launch() -> bool {
 #[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn main(_argc: i32, _argv: *mut *mut u8) -> i32 {
+    if launch() {
+        return 0;
+    }
+    report_error();
+    1
+}
+
+#[cfg(not(test))]
+fn report_error() {
     use windows_sys::{
         w,
         Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK},
     };
-    if launch() {
-        return 0;
-    }
     unsafe {
         MessageBoxW(
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             w!("请完整解压便携包，将“空间清理.exe”和 ZSDesk.exe 放在同一目录。"),
             w!("ZSDesk"),
             MB_OK | MB_ICONERROR,
         );
     }
-    1
 }
 
 #[test]

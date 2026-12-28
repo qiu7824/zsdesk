@@ -7,6 +7,9 @@ use windows::Win32::{Foundation::{CloseHandle,HANDLE,WAIT_OBJECT_0,WAIT_ABANDONE
     System::Threading::{CreateMutexW,ReleaseMutex,WaitForSingleObject}};
 
 const MAX_LOG_BYTES:u64=256*1024;
+// Keep a burst of events and the two-second search report refresh on one
+// writer, but release its thread, OS handle and queue when the app is idle.
+const WRITER_IDLE:Duration=Duration::from_secs(5);
 const CLASS:PCWSTR=windows::core::w!("ZSDesk.Diagnostics.Window");
 const TEXT_ID:usize=7100;
 const REFRESH_ID:usize=7101;
@@ -77,15 +80,36 @@ fn write_result(result:std::io::Result<()>) {
         Err(error)=>{state.io_failures=state.io_failures.saturating_add(1);state.last_io_error=Some(error.to_string());},
     }
 }
+impl Logger {
+    // All producers enqueue while holding the logger lock. A timeout alone
+    // cannot retire the writer: a producer may have sent since recv_timeout
+    // returned. Check the queue again under that same lock, then either
+    // process the message or detach this writer before accepting new work.
+    fn after_idle(&mut self,receiver:&mpsc::Receiver<LogMessage>)->Option<LogMessage> {
+        if let Ok(message)=receiver.try_recv(){return Some(message);}
+        self.sender=None;
+        self.thread=None;
+        None
+    }
+}
+fn next_message(receiver:&mpsc::Receiver<LogMessage>)->Option<LogMessage> {
+    match receiver.recv_timeout(WRITER_IDLE) {
+        Ok(message)=>Some(message),
+        Err(mpsc::RecvTimeoutError::Disconnected)=>None,
+        Err(mpsc::RecvTimeoutError::Timeout)=>logger().lock().unwrap_or_else(|e|e.into_inner()).after_idle(receiver),
+    }
+}
 pub(crate) fn initialize() {
-    let Some(mut state)=try_logger()else{return;};
+    if let Some(mut state)=try_logger(){start_writer(&mut state);}
+}
+fn start_writer(state:&mut Logger) {
     if state.thread.as_ref().is_some_and(|thread|!thread.is_finished()){return;}
     if state.retry_after.is_some_and(|deadline|Instant::now()<deadline){return;}
     state.sender=None;
     if let Some(thread)=state.thread.take(){let _=thread.join();}
     let (sender,receiver)=mpsc::sync_channel::<LogMessage>(128);let root=directory();
     match std::thread::Builder::new().name("zsdesk-diagnostics".into()).spawn(move||{
-        while let Ok(message)=receiver.recv(){match message{
+        while let Some(message)=next_message(&receiver){match message{
             LogMessage::Entry(line)=>write_result(append(&root,&line)),
             LogMessage::Flush(done)=>{let _=done.try_send(());},
             LogMessage::Snapshot{window,token,sequence,kind,result}=>{
@@ -102,25 +126,32 @@ pub(crate) fn initialize() {
         Err(error)=>{state.initialization_error=Some(error.to_string());state.retry_after=Some(Instant::now()+Duration::from_secs(2));},
     }
 }
-fn sender()->Option<mpsc::SyncSender<LogMessage>> {
-    initialize();try_logger().and_then(|state|state.sender.clone())
+fn enqueue(message:LogMessage)->bool {
+    let state=if matches!(&message,LogMessage::Flush(_)) {
+        // Shutdown may race the last update of the write counters. Take the
+        // lock only for enqueueing, and never restart a fully drained writer.
+        logger().lock().unwrap_or_else(|error|error.into_inner())
+    } else {
+        let Some(mut state)=try_logger()else{return false;};
+        start_writer(&mut state);
+        state
+    };
+    state.sender.as_ref().is_some_and(|sender|sender.try_send(message).is_ok())
 }
 /// Never enumerates files, acquires the file mutex or waits for another thread.
 pub(crate) fn record(component:&str,phase:&str,code:Option<i32>) {
-    let Some(sender)=sender()else{DROPPED.fetch_add(1,Ordering::Relaxed);return;};
     let millis=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
     let dropped=DROPPED.swap(0,Ordering::Relaxed);
     let value=serde_json::json!({"time_unix_ms":millis,"pid":std::process::id(),
         "version":env!("CARGO_PKG_VERSION"),"component":component.chars().take(64).collect::<String>(),
         "phase":phase.chars().take(512).collect::<String>(),"hresult":code.map(|v|format!("0x{:08X}",v as u32)),
         "dropped_events":dropped});
-    if sender.try_send(LogMessage::Entry(value.to_string())).is_err(){DROPPED.fetch_add(dropped.saturating_add(1),Ordering::Relaxed);}
+    if !enqueue(LogMessage::Entry(value.to_string())){DROPPED.fetch_add(dropped.saturating_add(1),Ordering::Relaxed);}
 }
 /// Call only after all visible components have finished, not from WM_CLOSE.
 pub(crate) fn flush_at_shutdown() {
-    let Some(sender)=try_logger().and_then(|state|state.sender.clone())else{return;};
     let (done,ready)=mpsc::sync_channel(1);
-    if sender.try_send(LogMessage::Flush(done)).is_ok(){let _=ready.recv_timeout(Duration::from_millis(300));}
+    if enqueue(LogMessage::Flush(done)){let _=ready.recv_timeout(Duration::from_millis(300));}
 }
 fn status_text()->String {
     let Some(state)=try_logger()else{return zsdesk_core::i18n::text("诊断状态正在更新").into();};
@@ -157,7 +188,7 @@ fn request_report(hwnd:HWND,pointer:*mut DiagnosticWindow) {
     let(token,mailbox,kind)=unsafe{((*pointer).token,(*pointer).mailbox.clone(),(*pointer).kind.clone())};
     let sequence=mailbox.latest.fetch_add(1,Ordering::AcqRel).wrapping_add(1);
     mailbox.pending.store(true,Ordering::Release);
-    let queued=sender().is_some_and(|sender|sender.try_send(LogMessage::Snapshot{window:hwnd.0 as isize,token,sequence,kind,result:Arc::downgrade(&mailbox)}).is_ok());
+    let queued=enqueue(LogMessage::Snapshot{window:hwnd.0 as isize,token,sequence,kind,result:Arc::downgrade(&mailbox)});
     if !queued {
         mailbox.pending.store(false,Ordering::Release);
         *mailbox.reply.lock().unwrap_or_else(|error|error.into_inner())=Some((sequence,zsdesk_core::tr_format!("诊断报告暂不可用，请稍后刷新。\r\n\r\n{}", status_text())));
@@ -303,6 +334,50 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostics_timeout_drains_late_entry_and_flush_before_retiring() {
+        let (sender,receiver)=mpsc::sync_channel(2);
+        let mut state=Logger{sender:Some(sender),..Logger::default()};
+        assert!(matches!(receiver.recv_timeout(Duration::ZERO),Err(mpsc::RecvTimeoutError::Timeout)));
+        // Both sends win the lock between the timeout and the idle check.
+        let (done,ready)=mpsc::sync_channel(1);
+        let tx=state.sender.as_ref().unwrap();
+        assert!(tx.try_send(LogMessage::Entry("late".into())).is_ok());
+        assert!(tx.try_send(LogMessage::Flush(done)).is_ok());
+        assert!(matches!(state.after_idle(&receiver),Some(LogMessage::Entry(text)) if text=="late"));
+        assert!(state.sender.is_some());
+        let Some(LogMessage::Flush(done))=state.after_idle(&receiver)else{panic!("flush was lost")};
+        done.try_send(()).unwrap();
+        assert_eq!(ready.try_recv(),Ok(()));
+        assert!(state.after_idle(&receiver).is_none());
+        assert!(state.sender.is_none() && state.thread.is_none());
+        assert!(matches!(receiver.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
+    }
+    #[test]
+    #[ignore="Run alone with a private ZSDESK_DIAGNOSTICS_ROOT"]
+    fn native_diagnostics_writer_restarts_after_idle()->anyhow::Result<()> {
+        use anyhow::{Context,ensure};
+        let root=PathBuf::from(std::env::var_os("ZSDESK_DIAGNOSTICS_ROOT").context("isolated diagnostics")?);
+        ensure!(root.is_absolute());
+        let tag=format!("writer-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
+        let write=|round:usize|->anyhow::Result<()> {
+            record(&tag,&format!("round-{round}"),None);
+            flush_at_shutdown();
+            let records=fs::read_to_string(root.join("events.current.jsonl"))?;
+            ensure!(records.lines().filter(|line|line.contains(&tag)).count()==round);
+            Ok(())
+        };
+        write(1)?;
+        let deadline=Instant::now()+WRITER_IDLE+Duration::from_secs(4);
+        while logger().lock().unwrap().thread.is_some(){
+            ensure!(Instant::now()<deadline,"idle writer was not retired");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        flush_at_shutdown();
+        ensure!(logger().lock().unwrap().sender.is_none(),"flush revived an idle writer");
+        write(2)?;
+        Ok(())
+    }
     #[test]
     fn diagnostics_rotation_keeps_two_bounded_generations()->std::io::Result<()> {
         let root=std::env::temp_dir().join(format!("zsdesk-logs-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));

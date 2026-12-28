@@ -85,8 +85,16 @@ impl Gather{
 }
 // Kernel change handles are thread independent. Creation may contact a remote
 // filesystem, so it runs on the calculation worker; UI polling never waits.
-struct FilesystemWatch(usize);
+pub(super) struct FilesystemWatch(usize);
 impl FilesystemWatch{
+    /// A verified local, non-reparse directory. No enumeration or subtree
+    /// monitoring. Only child directory names can affect an open tab.
+    pub(super) fn directory_names(parent:&Path)->Option<Self>{
+        use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW,FILE_NOTIFY_CHANGE_DIR_NAME};
+        let name:Vec<u16>=parent.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle=unsafe{FindFirstChangeNotificationW(windows::core::PCWSTR(name.as_ptr()),false,FILE_NOTIFY_CHANGE_DIR_NAME)}.ok()?;
+        Some(Self(handle.0 as usize))
+    }
     fn new(directory:&Path)->anyhow::Result<Self>{
         use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW,FILE_NOTIFY_CHANGE_FILE_NAME,
             FILE_NOTIFY_CHANGE_DIR_NAME,FILE_NOTIFY_CHANGE_SIZE,FILE_NOTIFY_CHANGE_LAST_WRITE,FILE_NOTIFY_CHANGE_ATTRIBUTES};
@@ -95,7 +103,7 @@ impl FilesystemWatch{
             FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_SIZE|FILE_NOTIFY_CHANGE_LAST_WRITE|FILE_NOTIFY_CHANGE_ATTRIBUTES)}?;
         Ok(Self(handle.0 as usize))
     }
-    fn changed(&self)->windows::core::Result<bool>{
+    pub(super) fn changed(&self)->windows::core::Result<bool>{
         use windows::Win32::{Foundation::{HANDLE,WAIT_OBJECT_0,WAIT_TIMEOUT},System::Threading::WaitForSingleObject,
             Storage::FileSystem::FindNextChangeNotification};
         let handle=HANDLE(self.0 as*mut _);

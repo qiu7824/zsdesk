@@ -3,7 +3,9 @@
 use super::*;
 use std::path::{Component, Path, Prefix};
 use windows::Win32::{
-    Graphics::Gdi::{GetObjectW, SelectObject, LOGFONTW},
+    Graphics::Gdi::{
+        GetDC, GetObjectW, GetTextMetricsW, ReleaseDC, SelectObject, LOGFONTW, TEXTMETRICW,
+    },
     UI::Shell::GetWindowSubclass,
 };
 use zsdesk_core::model::explorer::{ExplorerUi, FileListSpacing as Spacing};
@@ -31,7 +33,7 @@ fn row_view(mode: i32) -> bool {
     matches!(mode, 2..=4) // FVM_SMALLICON, FVM_LIST, FVM_DETAILS
 }
 
-fn ordinary_folder(path: &Path) -> bool {
+pub(super) fn ordinary_folder(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::*;
     let Some(Component::Prefix(prefix)) = path.components().next() else {
@@ -409,6 +411,77 @@ fn set_font(list: HWND, font: HFONT) {
     }
 }
 
+pub(super) fn refresh_view_icons(view: HWND) {
+    if view.is_invalid() {
+        return;
+    }
+    if let Some(list) = size_units::find_list(view) {
+        let mode = unsafe { SendMessageW(list, LVM_GETVIEW, None, None) }.0 as u32;
+        refresh_stale_icon_metrics(list, mode);
+    }
+}
+
+// Some versions of ComCtl32 retain the height of a former state image
+// after it is detached. Details and Small Icons then reuse that height for
+// the small icon, even though the actual Shell image is still square.
+// A tall LVIR_ICON rect alone is normal; never use it as a bitmap size.
+fn refresh_stale_icon_metrics(list: HWND, mode: u32) {
+    if !matches!(mode, LV_VIEW_DETAILS | LV_VIEW_SMALLICON) {
+        return;
+    }
+    unsafe {
+        let query = |msg, arg| SendMessageW(list, msg, Some(WPARAM(arg)), None).0;
+        if GetWindowLongW(list, GWL_STYLE) as u32 & LVS_OWNERDRAWFIXED != 0
+            || query(LVM_GETIMAGELIST, LVSIL_STATE as usize) != 0
+            || query(LVM_GETEXTENDEDLISTVIEWSTYLE, 0) as u32 & LVS_EX_CHECKBOXES != 0
+        {
+            return;
+        }
+        let images = HIMAGELIST(query(LVM_GETIMAGELIST, LVSIL_SMALL as usize));
+        let (mut width, mut height) = (0, 0);
+        if images.0 == 0
+            || !ImageList_GetIconSize(images, Some(&mut width), Some(&mut height)).as_bool()
+            || width <= 0
+            || width != height
+        {
+            return;
+        }
+        let row = ((query(LVM_GETITEMSPACING, 1) as u32) >> 16) as i32;
+        let padding = scale(4, GetDpiForWindow(list).max(96));
+        if row == 0xffff || row <= height + padding {
+            return;
+        }
+        // Exclude intentional spacing and accessibility font sizes. Measure
+        // only when applying layout, never in a per-item draw callback.
+        let font = HFONT(query(WM_GETFONT, 0) as *mut _);
+        let dc = GetDC(Some(list));
+        if dc.is_invalid() {
+            return;
+        }
+        let previous = (!font.is_invalid()).then(|| SelectObject(dc, font.into()));
+        let mut metrics = TEXTMETRICW::default();
+        let measured = GetTextMetricsW(dc, &mut metrics).as_bool();
+        if let Some(old) = previous {
+            SelectObject(dc, old);
+        }
+        let _ = ReleaseDC(Some(list), dc);
+        if !measured
+            || row <= metrics.tmHeight + padding
+            || query(LVM_GETIMAGELIST, LVSIL_SMALL as usize) != images.0
+        {
+            return;
+        }
+        // Re-read dimensions from the very same list. Do not replace,
+        // resize, draw over, or release any of the Shell's images.
+        SendMessageW(
+            list,
+            LVM_SETIMAGELIST,
+            Some(WPARAM(LVSIL_SMALL as usize)),
+            Some(LPARAM(images.0)),
+        );
+    }
+}
+
 fn height(mode: u32, spacing: Spacing, dpi: u32, custom_text: bool) -> Option<i32> {
     if !matches!(mode, LV_VIEW_DETAILS | LV_VIEW_SMALLICON | LV_VIEW_LIST) {
         return None;
@@ -449,6 +522,7 @@ pub(super) fn apply(
         return;
     };
     let mode = unsafe { SendMessageW(list, LVM_GETVIEW, None, None) }.0 as u32;
+    refresh_stale_icon_metrics(list, mode);
     let spacing = if policy.enabled {
         spacing
     } else {

@@ -53,6 +53,16 @@ fn restored_time(date: zip::DateTime) -> Option<std::time::SystemTime> {
 }
 
 fn publish(source: &Path, parent: &Path, stem: &OsStr, suffix: &str) -> Result<PathBuf> {
+    publish_if(source, parent, stem, suffix, || true)?.context("未能发布解压结果")
+}
+
+fn publish_if(
+    source: &Path,
+    parent: &Path,
+    stem: &OsStr,
+    suffix: &str,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<Option<PathBuf>> {
     let wide = |path: &Path| {
         path.as_os_str()
             .encode_wide()
@@ -60,7 +70,7 @@ fn publish(source: &Path, parent: &Path, stem: &OsStr, suffix: &str) -> Result<P
             .collect::<Vec<_>>()
     };
     let from = wide(source);
-    for index in 1u32.. {
+    for index in 1..=u32::MAX {
         let mut name = stem.to_os_string();
         if index > 1 {
             name.push(format!(" ({index})"));
@@ -68,8 +78,11 @@ fn publish(source: &Path, parent: &Path, stem: &OsStr, suffix: &str) -> Result<P
         name.push(suffix);
         let target = parent.join(name);
         let to = wide(&target);
+        if !keep_going() {
+            return Ok(None);
+        }
         match unsafe { MoveFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr())) } {
-            Ok(()) => return Ok(target),
+            Ok(()) => return Ok(Some(target)),
             Err(error) if matches!(error.code().0 as u32, 0x80070050 | 0x800700B7) => continue,
             Err(error) => {
                 return Err(error).with_context(|| format!("无法保存 {}", target.display()))
@@ -79,71 +92,8 @@ fn publish(source: &Path, parent: &Path, stem: &OsStr, suffix: &str) -> Result<P
     bail!("找不到可用的输出文件名")
 }
 
-pub fn compress_zip(paths: &[PathBuf]) -> Result<PathBuf> {
-    let first = paths.first().context("请选择要压缩的文件或文件夹")?;
-    let parent = first.parent().context("无法在此处生成 ZIP")?;
-    ensure!(
-        paths.iter().all(|p| p.parent() == Some(parent)),
-        "所选项目需要位于同一文件夹"
-    );
-    let stem = if paths.len() == 1 {
-        if first.is_dir() {
-            first.file_name()
-        } else {
-            first.file_stem()
-        }
-    } else {
-        parent.file_name()
-    }
-    .unwrap_or(OsStr::new("Archive"));
-    let stage = tempfile::Builder::new()
-        .prefix(".zsdesk-zip-")
-        .tempdir_in(parent)?;
-    let output = stage.path().join("archive.zip");
-    let mut writer = ZipWriter::new(BufWriter::new(File::create_new(&output)?));
-    let mut pending: Vec<_> = paths.iter().rev().cloned().collect();
-    while let Some(path) = pending.pop() {
-        let result = (|| -> Result<()> {
-            let metadata = fs::symlink_metadata(&path)?;
-            ensure!(
-                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-                "不支持将重解析点作为普通文件压缩"
-            );
-            let name = path
-                .strip_prefix(parent)?
-                .to_str()
-                .context("ZIP 文件名无法表示为 Unicode")?
-                .replace('\\', "/");
-            let mut options =
-                SimpleFileOptions::default().large_file(metadata.len() >= u32::MAX as u64);
-            if let Some(date) = timestamp(&metadata) {
-                options = options.last_modified_time(date);
-            }
-            if metadata.is_dir() {
-                writer.add_directory(name, options)?;
-                for entry in fs::read_dir(&path)? {
-                    pending.push(entry?.path());
-                }
-            } else {
-                ensure!(metadata.is_file(), "不支持此文件类型");
-                let mut file = File::options().read(true).share_mode(1).open(&path)?;
-                let expected = file.metadata()?.len();
-                writer.start_file(name, options.large_file(expected >= u32::MAX as u64))?;
-                ensure!(
-                    io::copy(&mut file, &mut writer)? == expected,
-                    "压缩期间文件大小改变"
-                );
-            }
-            Ok(())
-        })();
-        result.with_context(|| format!("压缩失败：{}", path.display()))?;
-    }
-    let mut finished = writer.finish()?;
-    finished.flush()?;
-    finished.get_ref().sync_all()?;
-    drop(finished);
-    publish(&output, parent, stem, ".zip")
-}
+mod create;
+pub use create::{compress_zip, compress_zip_with_progress, ZipPhase, ZipProgress};
 
 // Each member is created under a fresh directory. Names that Windows would reinterpret
 // (device names, alternate streams, absolute paths, trailing dots/spaces) are rejected.

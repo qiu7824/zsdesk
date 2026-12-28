@@ -134,6 +134,70 @@ fn check_rows(list: HWND) -> Result<i32> {
     Ok(b.bottom - b.top)
 }
 
+fn check_document_icons(runner: &Runner, root: &Path) -> Result<serde_json::Value> {
+    runner
+        .slot
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .browser
+        .as_ref()
+        .unwrap()
+        .set_checkboxes(false)?;
+    let folder = root.join("文档");
+    fs::create_dir_all(&folder)?;
+    for name in ["01 报告.docx", "02 清单.xlsx", "03 说明.pdf", "04 目录.txt"] {
+        fs::write(folder.join(name), b"")?;
+    }
+    go(runner, &folder)?;
+    settle(runner)?;
+    let mut rows = Vec::new();
+    // Use actual Shell icons as well as the deterministic pixel fixtures.
+    // Switch back to a normal label after testing a much taller row.
+    for (text, spacing) in [(130, "system"), (100, "relaxed"), (100, "compact")] {
+        choose(runner, &format!("file-spacing-{spacing}"))?;
+        choose(runner, &format!("interface-text-{text}"))?;
+        for (kind, caption) in [(4, "details"), (2, "small")] {
+            mode(runner, kind, 16)?;
+            let list = size_units::find_list(view(runner)?).context("file list")?;
+            let images = HIMAGELIST(
+                unsafe {
+                    SendMessageW(
+                        list,
+                        LVM_GETIMAGELIST,
+                        Some(WPARAM(LVSIL_SMALL as usize)),
+                        None,
+                    )
+                }
+                .0,
+            );
+            let (mut width, mut height) = (0, 0);
+            ensure!(
+                images.0 != 0
+                    && unsafe {
+                        ImageList_GetIconSize(images, Some(&mut width), Some(&mut height))
+                    }
+                    .as_bool()
+            );
+            ensure!(
+                width == height && width > 0,
+                "invalid Shell image list: {width}x{height}"
+            );
+            let area = item(list, 0, LVIR_BOUNDS)?;
+            ensure!(
+                area.bottom - area.top >= height,
+                "icon is clipped by the row"
+            );
+            capture(runner, root, &format!("{caption}-{text}-{spacing}"))?;
+            rows.push((kind, text, spacing, width, height, area.bottom - area.top));
+        }
+    }
+    choose(runner, "file-spacing-system")?;
+    mode(runner, 4, 16)?;
+    capture(runner, root, "details-restored")?;
+    Ok(serde_json::json!({"views":rows,"restored":true}))
+}
+
 #[test]
 #[ignore = "Unswitched desktop with generated local folders"]
 fn native_file_list_spacing() -> Result<()> {
@@ -413,8 +477,9 @@ fn native_file_list_spacing() -> Result<()> {
             "scaled list persisted"
         );
         ensure!(runner.slot.borrow().as_ref().unwrap().layout.browser == initial);
+        let documents = check_document_icons(&runner, root)?;
         Ok(
-            serde_json::json!({"heights":rows,"dpi":dpi,"details":[compact,row],"enlarged":enlarged,"system_rows":system_rows,"dual_pane":true,"content_native":true,"restored":true}),
+            serde_json::json!({"heights":rows,"dpi":dpi,"details":[compact,row],"enlarged":enlarged,"system_rows":system_rows,"dual_pane":true,"content_native":true,"restored":true,"documents":documents}),
         )
     })
 }

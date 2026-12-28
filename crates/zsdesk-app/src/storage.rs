@@ -16,6 +16,48 @@ pub(crate) mod closed_tabs;
 // transactions, not only the final rename, and never share a temporary file.
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 static SAVE_SERIAL: AtomicU64 = AtomicU64::new(1);
+static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Keep only the switches used by resident integrations. Never cache a
+/// window's tabs, history, Shell item IDs or custom menu definitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BackgroundOptions {
+    pub open: bool,
+    pub save: bool,
+    pub permanent: bool,
+    pub temporary: bool,
+}
+
+pub(crate) fn background_options(path: &Path) -> BackgroundOptions {
+    use std::time::SystemTime;
+    type Stamp = (SystemTime, u64, u64);
+    static LAST: Mutex<Option<(PathBuf, Stamp, BackgroundOptions)>> = Mutex::new(None);
+    if crate::edition::desktop_only() { return BackgroundOptions::default(); }
+    let generation=SESSION_GENERATION.load(Ordering::Acquire);
+    let stamp=match fs::metadata(path) {
+        Ok(meta)=>meta.modified().ok().map(|time|(time,meta.len(),generation)),
+        Err(error) if error.kind()==io::ErrorKind::NotFound=>{
+            let ui=default_session().ui;
+            return BackgroundOptions{open:ui.file_dialog_takeover,save:ui.save_dialog_takeover,..Default::default()};
+        }
+        Err(_)=>return BackgroundOptions::default(),
+    };
+    if let Some(stamp)=stamp {
+        if let Ok(last)=LAST.try_lock() {
+            if let Some((key,saved,options))=last.as_ref() {
+                if key==path && *saved==stamp {return *options;}
+            }
+        }
+    }
+    // No lock during I/O. Invalid profiles must not enable any interception.
+    let Ok(ui)=load_ui(path) else {return BackgroundOptions::default();};
+    let options=BackgroundOptions{open:ui.file_dialog_takeover,save:ui.save_dialog_takeover,
+        permanent:ui.forward_unhandled_windows,temporary:ui.forward_while_running};
+    if let (Some(stamp),Ok(mut last))=(stamp,LAST.try_lock()){
+        *last=Some((path.to_owned(),stamp,options));
+    }
+    options
+}
 
 fn profile_home()->PathBuf{
     dirs::config_dir().unwrap_or_else(||PathBuf::from(".")).join(crate::edition::profile_name())
@@ -65,6 +107,50 @@ pub fn load(path: &Path) -> Result<ExplorerSession> {
     let text =
         fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     serde_json::from_str(&text).context("invalid explorer session")
+}
+
+/// Background settings and activation do not need to reconstruct other
+/// windows' potentially large selection PIDLs, histories and bookmarks.
+pub(crate) fn load_ui(path:&Path)->Result<zsdesk_core::model::explorer::ExplorerUi>{
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        #[serde(default)]
+        ui:zsdesk_core::model::explorer::ExplorerUi,
+        // Require the session envelope, including on legacy profiles.
+        #[serde(rename="tabs")]
+        _tabs:Vec<serde::de::IgnoredAny>,
+        #[serde(rename="bookmarks")]
+        _bookmarks:Vec<serde::de::IgnoredAny>,
+        #[serde(rename="active_tab")]
+        _active_tab:usize,
+        #[serde(rename="next_id")]
+        _next_id:u64,
+    }
+    Ok(serde_json::from_slice::<Snapshot>(&fs::read(path)?)?.ui)
+}
+
+#[test]
+fn resident_switches_refresh_on_save_and_do_not_cross_profiles()->Result<()> {
+    let dir=std::env::temp_dir().join(format!("zsdesk-settings-snapshot-{}",std::process::id()));
+    fs::create_dir(&dir)?;
+    let a=dir.join("a.json");
+    let b=dir.join("b.json");
+    let mut s=default_session();
+    s.ui.file_dialog_takeover=false;
+    s.ui.forward_unhandled_windows=false;
+    save(&a,&s)?;
+    assert_eq!(load_ui(&a)?,s.ui);
+    assert_eq!(background_options(&a),BackgroundOptions::default());
+    s.ui.save_dialog_takeover=true;
+    save(&b,&s)?;
+    assert_eq!(background_options(&b).save,!crate::edition::desktop_only());
+    assert_eq!(background_options(&a),BackgroundOptions::default());
+    save(&a,&s)?;
+    assert_eq!(background_options(&a).save,!crate::edition::desktop_only());
+    fs::write(&a,b"{}")?;
+    assert_eq!(background_options(&a),BackgroundOptions::default());
+    fs::remove_file(a)?;fs::remove_file(b)?;fs::remove_dir(dir)?;
+    Ok(())
 }
 
 /// The first file window may start the dialog watcher before its first save.
@@ -166,7 +252,9 @@ pub fn save_window(path: &Path, session: &ExplorerSession, secondary: bool) -> R
 }
 
 fn save_unlocked(path: &Path, session: &ExplorerSession) -> Result<()> {
-    Ok(write_atomic(path,&serde_json::to_vec_pretty(session)?)?)
+    write_atomic(path,&serde_json::to_vec_pretty(session)?)?;
+    SESSION_GENERATION.fetch_add(1,Ordering::Release);
+    Ok(())
 }
 
 /// Each writer publishes only its own completed file. A failed write leaves

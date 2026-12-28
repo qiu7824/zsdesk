@@ -1,13 +1,13 @@
 //! Per-profile background lifecycle and current-user logon registration.
-use std::{fs, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}};
+use std::{fs, path::{Path, PathBuf}};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use windows::{core::{w, PCWSTR}, Win32::{Foundation::{CloseHandle, GetLastError, HANDLE, ERROR_ALREADY_EXISTS},
     System::{Registry::{RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ},
-        Threading::{CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForMultipleObjects,
-            EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE, INFINITE}}}};
+        Threading::{CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent,
+            EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE}}}};
 use zsdesk_core::model::explorer::QuickSearchPreferences;
 use zsui::{ZsAccelerator, ZsAcceleratorKey};
 
@@ -281,9 +281,6 @@ pub mod main_window_startup {
 }
 
 struct Kernel(HANDLE);
-// These handles are kernel events/mutexes, never thread-affine HWND/COM objects.
-unsafe impl Send for Kernel {}
-unsafe impl Sync for Kernel {}
 impl Drop for Kernel { fn drop(&mut self) { let _ = unsafe { CloseHandle(self.0) }; } }
 
 pub fn signal(profile: &Path, action: &str) -> Result<bool> {
@@ -300,44 +297,24 @@ pub fn running(profile: &Path) -> bool {
     unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(text.as_ptr())) }.ok().map(Kernel).is_some()
 }
 
-pub struct Instance { _mutex: Kernel, events: Vec<Arc<Kernel>>, stop_requested: Arc<AtomicBool> }
+pub struct Instance { _mutex: Kernel, events: Vec<Kernel> }
 impl Instance {
     pub fn acquire(profile: &Path) -> Result<Option<Self>> {
         // Create endpoints before publishing the instance mutex, so an opener
         // cannot observe a running instance with no command endpoint yet.
         let mut events = Vec::new();
         for action in ACTIONS { let text = name(profile, action);
-            events.push(Arc::new(Kernel(unsafe { CreateEventW(None, false, false, PCWSTR(text.as_ptr()))? }))); }
+            events.push(Kernel(unsafe { CreateEventW(None, false, false, PCWSTR(text.as_ptr()))? })); }
         let text = name(profile, "instance");
         let handle = unsafe { CreateMutexW(None, false, PCWSTR(text.as_ptr()))? };
         let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         let mutex = Kernel(handle);
         if exists { return Ok(None); }
-        Ok(Some(Self { _mutex: mutex, events, stop_requested: Arc::new(AtomicBool::new(false)) }))
+        Ok(Some(Self { _mutex: mutex, events }))
     }
-    pub fn stopping(&self) -> bool { self.stop_requested.load(Ordering::Acquire) }
-    pub fn listen_native(&self, window:windows::Win32::Foundation::HWND, message:u32) -> Result<Listener> {
-        let window=window.0 as isize;
-        let stop = Arc::new(Kernel(unsafe { CreateEventW(None, true, false, None)? }));
-        let events = self.events.clone(); let worker_stop = stop.clone();
-        let process_stop = self.stop_requested.clone();
-        let alive = Arc::new(AtomicBool::new(true)); let worker_alive = alive.clone();
-        let worker = thread::Builder::new().name("zsdesk-search-commands".into()).spawn(move || {
-            let mut handles: Vec<_> = events.iter().map(|event| event.0).collect(); handles.push(worker_stop.0);
-            loop {
-                let index = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }.0 as usize;
-                if index >= ACTIONS.len() || !worker_alive.load(Ordering::Acquire) { break; }
-                if ACTIONS[index] == "stop" { process_stop.store(true, Ordering::Release); }
-                let _=unsafe{windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(windows::Win32::Foundation::HWND(window as*mut _)),message,windows::Win32::Foundation::WPARAM(index),windows::Win32::Foundation::LPARAM(0))};
-            }
-        })?;
-        Ok(Listener { stop, alive, worker: Some(worker) })
+    pub(super) fn command_handles(&self) -> [HANDLE; ACTIONS.len()] {
+        std::array::from_fn(|i|self.events[i].0)
     }
-}
-pub struct Listener { stop: Arc<Kernel>, alive: Arc<AtomicBool>, worker: Option<JoinHandle<()>> }
-impl Drop for Listener {
-    fn drop(&mut self) { self.alive.store(false, Ordering::Release); let _ = unsafe { SetEvent(self.stop.0) };
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); } }
 }
 
 pub fn write_status(profile: &Path, error: Option<&str>, visible: bool, hotkey: &str, ready: bool) {

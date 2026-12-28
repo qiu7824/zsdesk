@@ -44,10 +44,20 @@ impl WindowState {
 
     pub(super) unsafe fn action(&mut self, id: usize, _value: isize) {
         match id {
-            ACTION_PICKER_TREE if self.picker.is_some() && self.session.ui.show_tree && self.tree.is_none() => {
-                self.tree=unsafe{NamespaceTreeHost::create_with_options(self.hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())}.ok();
-                if let Some(tree)=&self.tree{super::navigation_menu::attach(self.hwnd,tree,&self.config_path);}
-                self.relayout();self.theme_children();self.position_children();self.invalidate();
+            ACTION_AFTER_SHOW => {
+                if self.picker.is_some() && self.session.ui.show_tree && self.tree.is_none(){
+                    self.tree=unsafe{NamespaceTreeHost::create_with_options(self.hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())}.ok();
+                    if let Some(tree)=&self.tree{super::navigation_menu::attach(self.hwnd,tree,&self.config_path);}
+                    self.relayout();self.theme_children();self.position_children();self.invalidate();
+                }
+                #[cfg(not(test))]
+                if self.picker.is_none(){
+                    self.check_integration();
+                    if let Err(error)=crate::routing_control::refresh_owned_target(&self.config_path,self.hwnd){
+                        self.show_message(zsdesk_core::tr_format!("文件位置绑定检查失败：{error}", error=error));
+                    }
+                    crate::update_check::start_daily(&self.config_path,self.hwnd);
+                }
             }
             ACTION_FOLDER_FILTER => self.edit_folder_filter(),
             ACTION_PICKER_JUMP if self.picker.is_some() => {
@@ -748,7 +758,13 @@ impl WindowState {
                 }
             }
             Some("show-bookmarks") => { self.session.ui.show_bookmarks = !show.bookmarks; self.save(); unsafe { self.rebuild_bookmarks(); } }
-            Some("show-checkboxes") => { if let Some(b) = &self.browser { let _ = b.set_checkboxes(!show.checkboxes); } }
+            Some("show-checkboxes") => {
+                if let Some(b) = &self.browser {
+                    if b.set_checkboxes(!show.checkboxes).is_ok() && show.checkboxes {
+                        file_layout::refresh_view_icons(self.view_hwnd);
+                    }
+                }
+            }
             Some("show-extensions") => { set_folder_settings(None, Some(!show.extensions)); unsafe { self.execute(Command::Refresh); } }
             Some("show-hidden") => { set_folder_settings(Some(!show.hidden), None); unsafe { self.execute(Command::Refresh); } }
             Some(id) => self.set_view(menus::view_choice(id)),
@@ -1307,7 +1323,7 @@ impl WindowState {
                     }
                     if id=="fast-copy" {
                         self.show_message(zsdesk_core::i18n::text(if ui.fast_copy {
-                            "已开启快速复制。小文件复制不生成系统撤销记录，同名冲突交给 Windows 处理。"
+                            "已开启快速复制。支持大文件和文件夹，不生成系统撤销记录。同名冲突交给 Windows 处理。"
                         } else {
                             "已恢复 Windows 系统复制。"
                         }).into());

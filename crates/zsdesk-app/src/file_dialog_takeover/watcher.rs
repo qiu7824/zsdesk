@@ -72,6 +72,7 @@ impl Connection{
         let mut child=process.spawn()?;
         let pipe=Arc::new(Mutex::new(child.stdin.take()));let input=pipe.clone();let stdout=child.stdout.take().context("dialog watcher output")?;
         let(tx,events)=mpsc::channel();let(ready_tx,ready_rx)=mpsc::sync_channel(1);
+        let receiver=thread::current();
         let reader=thread::spawn(move||{
             let mut known=HashMap::<u64,Lease>::new();
             for line in BufReader::new(stdout).lines(){
@@ -80,7 +81,7 @@ impl Connection{
                 match event{
                     Event::Ready=>{let _=ready_tx.try_send(true);},
                     Event::Prepared(lease)=>{let token=lease.token;known.insert(token,lease);let _=command(&input,&Control::Hide(token));},
-                    Event::Hidden(lease)=>{if tx.send(lease).is_err(){break;}},
+                    Event::Hidden(lease)=>{if tx.send(lease).is_err(){break;}receiver.unpark();},
                     Event::Released(token)=>{known.remove(&token);},
                 }
             }
@@ -156,6 +157,41 @@ pub(super) fn export_action(label:&str)->bool{
 pub(super) fn save_action(label:&str)->bool{
     export_action(label) || ["保存","另存","儲存","save"].iter().any(|prefix|label.starts_with(prefix))
 }
+// The synchronous show notification has a short deadline. Windows keeps
+// the non-owner-drawn captions of other processes locally. If a control
+// supplies its own text, bound the fallback read to part of that deadline.
+fn early_label(window:HWND)->String {
+    let mut buffer=[0u16;192];
+    let mut len=unsafe{GetWindowTextW(window,&mut buffer)}.max(0) as usize;
+    if len==0 {
+        let _=unsafe{SendMessageTimeoutW(window,WM_GETTEXT,WPARAM(buffer.len()),
+            LPARAM(buffer.as_mut_ptr() as isize),SMTO_BLOCK|SMTO_ABORTIFHUNG,12,Some(&mut len))};
+    }
+    control_label(&String::from_utf16_lossy(&buffer[..len.min(buffer.len()-1)]))
+}
+fn provisional_save(policy:Policy,native:bool,accept:&str,title:&str)->bool{
+    // A caption alone also matches ordinary confirmation message boxes.
+    // A native file-dialog host is mandatory. Its Shell view and filename
+    // combo are often created only after the first top-level show.
+    policy.save && native && !export_action(title) &&
+        (plain_save(accept) || (accept.is_empty() && matches!(title,"另存为"|"另存新檔"|"save as")))
+}
+#[test]
+fn save_mask_precedes_the_shell_view_but_never_claims_export_or_message_boxes() {
+    let save=Policy{open:false,save:true};
+    for label in ["保存(&S)","保存（&S）","另存为(&A)…","&Save","Save As..."] {
+        let accept=control_label(label);
+        assert!(provisional_save(save,true,&accept,"另存为"),"{label}");
+        assert!(!provisional_save(Policy{open:true,save:false},true,&accept,"另存为"));
+        assert!(!provisional_save(save,false,&accept,"另存为"));
+        assert!(!provisional_save(save,true,&accept,"导出为 pdf"));
+    }
+    assert!(provisional_save(save,true,"","另存为"));
+    for action in ["发布","导出","save a copy","替换","确定","打开","upload"] {
+        assert!(!provisional_save(save,true,action,"另存为"));
+    }
+    assert!(!provisional_save(save,true,"","保存更改？"));
+}
 #[test]
 fn word_export_stays_in_its_original_dialog(){
     for label in ["发布(&P)","另存为","导出","Save As","Publish","Export"]{assert!(save_action(&control_label(label)));}
@@ -187,26 +223,31 @@ impl Watcher{
         if self.entries.len() >= 4 { return; }
 
         // Skip exports and disabled modes without masking their windows.
-        let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text)
-            .map(|value|control_label(&value)).unwrap_or_default();
+        let accept=unsafe{GetDlgItem(Some(window),1)}.ok().map(early_label).unwrap_or_default();
         let save=plain_save(&accept);
-        if (save && !self.policy.save) || (!save && save_action(&accept)) {
+        let native=unsafe{FindWindowExW(Some(window),None,w!("DUIViewWndClassName"),None)}.is_ok();
+        let title=if native && (save || accept.is_empty()){early_label(window)}else{String::new()};
+        if (save && (!self.policy.save || export_action(&title))) || (!save && save_action(&accept)) {
             self.pending.remove(&key);
             self.known.insert(key);
             return;
         }
-        // Common dialogs can still be initializing with an Open label
-        // before the caller has supplied its final Save action.
-        if !save && !self.policy.open { return; }
-        let part=parts(window);
-        let provisional = part.native && (open_label(&accept) || matches!(accept.as_str(), "上传" | "upload")
-            || accept.starts_with("选择文件夹") || accept.starts_with("select folder"));
-        if !provisional && (part.name.0.is_null() || dialog_kind(window, &part, None).is_none()) {
-            if part.native && part.shell {
-                pending.reason = Some(if part.name.0.is_null() { "missing-name-control" }
-                    else { "unsupported-dialog-action" });
+        let provisional = provisional_save(self.policy,native,&accept,&title)
+            || (self.policy.open && native && (open_label(&accept) || matches!(accept.as_str(), "上传" | "upload")
+                || accept.starts_with("选择文件夹") || accept.starts_with("select folder")));
+        if !provisional {
+            // The bridge still inspects the settled controls and capabilities
+            // before launching the picker. Only the early signal skips this
+            // expensive enumeration on a known common dialog.
+            if !save && !self.policy.open {return;}
+            let part=parts(window);
+            if part.name.0.is_null() || !dialog_kind(window,&part,None).is_some_and(|kind|self.policy.allows(kind)) {
+                if part.native && part.shell {
+                    pending.reason = Some(if part.name.0.is_null() { "missing-name-control" }
+                        else { "unsupported-dialog-action" });
+                }
+                return;
             }
-            return;
         }
 
         let Some(source) = guard::Identity::capture(window) else {
@@ -319,8 +360,14 @@ fn run()->Result<()>{
     let parent=guard::OwnedHandle(unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_SYNCHRONIZE,false,parent_pid)}?);
     ensure!(guard::process_created(parent.0)==Some(stamp),"dialog watcher parent changed");
     let(tx,commands)=mpsc::channel();let dead=Arc::new(AtomicBool::new(false));let signal=dead.clone();
+    // Wake the message pump on pipe input, including shutdown. Establish
+    // its queue before the reader starts posting notifications.
+    let pump=unsafe{windows::Win32::System::Threading::GetCurrentThreadId()};
+    let _=unsafe{PeekMessageW(&mut MSG::default(),None,0,0,PM_NOREMOVE)};
     thread::spawn(move||{for line in std::io::stdin().lock().lines(){let Ok(line)=line else{break;};if line.len()>8192{break;}
-        let Ok(value)=serde_json::from_str::<Control>(&line)else{break;};if tx.send(value).is_err(){break;}}signal.store(true,Ordering::Release);});
+        let Ok(value)=serde_json::from_str::<Control>(&line)else{break;};if tx.send(value).is_err(){break;}
+        let _=unsafe{PostThreadMessageW(pump,WM_NULL,WPARAM(0),LPARAM(0))};
+    }signal.store(true,Ordering::Release);});
     let(output,events)=mpsc::sync_channel(32);let signal=dead.clone();
     thread::spawn(move||{let mut stream=std::io::stdout().lock();
         for event in events{if serde_json::to_writer(&mut stream,&event).is_err()||stream.write_all(b"\n").is_err()||stream.flush().is_err(){break;}}signal.store(true,Ordering::Release);});
@@ -335,8 +382,14 @@ fn run()->Result<()>{
     while !dead.load(Ordering::Acquire)&&unsafe{WaitForSingleObject(parent.0,0)}==WAIT_TIMEOUT{
         if !process_commands(){break;}
         let mut message=MSG::default();for _ in 0..512{if !unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){break;}unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}
-        let healthy=WATCHER.with(|slot|{let mut slot=slot.borrow_mut();let watcher=slot.as_mut().unwrap();watcher.tick();now().saturating_sub(watcher.heartbeat)<HEARTBEAT_MS});if !healthy{diagnostic("heartbeat-timeout");break;}
-        thread::sleep(Duration::from_millis(5));
+        let (healthy,idle)=WATCHER.with(|slot|{
+            let mut slot=slot.borrow_mut();let watcher=slot.as_mut().unwrap();watcher.tick();
+            (now().saturating_sub(watcher.heartbeat)<HEARTBEAT_MS,watcher.pending.is_empty()&&watcher.entries.is_empty())
+        });
+        if !healthy{diagnostic("heartbeat-timeout");break;}
+        // Hook callbacks, commands and parent death all wake this wait.
+        // Keep the short deadline only while a dialog is being inspected.
+        unsafe{MsgWaitForMultipleObjectsEx(Some(&[parent.0]),if idle {250} else {5},QS_ALLINPUT,MWMO_INPUTAVAILABLE);}
     }Ok(())
 }
 
@@ -349,9 +402,17 @@ fn run()->Result<()>{
         let root=PathBuf::from(std::env::var_os("ZSDESK_DIALOG_FIXTURE").context("fixture")?);
         let until=Instant::now()+Duration::from_secs(10);while !root.join("go").exists(){ensure!(Instant::now()<until,"fixture start timeout");thread::sleep(Duration::from_millis(5));}
         let(tx,rx)=mpsc::channel::<isize>();let output=root.clone();let reporter=thread::spawn(move||{if let Ok(window)=rx.recv_timeout(Duration::from_secs(10)){let _=fs::write(output.join("source.json"),window.to_string());}});
-        let kind=if std::env::var("ZSDESK_DIALOG_KIND").ok().as_deref()==Some("folder"){SelectionKind::Folders}else{SelectionKind::Files};
-        let action = if std::env::var("ZSDESK_DIALOG_KIND").as_deref()==Ok("custom") { "Attach" } else { "上传(&U)" };
-        let result=super::super::native_tests::original(root.clone(),tx,kind,Some(action),!kind.folders())?;
+        let mode=std::env::var("ZSDESK_DIALOG_KIND").unwrap_or_default();
+        let result=if mode.starts_with("save") {
+            match super::super::native_tests::save_fixture(root.clone(),tx,mode!="save")? {
+                Some((path,filter))=>(vec![path],filter,false),
+                None=>(Vec::new(),0,true),
+            }
+        }else{
+            let kind=if mode=="folder"{SelectionKind::Folders}else{SelectionKind::Files};
+            let action=if mode=="custom"{"Attach"}else{"上传(&U)"};
+            super::super::native_tests::original(root.clone(),tx,kind,Some(action),!kind.folders())?
+        };
         let _=reporter.join();fs::write(root.join("result.json"),serde_json::to_vec(&result)?)?;
         fs::write(root.join("activation-alpha.json"),super::super::native_tests::FIRST_ACTIVATION_ALPHA.load(Ordering::Relaxed).to_string())?;Ok(())
     }
@@ -359,15 +420,23 @@ fn run()->Result<()>{
     #[test]
     #[ignore="Owned offscreen native upload dialogs and separate watcher process"]
     fn native_early_dialog_handoff_and_recovery()->Result<()>{
+        early_modes("early-dialog",&["files","folder","cancel","disable","guard-failure","unclaimed","custom"])
+    }
+    #[test]
+    #[ignore="Owned offscreen IFileSaveDialog and watcher on an isolated test desktop"]
+    fn native_early_save_dialog_mask_and_opt_out()->Result<()>{
+        early_modes("early-save",&["save","save-only","save-disabled"])
+    }
+    fn early_modes(subdir:&str,modes:&[&str])->Result<()>{
         let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?);
         let events=root.join("watcher-diagnostics/events.current.jsonl");
-        let output=root.join("early-dialog");
+        let output=root.join(subdir);
         let executable=PathBuf::from(std::env::var_os("ZSDESK_GUARD_TEST_EXE").context("guard executable")?);
         unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;
         struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}let _apartment=Apartment;
         let automation:IUIAutomation=unsafe{CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}?;
         let mut reports=Vec::new();
-        for mode in ["files","folder","cancel","disable","guard-failure","unclaimed","custom"]{
+        for &mode in modes{
             let root=output.join(mode);fs::create_dir_all(&root)?;ensure!(!root.join("go").exists(),"fresh native fixture required");
             fs::write(root.join("选择 中文.txt"),b"fixture")?;fs::create_dir_all(root.join("selected folder"))?;
             let log=fs::File::create(root.join("source.log"))?;
@@ -378,7 +447,9 @@ fn run()->Result<()>{
                 let end=Instant::now()+Duration::from_secs(3);while self.0.try_wait().ok().flatten().is_none()&&Instant::now()<end{thread::sleep(Duration::from_millis(10));}
                 if self.0.try_wait().ok().flatten().is_none(){let _=self.0.kill();let _=self.0.wait();}
             }}let mut source=Source(child,root.clone());
-            let mut watcher=Connection::spawn_for(&executable,Some(source.0.id()))?;watcher.enable(true)?;thread::sleep(Duration::from_millis(30));fs::write(root.join("go"),b"go")?;
+            let mut watcher=Connection::spawn_for(&executable,Some(source.0.id()))?;
+            watcher.configure(Policy{open:mode!="save-only",save:matches!(mode,"save"|"save-only")})?;
+            thread::sleep(Duration::from_millis(30));fs::write(root.join("go"),b"go")?;
             let logged = |reason: &str| {
                 let prefix = format!("{reason} caller_pid={} ",source.0.id());
                 fs::read_to_string(&events).unwrap_or_default().lines()
@@ -386,16 +457,28 @@ fn run()->Result<()>{
                     .any(|event| event["component"]=="file-dialog" &&
                         event["phase"].as_str().is_some_and(|phase|phase.starts_with(&prefix)))
             };
-            if mode=="custom" {
+            if matches!(mode,"custom"|"save-disabled") {
                 wait_until(|| {
                     let Some(raw) = fs::read_to_string(root.join("source.json")).ok()
                         .and_then(|s|s.parse::<isize>().ok()) else { return false };
                     let window = HWND(raw as *mut _);
                     unsafe { IsWindowVisible(window) }.as_bool() && parts(window).shell
-                }, "custom dialog did not appear")?;
+                }, "native dialog did not appear")?;
                 thread::sleep(Duration::from_millis(300));
-                ensure!(watcher.claims().is_empty(),"custom action was masked");
+                ensure!(watcher.claims().is_empty(),"disabled or custom action was masked");
                 let window=HWND(fs::read_to_string(root.join("source.json"))?.parse::<isize>()? as *mut _);
+                if mode=="save-disabled" {
+                    let alpha=unsafe{GetPropW(window,w!("ZSDesk.Test.FirstShowAlpha"))}.0 as usize;
+                    ensure!(alpha==256,"disabled save was not opaque at first show: {alpha}");
+                    ensure!(dialog_kind(window,&parts(window),Some(&automation))==Some(SelectionKind::Save));
+                    native_choice(window,2)?;
+                    wait_until(||source.0.try_wait().ok().flatten().is_some(),"disabled save did not exit")?;
+                    ensure!(source.0.wait()?.success(),"disabled save fixture failed");
+                    let result:serde_json::Value=serde_json::from_slice(&fs::read(root.join("result.json"))?)?;
+                    ensure!(result[2]==true,"disabled save was not cancelled directly");
+                    reports.push(serde_json::json!({"mode":mode,"first_show_alpha":alpha-1,"passed":true}));
+                    continue;
+                }
                 native_choice(window,2)?;
                 wait_until(||logged("unsupported-dialog-action"),"missing custom action diagnostics")?;
                 let log=fs::read_to_string(&events)?;
@@ -421,12 +504,22 @@ fn run()->Result<()>{
                 ensure!(unsafe{IsWindow(Some(window))}.as_bool()&&unsafe{GetWindowLongPtrW(window,GWL_EXSTYLE)}as u32&MASK==claim.lease.style&MASK,"recovery changed native styles");
                 unsafe{PostMessageW(Some(window),WM_COMMAND,WPARAM(2),LPARAM(0))}?;drop(claim);
             }else{
+                if mode.starts_with("save") {
+                    wait_until(||{
+                        let part=parts(window);
+                        dialog_kind(window,&part,Some(&automation))==Some(SelectionKind::Save)
+                            && !part.types.is_invalid() && text(part.name).as_deref()==Some("原 文件.txt")
+                    },"masked Save As did not finish initialization")?;
+                    ensure!(claim.active(),"mask expired before the save form initialized");
+                }
                 let part=parts(window);let kind=dialog_kind(window,&part,Some(&automation)).context("masked dialog contract")?;
-                let mut selection_mode=None;wait_until(||{selection_mode=multiple(&automation,window);selection_mode.is_some()},"masked multi-selection")?;
-                let multiple=selection_mode.unwrap();
+                let multiple=if kind.save(){false}else{
+                    let mut selection_mode=None;wait_until(||{selection_mode=multiple(&automation,window);selection_mode.is_some()},"masked multi-selection")?;
+                    selection_mode.unwrap()
+                };
                 let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("accept")?;
                 let mut session=Session{excel:false,source:identity,name:part.name,types:if kind.folders(){HWND::default()}else{part.types},kind,multiple,accept,token,picker:None,guard:None,early:Some(claim),worker:None,fallback:false};
-                let outcome=if mode=="cancel"{Outcome::Cancelled}else{Outcome::Selected{paths:vec![root.join(if kind.folders(){"selected folder"}else{"选择 中文.txt"})],filter:0}};
+                let outcome=if mode=="cancel"{Outcome::Cancelled}else{Outcome::Selected{paths:vec![root.join(if kind.save(){"新 文件.txt"}else if kind.folders(){"selected folder"}else{"选择 中文.txt"})],filter:0}};
                 session.finish(outcome)?;
                 // Completion must not unmask the original dialog even for a
                 // single frame while the caller validates and returns.
@@ -439,8 +532,15 @@ fn run()->Result<()>{
             wait_until(||source.0.try_wait().ok().flatten().is_some(),"source did not exit")?;
             ensure!(source.0.wait()?.success(),"source failed");
             let result:serde_json::Value=serde_json::from_slice(&fs::read(root.join("result.json"))?)?;
-            ensure!(result[2]==serde_json::json!(!matches!(mode,"files"|"folder")),"caller cancellation contract changed");
+            ensure!(result[2]==serde_json::json!(!matches!(mode,"files"|"folder"|"save"|"save-only")),"caller cancellation contract changed");
+            if mode.starts_with("save") {
+                ensure!(result[0]==serde_json::json!([root.join("新 文件.txt")])&&result[1]==1,"wrong native save result: {result}");
+                ensure!(!root.join("新 文件.txt").exists(),"picker created the file");
+            }
             let activation_alpha=fs::read_to_string(root.join("activation-alpha.json"))?;
+            if mode.starts_with("save") {
+                ensure!(activation_alpha=="0","save dialog visible on its first activation: {mode}, alpha={activation_alpha}");
+            }
             reports.push(serde_json::json!({"mode":mode,"masked_ms_after_claim":mask_elapsed,"first_show_alpha":first_show-1,"first_activation_alpha":activation_alpha,"result":result,"passed":true}));
         }
         fs::write(output.join("verification.current.json"),serde_json::to_vec_pretty(&reports)?)?;Ok(())

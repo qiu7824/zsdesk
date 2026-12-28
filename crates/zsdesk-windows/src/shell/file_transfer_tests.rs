@@ -1,4 +1,8 @@
 use super::*;
+// The isolated clipboard test must fail if a successful native Shell batch
+// silently replaces the Rust path. The unique token also identifies the reply.
+pub(super) static RUST_COPY_TOKEN: AtomicUsize = AtomicUsize::new(0);
+
 #[test]fn native_file_data_preserves_shell_formats_and_move_intent_without_changing_clipboard(){
     use windows::Win32::System::{Com::{DVASPECT_CONTENT,FORMATETC,TYMED_HGLOBAL},Ole::ReleaseStgMedium};
     unsafe{OleInitialize(None)}.unwrap();
@@ -79,6 +83,26 @@ use super::*;
     let deletion=Access::new(&[r"E:\destination".into()],None,Operation::Delete{permanent:false});assert!(a.conflicts(&deletion));
     let sibling=Access::new(&[r"E:\destination-other".into()],None,Operation::Delete{permanent:false});assert!(!a.conflicts(&sibling));
     let root=Access::new(&[r"E:\".into()],None,Operation::Delete{permanent:false});assert!(a.conflicts(&root));
+}
+#[test]
+fn folder_dependencies_survive_sibling_paths_that_sort_before_a_separator() {
+    let remove = |paths: Vec<PathBuf>| Access::new(&paths, None, Operation::Delete { permanent: false });
+    for parent in [r"E:\dir", r"\\server\share\子目录"] {
+        let tree = remove(vec![parent.into()]);
+        let siblings: Vec<PathBuf> = ["-other", ".txt", "2", " copy", "_old"]
+            .map(|suffix| PathBuf::from(format!("{parent}{suffix}"))).into();
+        let adjacent = remove(siblings.clone());
+        assert!(!tree.conflicts(&adjacent) && !adjacent.conflicts(&tree));
+        let mut mixed = siblings;
+        mixed.push(Path::new(parent).join(r"child\leaf.txt"));
+        let writer = remove(mixed.clone());
+        let reader = Access::new(&mixed, Some(Path::new(r"C:\backup")), Operation::Copy);
+        for batch in [&writer, &reader] {
+            assert!(tree.conflicts(batch) && batch.conflicts(&tree), "{parent}");
+        }
+        let copy = Access::new(&[parent.into()], Some(Path::new(r"D:\target")), Operation::Copy);
+        assert!(!copy.conflicts(&reader), "concurrent reads should be allowed");
+    }
 }
 #[test]fn delayed_failure_cannot_consume_another_operations_completion(){
     let owner=window().unwrap();let thread=unsafe{GetCurrentThreadId()};
@@ -607,6 +631,171 @@ fn native_fast_copy_clipboard_and_timings() -> anyhow::Result<()> {
         unsafe { windows::Win32::System::Ole::OleSetClipboard(None::<&windows::Win32::System::Com::IDataObject>)?; }
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "Isolated copy benchmark. Uses a synthetic 160 MiB file and a directory of 1025 files."]
+fn native_copy_throughput_and_size_checks() -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    let output = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?);
+    ensure!(output.is_absolute() && output.is_dir());
+    let mut free = 0;
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            PCWSTR(wide(&output).as_ptr()), Some(&mut free), None, None,
+        )?;
+    }
+    ensure!(free >= 11u64 << 30);
+    with_private_transfer_station(&mut [false; 3], move || {
+        unsafe { OleInitialize(None)?; }
+        let _apartment = Apartment;
+        let owner = window()?;
+        let root = tempfile::tempdir_in(&output)?;
+        let file = root.path().join("数据 160 MiB.bin");
+        let folder = root.path().join("目录");
+        let block:Vec<u8>=(0..1048576u32).map(|i| i.wrapping_mul(6917).rotate_left(13) as u8).collect();
+        {
+            let mut stream = fs::File::create_new(&file)?;
+            for _ in 0..160 { stream.write_all(&block)?; }
+            stream.sync_all()?;
+        }
+        fs::create_dir(&folder)?;
+        for i in 0..1025 {
+            fs::write(folder.join(format!("资料-{i}.dat")), &block[i..i+4096])?;
+        }
+        for (kind, source) in [("large",&file),("folder",&folder)] {
+            let mut times=[Vec::new(),Vec::new()];
+            for round in 0..4 {
+                for side in 0..2 {
+                    let mode=(round+side)%2;
+                    let dst=tempfile::tempdir_in(root.path())?;
+                    let mut job=request(owner.0,vec![source.to_owned()],Some(dst.path().to_owned()),Operation::Copy,None);
+                    job.direct=mode==1;
+                    let started=Instant::now();
+                    let outcome=if job.direct {direct_ops::perform(&job).context("unexpected Shell fallback")?}
+                        else {perform(&job,true)?};
+                    let elapsed=started.elapsed().as_micros();
+                    ensure!(!outcome.aborted && outcome.completed==1, "{kind} copy failed: {outcome:?}");
+                    if round>0 {times[mode].push(elapsed);}
+                    let target=dst.path().join(source.file_name().unwrap());
+                    if kind=="large" {
+                        let mut actual=vec![0;block.len()];
+                        let mut reader=fs::File::open(&target)?;
+                        for _ in 0..160 {reader.read_exact(&mut actual)?;ensure!(actual==block);}
+                        ensure!(reader.read(&mut actual)?==0);
+                    }else {
+                        ensure!(fs::read_dir(&target)?.count()==1025);
+                        for i in 0..1025 {ensure!(fs::read(target.join(format!("资料-{i}.dat")))?==block[i..i+4096]);}
+                    }
+                    dst.close()?;
+                    pump();
+                }
+            }
+            for values in &mut times {values.sort_unstable();}
+            eprintln!("BENCHMARK kind={kind} cached median_us shell={} rust={} samples={times:?}",times[0][1],times[1][1]);
+        }
+        root.close()?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "Run alone. Private OLE clipboard, 130 MiB file and nested directory. Requires ZSDESK_NATIVE_TEST_OUTPUT."]
+fn native_fast_copy_large_file_and_folder_clipboard() -> anyhow::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, FILE_ATTRIBUTE_REPARSE_POINT};
+
+    let output = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT")
+        .context("dedicated fixture output required")?);
+    ensure!(output.is_absolute() && output.parent().is_some_and(|p| p.parent().is_some())
+        && !output.components().any(|c| c == std::path::Component::ParentDir),
+        "dedicated absolute output required");
+    for path in output.ancestors() {
+        if path.try_exists()? {
+            let m = fs::symlink_metadata(path)?;
+            ensure!(m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                "fixture ancestors must be ordinary directories");
+        }
+    }
+    fs::create_dir_all(&output)?;
+    let mut free = 0;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide(&output).as_ptr()), Some(&mut free), None, None)?; }
+    ensure!(free >= 10u64 << 30, "insufficient space for the copy fixture");
+    let mut cleanup = [false; 3];
+    with_private_transfer_station(&mut cleanup, move || {
+        unsafe { OleInitialize(None)?; }
+        let _apartment = Apartment;
+        let owner = window()?;
+        let dir = tempfile::Builder::new().prefix("rust-clipboard-").tempdir_in(&output)?;
+        let root = dir.path();
+        let large = root.join("大文件 130 MiB.bin");
+        let folder = root.join("资料与附件");
+        let dest = root.join("粘贴目标");
+        let nested = Path::new(r"子目录\二级目录\正文.bin");
+        let empty = Path::new(r"子目录\空文件夹");
+        fs::create_dir_all(folder.join(nested).parent().unwrap())?;
+        fs::create_dir_all(folder.join(empty))?;
+        fs::create_dir(&dest)?;
+        const LARGE: usize = 130 << 20;
+        const CHILD: usize = 1 << 20;
+        let large_hash = fixture(&large, 0x65, LARGE)?;
+        let child_hash = fixture(&folder.join(nested), 0x96, CHILD)?;
+        let paths = [large.clone(), folder.clone()];
+        let out_file = dest.join(large.file_name().unwrap());
+        let out_dir = dest.join(folder.file_name().unwrap());
+        let mut ui = zsdesk_core::model::explorer::ExplorerUi::default();
+        ui.fast_copy = true;
+        configure_fast_operations(&ui);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                configure_fast_operations(&Default::default());
+                let _ = unsafe { windows::Win32::System::Ole::OleSetClipboard(
+                    None::<&windows::Win32::System::Com::IDataObject>) };
+            }
+        }
+        let reset = Reset;
+        RESULTS.with(|codes| codes.borrow_mut().clear());
+        RUST_COPY_TOKEN.store(0, Ordering::Release);
+        copy_paths(owner.0, &paths, false)?;
+        let (selected, effect, sequence) = clipboard_files()?;
+        ensure!(same_cut_selection(&selected, &paths) && !move_intent(effect), "wrong copy selection");
+        let start = Instant::now();
+        ensure!(try_paste_into_shell_folder(owner.0, &dest)?, "not accepted by filesystem paste");
+        let submitted = start.elapsed();
+        let deadline = start + Duration::from_secs(90);
+        while pending_operations() != 0 {
+            ensure!(Instant::now() < deadline, "paste did not retire");
+            pump();
+            thread::sleep(Duration::from_millis(2));
+        }
+        pump();
+        let elapsed = start.elapsed();
+        let token = RUST_COPY_TOKEN.swap(0, Ordering::AcqRel);
+        ensure!(token != 0, "large folder paste fell back to Windows");
+        let done = take_completion(owner.0, token).context("missing Rust paste completion")?;
+        ensure!(RESULTS.with(|codes| codes.borrow().as_slice() == [0]), "expected one successful completion");
+        ensure!(done.operation == Operation::Copy && done.requested == 2 && done.completed == 2
+            && !done.aborted && !done.cancelled && !done.skipped && !done.outputs_truncated
+            && done.error.is_none() && done.outputs.len() == 2 && done.outputs.contains(&out_file)
+            && done.outputs.contains(&out_dir), "top-level results changed: {done:?}");
+        ensure!(unsafe { GetClipboardSequenceNumber() } == sequence, "copy altered the clipboard");
+        ensure!(fs::read_dir(&dest)?.count() == 2 && fs::read_dir(out_dir.join(empty))?.next().is_none(),
+            "unexpected staging data or missing empty directory");
+        for path in [&large, &out_file] {
+            ensure!(fs::metadata(path)?.len() == LARGE as u64 && digest(path)? == large_hash);
+        }
+        for path in [folder.join(nested), out_dir.join(nested)] {
+            ensure!(fs::metadata(&path)?.len() == CHILD as u64 && digest(&path)? == child_hash);
+        }
+        eprintln!("Rust clipboard paste verified: {} bytes, 2 top-level results, submit_us={}, elapsed_ms={}",
+            LARGE + CHILD, submitted.as_micros(), elapsed.as_millis());
+        drop(reset);
+        dir.close()?;
+        Ok(())
+    })?;
+    ensure!(cleanup == [true; 3], "test station not restored");
+    Ok(())
 }
 
 #[test]

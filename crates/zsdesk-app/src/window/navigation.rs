@@ -65,7 +65,8 @@ fn search_reveal_keeps_the_precise_parent_for_files_directories_and_links() {
     }
 }
 
-const OPEN_LIMIT: usize = 32;
+#[cfg(test)]
+use super::open_inbox::LIMIT as OPEN_LIMIT;
 
 impl crate::instance::OpenRequest {
     fn names(&self) -> &[std::ffi::OsString] {
@@ -74,7 +75,7 @@ impl crate::instance::OpenRequest {
 
     // A command-line --select and a Shell packet can describe the same open.
     // Compare adjacent requests only. A -> B -> A must still finish at A.
-    fn repeats(&self, other: &Self) -> bool {
+    pub(super) fn repeats(&self, other: &Self) -> bool {
         shell_registration::same_location(&self.location, &other.location) && self.names() == other.names()
     }
 }
@@ -183,20 +184,24 @@ impl WindowState {
         }
     }
     fn enqueue_open(&mut self, request: crate::instance::OpenRequest, notify: impl FnOnce() -> bool) -> bool {
-        let waiting = self.open_inbox.len() + self.open_requests.len() + self.other_pane.open_requests.len();
         if self.destroyed || self.session_ending || self.picker.is_some() { return false; }
-        if self.open_inbox.back().is_some_and(|last| last.repeats(&request)) { return true; }
-        if waiting >= OPEN_LIMIT { return false; }
-        self.open_inbox.push_back(request);
-        if notify() { return true; }
-        self.open_inbox.pop_back();
-        false
+        self.open_inbox.submit(request,notify)
     }
     pub(super) unsafe fn open_requested(&mut self,request:crate::instance::OpenRequest){
+        let Some(entry)=self.open_inbox.reserve(request) else{
+            self.show_message(zsdesk_core::i18n::text("打开请求过多，请稍后重试").into());
+            return;
+        };
+        unsafe{self.dispatch_open(entry);}
+    }
+    pub(super) unsafe fn dispatch_open(&mut self,mut entry:open_inbox::Pending){
+        let request=&entry.request;
         self.activate_existing_folder_pane(&request.location);
         let interrupt=supersedes_network(self.pending.as_ref(),&request.location);
         if let Some(pending) = self.pending.as_mut().filter(|_|!interrupt) {
-            if self.open_requests.back().is_some_and(|last| last.repeats(&request)) { return; }
+            if let Some(last)=self.open_requests.back_mut().filter(|last|last.request.repeats(request)) {
+                last.merge(&mut entry);return;
+            }
             // A late /select can refine the initial folder while it is still
             // navigating. Never attach it to a superseded tab or another pane.
             if self.queued.is_none() && self.open_requests.is_empty()
@@ -207,10 +212,10 @@ impl WindowState {
                 if pending.selection.is_empty() { pending.selection.extend_from_slice(request.names()); }
                 return;
             }
-            if self.open_requests.len() < OPEN_LIMIT { self.open_requests.push_back(request); }
-            else { self.show_message(zsdesk_core::i18n::text("打开请求过多，请稍后重试").into()); }
+            self.open_requests.push_back(entry);
             return;
         }
+        let request=entry.request;
         let index=self.session.tabs.iter().position(|t|shell_registration::same_location(t.current(),&request.location));
         if index==Some(self.session.active_tab){
             let names=if request.selections.is_empty(){request.selection.into_iter().collect()}else{request.selections};
@@ -247,7 +252,7 @@ impl WindowState {
         // no completion event. Dispatch every waiting request; open_requested
         // requeues it in its destination pane if that pane is still navigating.
         let waiting=std::mem::take(&mut self.open_requests);
-        for request in waiting {unsafe{self.open_requested(request);}}
+        for entry in waiting {unsafe{self.dispatch_open(entry);}}
     }
     pub(super) unsafe fn capture_active(&mut self) {
         if self.pending.is_some() {return;}
@@ -353,6 +358,9 @@ impl WindowState {
         // A posted Shell completion can arrive after the live view has moved on.
         // File change notifications are not user requests to navigate to a parent.
         if self.pending.is_none() && self.queued.is_none() && self.shown_tab==Some(self.session.active_tab().id) {
+            // DefView may report the parent before the Shell rename arrives.
+            // Rebind by identity instead of silently navigating away.
+            if self.reconcile_tab_folder(self.session.active_tab) { return; }
             if let (Some(current),Some(reported))=(self.current_location().as_path(),location.as_path()){
                 if current.parent().is_some_and(|parent|crate::explorer_forwarder::same_path(parent,reported)){
                     let live=self.browser.as_ref().and_then(|b|unsafe{b.current_view()}.ok())
@@ -459,6 +467,7 @@ impl WindowState {
         if self.queued.is_none() && self.shown_tab!=Some(self.session.active_tab().id) {
             self.queued=Some(NavigationRequest::new(self.session.active_tab().clone()));
         }
+        self.track_shown_folder();
         self.publish_listary_folder();
         // A preferences transaction needs a real primary session, not the
         // default This PC tab. Only coalesce navigation within a saved tab.
@@ -570,6 +579,7 @@ impl WindowState {
     }
     pub(super) unsafe fn select_tab(&mut self,index:usize) {
         if index>=self.session.tabs.len(){return;}
+        self.reconcile_tab_folder(index);
         if index==self.session.active_tab{
             if supersedes_network(self.pending.as_ref(),self.current_location())
                 || (self.pending.is_none() && self.shown_tab!=Some(self.session.active_tab().id)) {
@@ -1017,7 +1027,7 @@ pub(super) fn window_text(hwnd:HWND)->String {
         };
         assert!(!state.enqueue_open(request(0), || false));
         assert!(state.open_inbox.is_empty());
-        state.other_pane.open_requests.push_back(request(0));
+        state.other_pane.open_requests.push_back(state.open_inbox.reserve(request(0)).unwrap());
         for i in 1..OPEN_LIMIT { assert!(state.enqueue_open(request(i), || true)); }
         assert!(state.enqueue_open(request(OPEN_LIMIT-1), || panic!("duplicate was posted")));
         assert!(!state.enqueue_open(request(OPEN_LIMIT), || panic!("full queue must reject before posting")));
@@ -1071,7 +1081,7 @@ pub(super) fn window_text(hwnd:HWND)->String {
         state.shown_tab=Some(state.session.active_tab().id);
         let epoch=state.navigation_epoch;
         for _ in 0..3{
-            state.open_requests.push_back(crate::instance::OpenRequest{location:ShellLocation::ThisPc,selection:None,selections:Vec::new()});
+            state.open_requests.push_back(state.open_inbox.reserve(crate::instance::OpenRequest{location:ShellLocation::ThisPc,selection:None,selections:Vec::new()}).unwrap());
         }
         unsafe{state.drain_open_requests();}
         assert!(state.open_requests.is_empty());

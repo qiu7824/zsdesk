@@ -8,7 +8,7 @@ use zsdesk_windows::shell::{notify::{Change, ChangeNotify}, pidl::item_pidl, she
 pub(super) const TIMER: usize = 0x5a78;
 pub(super) const WM_CHANGED: u32 = WM_APP + 0x4d1;
 
-fn final_path(file: &File) -> Option<PathBuf> {
+pub(super) fn final_path(file: &File) -> Option<PathBuf> {
     let mut path = vec![0u16; 512];
     loop {
         let n = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut path, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;

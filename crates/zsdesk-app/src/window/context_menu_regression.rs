@@ -1294,7 +1294,7 @@ fn native_more_options_preserves_source_selection_and_anchor()->Result<()>{
 }
 
 #[test]
-#[ignore="Blank double-click navigation and folder-search scope in a private desktop"]
+#[ignore="Blank single- and double-click navigation and folder-search scope in a private desktop"]
 fn native_blank_double_click_and_folder_search_scope()->Result<()>{
     let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?).join("blank-doubleclick");fs::create_dir_all(&root)?;
     let name=format!("ZSDesk.BlankClick.{}",std::process::id());let desktop=unsafe{CreateDesktopW(wide(&name).as_ptr(),std::ptr::null(),std::ptr::null(),0,0x000f00ff,std::ptr::null())};ensure!(!desktop.is_null(),"private desktop");
@@ -1319,6 +1319,6 @@ fn native_blank_double_click_and_folder_search_scope()->Result<()>{
         drop(runner);pump(30);Ok(())
     }).join().map_err(|_|anyhow::anyhow!("blank navigation panicked")).and_then(|result|result);
     let closed=unsafe{CloseDesktop(desktop)}!=0;
-    let report=serde_json::json!({"state":if result.is_ok()&&closed{"passed"}else{"failed"},"checks":result.as_ref().map_err(|error|format!("{error:#}")),"desktop_closed":closed,"blank_double_click_enabled_and_disabled":result.is_ok(),"search_scope_follows_folder":result.is_ok(),"new_tab_this_pc_current_and_fixed_folder":result.is_ok()});
+    let report=serde_json::json!({"state":if result.is_ok()&&closed{"passed"}else{"failed"},"checks":result.as_ref().map_err(|error|format!("{error:#}")),"desktop_closed":closed,"blank_double_click_enabled_and_disabled":result.is_ok(),"blank_single_and_double_native_dispatch":result.is_ok(),"search_scope_follows_folder":result.is_ok(),"new_tab_this_pc_current_and_fixed_folder":result.is_ok()});
     fs::write(root.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;println!("{report}");result?;ensure!(closed,"desktop retained");Ok(())
 }

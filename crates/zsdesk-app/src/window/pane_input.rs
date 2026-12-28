@@ -1,5 +1,6 @@
 //! Bounded input tickets bind delayed actions to a specific pane and tab.
 use super::*;
+#[path="blank_release.rs"] mod blank_release;
 use std::sync::{Mutex,OnceLock,atomic::{AtomicUsize,Ordering}};
 pub(super) const MESSAGE:u32=WM_APP+50;
 const LIMIT:usize=128;
@@ -100,7 +101,6 @@ pub(super) fn blank_double_click(slot:&Slot,message:&MSG,clicks:&mut BlankClicks
         let(view,source)=state.file_view_for_input(message.hwnd)?;Some((state.hwnd,view,state.identity_for_source(source)?,single))
     })();
     let Some((owner,view,identity,single))=captured else{clicks.last=None;return false;};
-    if !single && message.message==WM_LBUTTONUP{clicks.release(owner,identity);return false;}
     let mut point=POINT{x:message.lParam.0 as i16 as i32,y:(message.lParam.0>>16)as i16 as i32};
     if !unsafe{windows::Win32::Graphics::Gdi::ClientToScreen(message.hwnd,&mut point)}.as_bool(){clicks.last=None;return false;}
     let background=|point:POINT|{
@@ -124,6 +124,13 @@ pub(super) fn blank_double_click(slot:&Slot,message:&MSG,clicks:&mut BlankClicks
         // Let the native selection control receive its release and finish capture.
         return false;
     }
+    if message.message==WM_LBUTTONUP {
+        if clicks.last.is_some_and(|press| BlankClicks::near(press.point,point)) {
+            clicks.release(owner,identity);
+        } else { clicks.last=None; }
+        return false;
+    }
+    if message.message==WM_LBUTTONDOWN && !background(point){clicks.last=None;return false;}
     let Some(first)=clicks.pair(owner,identity,point,message.time,message.message==WM_LBUTTONDBLCLK)else{return false;};
     if !background(first)||!background(point){clicks.last=None;return false;}
     if !clicks.last.as_ref().is_some_and(|last|current_blank_context(owner)==Some(last.context)){clicks.last=None;return false;}
@@ -168,6 +175,22 @@ fn single_blank_release_requires_same_folder_context_and_point() {
         message.message=WM_LBUTTONDBLCLK;message.time=151;
         ensure!(!blank_double_click(slot,&message,&mut clicks),"duplicate double-click submitted a second navigation");
         if flag{ready(&ShellLocation::Path(parent.clone()))?;ensure!(slot.borrow().as_ref().unwrap().search_controls().scope.as_deref()==Some(parent.as_path()),"folder search scope did not follow parent navigation");}else{pump(50);ensure!(slot.borrow().as_ref().unwrap().current_location()==&target,"disabled double-click navigated");}
+    }
+    for spacing in ["file-spacing-system", "file-spacing-compact"] {
+        slot.borrow_mut().as_mut().unwrap().apply_interface_choice(spacing);
+        pump(200);
+        for single in [true,false] {
+            let target=ShellLocation::Path(nested.clone());navigate(target.clone());ready(&target)?;
+            {
+                let mut state=slot.borrow_mut();let state=state.as_mut().unwrap();
+                state.apply_interface_choice(if single {"single-click-blank-up"} else {"double-click-blank-up"});
+                let ui=storage::load(&state.config_path)?.ui;
+                ensure!(ui.single_click_blank_up==single && ui.double_click_blank_up!=single,"blank menu setting was not saved");
+            }
+            pump(120);
+            input_compat_tests::dispatch_folder_click(slot,single)?;
+            ready(&ShellLocation::Path(parent.clone()))?;
+        }
     }
     {let mut state=slot.borrow_mut();let state=state.as_mut().unwrap();state.session.ui.double_click_blank_up=enabled;state.session.ui.search_all_files=all_files;}
     navigate(original.clone());ready(&original)?;Ok(())

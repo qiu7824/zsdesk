@@ -105,6 +105,23 @@ pub fn property(path:&Path)->Vec<u16>{
     let mut h=DefaultHasher::new();path.to_string_lossy().replace('/', "\\").to_lowercase().hash(&mut h);
     format!("Local\\ZSDesk.Profile.{:016x}",h.finish()).encode_utf16().chain(Some(0)).collect()
 }
+/// The host can post a known folder or explicit selection in arrival order
+/// without opening a second COM apartment. Never synchronously query another
+/// file window here. A false result means nothing entered the inbox.
+pub(crate) fn post_local_open(profile:&Path, request:OpenRequest, args:&[std::ffi::OsString])->bool {
+    let key=property(profile);
+    let mut previous=None;
+    while let Ok(hwnd)=unsafe{FindWindowExW(None,previous,w!("ZSDesk.Native.Explorer"),None)} {
+        previous=Some(hwnd);
+        if unsafe{GetPropW(hwnd,PCWSTR(key.as_ptr()))}.0 as usize!=1 {continue;}
+        let mut pid=0;
+        unsafe{GetWindowThreadProcessId(hwnd,Some(&mut pid));}
+        let token=unsafe{GetPropW(hwnd,crate::window::open_inbox::MARKER)}.0 as usize;
+        if pid!=std::process::id() || token==0 {return false;}
+        return crate::window::open_inbox::deliver(hwnd,token,profile,Some(request),args)==Some(true);
+    }
+    false
+}
 /// Fast path for absolute --select requests from launchers such as Listary.
 /// Only an explicit rejection may fall through to normal startup. A timeout
 /// is indeterminate and must never duplicate an already accepted reveal.
@@ -116,6 +133,18 @@ pub fn forward_selection(profile:&Path,file:&Path)->Result<bool>{
     while let Ok(hwnd)=unsafe{FindWindowExW(None,previous,w!("ZSDesk.Native.Explorer"),None)}{
         previous=Some(hwnd);
         if unsafe{GetPropW(hwnd,PCWSTR(key.as_ptr()))}.0 as usize!=1{continue;}
+        // A current host has a worker-side mailbox. Hand the launcher off to
+        // its runtime STA instead of blocking on an Explorer STA for 1 s.
+        // No request has been sent yet, so this cannot replay a timed-out send.
+        let token=unsafe{GetPropW(hwnd,crate::window::open_inbox::MARKER)}.0 as usize;
+        if token!=0 {
+            let mut pid=0;unsafe{GetWindowThreadProcessId(hwnd,Some(&mut pid));}
+            if pid!=std::process::id(){return Ok(false);}
+            let Some(dir)=profile.parent() else{return Ok(false);};
+            let args=["--profile-dir".into(),dir.as_os_str().to_owned(),"--select".into(),file.as_os_str().to_owned()];
+            let request=OpenRequest{location:ShellLocation::Path(folder.to_owned()),selection:file.file_name().map(|v|v.to_owned()),selections:Vec::new()};
+            return Ok(crate::window::open_inbox::deliver(hwnd,token,profile,Some(request),&args).unwrap_or(false));
+        }
         let data=COPYDATASTRUCT{dwData:crate::reveal::COPYDATA_TAG,cbData:bytes.len() as u32,lpData:bytes.as_ptr()as*mut _};
         let mut reply=0;
         let sent=unsafe{SendMessageTimeoutW(hwnd,WM_COPYDATA,windows::Win32::Foundation::WPARAM(0),
@@ -127,10 +156,10 @@ pub fn forward_selection(profile:&Path,file:&Path)->Result<bool>{
     }
     Ok(false)
 }
-pub fn enter(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi::OsStr>)->Result<Option<Instance>>{
-    enter_for_class(path, target, selection, w!("ZSDesk.Native.Explorer"))
+pub fn enter(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi::OsStr>,args:&[std::ffi::OsString])->Result<Option<Instance>>{
+    enter_for_class(path, target, selection, w!("ZSDesk.Native.Explorer"),args)
 }
-fn enter_for_class(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi::OsStr>,class:PCWSTR)->Result<Option<Instance>>{
+fn enter_for_class(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi::OsStr>,class:PCWSTR,args:&[std::ffi::OsString])->Result<Option<Instance>>{
     let key=property(path);
     let deadline=Instant::now()+Duration::from_secs(3);
     let mut busy_since = None;
@@ -145,6 +174,20 @@ fn enter_for_class(path:&Path,target:Option<&ShellLocation>,selection:Option<&st
             if unsafe {GetPropW(hwnd,PCWSTR(key.as_ptr()))}.0 as usize!=1 {continue;}
             // Let the receiver take ownership as soon as it saves the new tab.
             drop(owner.take());
+            let token=unsafe{GetPropW(hwnd,crate::window::open_inbox::MARKER)}.0 as usize;
+            let mut pid=0;unsafe{GetWindowThreadProcessId(hwnd,Some(&mut pid));}
+            if pid==std::process::id() && token!=0 {
+                let request=target.map(|location|OpenRequest {
+                    location:location.clone(),selection:selection.map(|name|name.to_owned()),selections:Vec::new(),
+                });
+                match crate::window::open_inbox::deliver(hwnd,token,path,request,args){
+                    Some(true)=>return Ok(None),
+                    Some(false)=>bail!("打开请求过多，请稍后重试"),
+                    // The receiver retired or was replaced before admission.
+                    // Retry discovery only. Nothing was posted to that HWND.
+                    None=>break,
+                }
+            }
             let bytes=serde_json::to_vec(&(target,selection.map(|s|s.to_string_lossy().into_owned())))?;
             let data=COPYDATASTRUCT{dwData:OPEN_MAGIC,cbData:bytes.len() as u32,lpData:bytes.as_ptr() as *mut _};
             let mut accepted=0;
@@ -213,9 +256,9 @@ pub struct OpenRequest{pub location:ShellLocation,pub selection:Option<std::ffi:
         let folder = ShellLocation::Path(r"C:\Downloads".into());
         let name = std::ffi::OsStr::new("下载.zip");
         let other = profile.with_extension("other.json");
-        assert!(enter_for_class(&other, Some(&folder), Some(name), CLASS)?.is_some());
+        assert!(enter_for_class(&other, Some(&folder), Some(name), CLASS,&[])?.is_some());
         assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 0);
-        assert!(enter_for_class(&profile, Some(&folder), Some(name), CLASS)?.is_none());
+        assert!(enter_for_class(&profile, Some(&folder), Some(name), CLASS,&[])?.is_none());
         assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }, 1);
         assert!(try_own_session(&profile)?.is_some());
         Ok(())
@@ -225,7 +268,7 @@ pub struct OpenRequest{pub location:ShellLocation,pub selection:Option<std::ffi:
         let profile = std::env::temp_dir().join(format!("zsdesk-retiring-{}.json", std::process::id()));
         let owner = try_own_session(&profile)?.expect("fixture profile already owned");
         let next = profile.clone();
-        let waiter = std::thread::spawn(move || enter(&next, None, None).map(|v| v.is_some()));
+        let waiter = std::thread::spawn(move || enter(&next, None, None,&[]).map(|v| v.is_some()));
         std::thread::sleep(Duration::from_millis(80));
         drop(owner);
         assert!(waiter.join().unwrap()?);

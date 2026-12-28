@@ -13,6 +13,7 @@ use zsdesk_core::model::explorer::ShellViewState;
 #[path="context_menu_background.rs"]mod background_view;
 #[path="context_menu_child.rs"]mod child;
 #[path="context_menu_common.rs"]mod common;
+#[path="context_menu_zip.rs"]mod zip_task;
 #[path="context_menu_prewarm.rs"]pub(crate) mod prewarm;
 use child::OwnedChild as Child;
 
@@ -1065,6 +1066,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     zsdesk_windows::theme::set_dark_frame(window, dark);
     state.status.window=window.0 as isize;unsafe{SetTimer(Some(window),1,15,None);}
     state.status.timing.worker_setup_microseconds=micros(setup.elapsed());
+    let mut zip_inputs=None;
     let result=(||->Result<MenuOutcome>{
         let mut request=state.request.clone();
         if request.options.filee && !common::filee_targets(&request) {
@@ -1296,7 +1298,10 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         unsafe{let _=ShowWindow(window,SW_SHOWNOACTIVATE);let _=SetForegroundWindow(window);}
         state.status.timing.foreground_microseconds=micros(foreground_started.elapsed());
         let point=POINT{x:request.point[0],y:request.point[1]};
-        #[cfg(test)]let probe_outcome=if matches!(request.probe.as_deref(),Some("new-folder"|"new-text")){
+        #[cfg(test)]let probe_outcome=if request.probe.as_deref()==Some("compress-zip"){
+            Some(menu.fixture_zip_action(window,MenuInterceptions{file_actions:request.file_actions,..Default::default()})
+                .context("system ZIP command not available in the compact menu")?)
+        }else if matches!(request.probe.as_deref(),Some("new-folder"|"new-text")){
             let command=isolation_tests::new_item_command(&menu,request.probe.as_deref()==Some("new-text"))?;
             state.allow(true)?;menu.invoke(window,command,None,false,false)?;Some(MenuOutcome::ShellInvoked)
         }else if request.probe.as_deref()==Some("background-static-probe"){
@@ -1308,12 +1313,13 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         }else{None};
         #[cfg(not(test))]let probe_outcome:Option<MenuOutcome>=None;
         watch.tracking_started.set(monotonic_us());
+        let mut file_paths=None;
         let file_actions=if is_background {
             state.status.timing.selection_type=Some("background".into());
             request.file_actions
         } else if request.file_actions {
             match zsdesk_windows::shell::file_transfer::paths_from_pidls(&request.pidls) {
-                Ok(paths)=>{state.status.timing.selection_type=Some(selection_type(&paths).into());true}
+                Ok(paths)=>{state.status.timing.selection_type=Some(selection_type(&paths).into());file_paths=Some(paths);true}
                 Err(_)=>false,
             }
         } else { false };
@@ -1334,11 +1340,11 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             return Ok(MenuOutcome::RevealResult);
         }
         if outcome == MenuOutcome::CompressZip {
+            let paths=file_paths.filter(|items|!items.is_empty() && items.len()==request.pidls.len())
+                .context("请选择要压缩的文件或文件夹")?;
             state.allow(true)?;
-            let paths = zsdesk_windows::shell::file_transfer::paths_from_pidls(&request.pidls)?;
-            let path = zsdesk_windows::archive::compress_zip(&paths)?;
-            state.status.created.push(zsdesk_windows::shell::new_menu::CreatedItem { path, rename:false });
-            return Ok(MenuOutcome::ShellInvoked);
+            zip_inputs=Some(paths);
+            return Ok(outcome);
         }
         if matches!(outcome,MenuOutcome::ShellInvoked|MenuOutcome::NativeHandled){
             pump(150);
@@ -1355,6 +1361,25 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         Ok(outcome)
     })();
 
+    // The popup is owned by the file window. End that relationship and drop
+    // the Shell menu before doing any potentially long-running file I/O.
+    // The worker's existing commit protects the job even if the user closes
+    // the menu, navigates away or opens another menu during compression.
+    let mut owned_window=Some(owned_window);
+    let compressing=zip_inputs.is_some();
+    let result=if let Some(paths)=zip_inputs {
+        drop(owned_window.take());
+        state.status.window=0;
+        state.state("compressing")?;
+        zip_task::run(paths).map(|output|match output {
+            Some(path)=>{
+                state.status.created.push(zsdesk_windows::shell::new_menu::CreatedItem{path,rename:false});
+                MenuOutcome::ShellInvoked
+            }
+            None=>MenuOutcome::Dismissed,
+        })
+    }else{result};
+    let window=owned_window.as_ref().map(|window|window.0).unwrap_or_default();
     #[cfg(test)]let _retirement_dialog=if state.request.probe.as_deref()==Some("retirement-dialog")&&result.is_ok(){
         unsafe extern "system" fn dialog_proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESULT{unsafe{DefWindowProcW(hwnd,message,wp,lp)}}
         // Match the normal tracking path's first-show handoff before creating
@@ -1389,7 +1414,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     };
     let host_action=matches!(state.status.outcome,Some(MenuOutcome::QuickCommand(_)|MenuOutcome::Filee|MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer|MenuOutcome::Application(_)|MenuOutcome::Rename|MenuOutcome::Open|
         MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::Delete{..}));
-    if state.status.before_invoke&&!host_action{
+    if state.status.before_invoke&&!host_action&&!compressing{
         // Property sheets and similar command UI appear asynchronously; let
         // them become visible before deciding whether this process is idle.
         pump(150);
@@ -1399,7 +1424,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     let public_renderer=zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build())
         || (zsdesk_windows::shell::menu::presentation_name()=="public-windows11"
             && zsdesk_windows::shell::menu_diagnostics().runtime_initializations==0);
-    let reusable=can_park_menu(state.request.mode.prewarm(),state.request.options.drawn,public_renderer,
+    let reusable=!compressing&&can_park_menu(state.request.mode.prewarm(),state.request.options.drawn,public_renderer,
         zsdesk_windows::shell::menu::drawn_renderer_ready())&&state.status.error.is_none()&&state.request.ordinal<MAX_SESSION_REQUESTS
         &&persisted&&!owns_clipboard()&&!process_visible_windows(std::process::id(),window)&&!EventSet::signaled(events.cancel);
     if reusable{

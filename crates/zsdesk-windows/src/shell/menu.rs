@@ -942,6 +942,19 @@ impl ShellMenu {
         canonical_verb(&self.menu, id)
     }
 
+    /// Exercise the real system submenu and interception path on a private
+    /// desktop. A missing handler must never fall through to Shell execution.
+    #[cfg(feature = "native-test-fixtures")]
+    pub fn fixture_zip_action(&self, owner: HWND, intercept: MenuInterceptions) -> Result<MenuOutcome> {
+        let missing = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_NOTIMPL);
+        let popup = self.submenu_with_verb("zsdesk.compresszip").ok_or_else(missing)?;
+        let id = (0..unsafe { GetMenuItemCount(Some(popup)) }.max(0))
+            .map(|i| unsafe { GetMenuItemID(popup, i) })
+            .find(|&id| self.verb(id).as_deref() == Some("zsdesk.compresszip"))
+            .ok_or_else(missing)?;
+        self.dispatch_shell_command(owner, id, None, intercept, false, false, &mut || Err(missing()))
+    }
+
     /// The host selects the result itself, including a .lnk file. The Shell's
     /// shortcut-target location command remains a separate action.
     pub fn insert_result_location(&self) -> Result<()> {
@@ -1647,7 +1660,8 @@ mod runtime_tests;
     use super::*;
     #[test]fn file_dialog_commands_require_host_file_actions(){
         let enabled=MenuInterceptions{file_actions:true,..Default::default()};
-        for (verb,outcome) in [("Windows.ModernShare",MenuOutcome::Share),("openas",MenuOutcome::ChooseApplication)] {
+        for (verb,outcome) in [("Windows.ModernShare",MenuOutcome::Share),("openas",MenuOutcome::ChooseApplication),
+            ("zsdesk.compresszip",MenuOutcome::CompressZip)] {
             assert_eq!(intercepted_verb(Some(verb),enabled,false),Some(outcome));
             assert_eq!(intercepted_verb(Some(verb),MenuInterceptions::default(),false),None);
         }

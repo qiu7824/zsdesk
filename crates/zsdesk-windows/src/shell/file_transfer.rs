@@ -586,12 +586,17 @@ impl Access{
             }}
         }
         if operation==Operation::NewFolder{if let Some(destination)=destination{value.write.push(completion_key(destination));}}
+        // Sort on complete path components. Without the final separator,
+        // "dir-other" sorts between "dir" and "dir\item", so a merge can
+        // advance past the parent before it ever sees the child.
+        for key in value.read.iter_mut().chain(&mut value.write) {
+            if !key.ends_with(&[b'\\' as u16]) { key.push(b'\\' as u16); }
+        }
         value.read.sort();value.read.dedup();value.write.sort();value.write.dedup();value
     }
     fn overlaps(a:&[Vec<u16>],b:&[Vec<u16>])->bool{
-        let parent=|a:&[u16],b:&[u16]|a==b||b.starts_with(a)&&(a.last()==Some(&92)||b.get(a.len())==Some(&92));
         let(mut i,mut j)=(0,0);while i<a.len()&&j<b.len(){
-            if parent(&a[i],&b[j])||parent(&b[j],&a[i]){return true;}
+            if a[i].starts_with(&b[j])||b[j].starts_with(&a[i]){return true;}
             if a[i]<b[j]{i+=1;}else{j+=1;}
         }false
     }
@@ -936,7 +941,11 @@ struct NativeProgress(IOperationsProgressDialog);
 impl Drop for NativeProgress{fn drop(&mut self){let _=unsafe{self.0.StopProgressDialog()};}}
 fn perform(request:&Request,quiet:bool)->Result<Outcome>{
     let outcome=match direct_ops::perform(request){
-        Some(result)=>result,
+        Some(result)=>{
+            #[cfg(test)]
+            if request.operation==Operation::Copy { tests::RUST_COPY_TOKEN.store(request.token,Ordering::Release); }
+            result
+        }
         None=>perform_inner(request,quiet,false)?,
     };
     clear_completed_move(request,&outcome);

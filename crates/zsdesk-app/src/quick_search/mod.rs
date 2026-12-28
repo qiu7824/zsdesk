@@ -19,13 +19,15 @@ pub fn launch(profile: &Path, settings: bool) -> Result<()> {
 }
 
 pub(crate) fn needs_background(profile:&Path)->bool{
-    crate::explorer_forwarder::owns_integration(profile)||crate::explorer_forwarder::enabled(profile)||dialog_enabled(profile)
+    let options=crate::storage::background_options(profile);
+    options.open || options.save || crate::explorer_forwarder::owns_integration(profile)
+        || crate::explorer_forwarder::enabled_for(profile,false,options)
 }
 
 pub fn start_if_enabled(profile: &Path) -> Result<()> {
-    if crate::edition::desktop_only() { return Ok(()); }
+    if crate::edition::desktop_only() || control::running(profile) { return Ok(()); }
     let prefs=control::load(profile)?.preferences;
-    if (!prefs.enabled && !needs_background(profile)) || control::running(profile) { return Ok(()); }
+    if !prefs.enabled && !needs_background(profile) { return Ok(()); }
     spawn_utility(profile,if prefs.start_with_windows{"--background"}else{"--window-background"})
 }
 
@@ -73,9 +75,5 @@ pub fn run(profile: PathBuf, action: Action) -> Result<()> {
         if action != Action::Resident { let _ = control::signal(&profile, if action == Action::Settings { "settings" } else { "open" })?; }
         return Ok(());
     };
-    let _win_e_bridge = crate::win_e_bridge::Bridge::start(&profile).unwrap_or_else(|error| {
-        crate::win_e_bridge::report_error(&profile, &format!("{error:#}")); None
-    });
-    let _file_dialog_takeover=crate::file_dialog_takeover::Bridge::start(&profile)?;
     resident::run(profile,action,&instance)
 }

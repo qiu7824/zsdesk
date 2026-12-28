@@ -136,7 +136,15 @@ impl Server{
         let owner_profile=profile.clone();let ingress_profile=profile.clone();
         let owns=Box::new(move||std::env::current_exe().is_ok_and(|current|authorized(&owner_profile,&crate::storage::config_path(),&executable,&current,integration::folder_dde_owned(&current))));
         let enqueue=Box::new(move|directory:PathBuf|{
+            if crate::runtime::exiting(){return false;}
+            // execute() has already checked the directory. Forward it directly
+            // when possible instead of probing it again on another worker.
+            let request=crate::instance::OpenRequest{
+                location:zsdesk_core::model::explorer::ShellLocation::Path(directory.clone()),
+                selection:None,selections:Vec::new(),
+            };
             let args=vec![OsString::from("--shell-open"),directory.into_os_string()];
+            if crate::instance::post_local_open(&ingress_profile,request,&args){return true;}
             match crate::runtime::enqueue_local(&ingress_profile,args){
                 Ok(accepted)=>accepted,
                 Err(error)=>{crate::window::diagnostics::record("folder-dde","enqueue-rejected",None);crate::runtime::trace(&format!("folder DDE ingress: {error:#}"));false}

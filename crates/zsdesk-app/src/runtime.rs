@@ -13,7 +13,11 @@ const REFRESH_TRAY:u32=WM_APP+113;
 static EXIT_REQUESTED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 // A pool job can merely forward an open to another window. Only a completed
 // file-window loop can opt this profile into stopping its resident listeners.
-thread_local! { static FILE_WINDOW_CLOSED: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    static FILE_WINDOW_CLOSED: Cell<bool> = const { Cell::new(false) };
+    static RECOVERING: Cell<bool> = const { Cell::new(false) };
+}
+pub(crate) fn recovering_open() -> bool { RECOVERING.get() }
 pub(crate) fn file_window_closed() { FILE_WINDOW_CLOSED.set(true); }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +40,7 @@ pub(crate) fn stop_unowned_background(window_scoped: bool)->bool{
     WINDOW_BACKGROUND_STOPPED.store(true,Ordering::Release);true
 }
 pub fn exiting()->bool{EXIT_REQUESTED.load(std::sync::atomic::Ordering::Acquire)}
-pub fn refresh_tray(){if let Some((_,window))=LOCAL.get(){let _=unsafe{PostMessageW(Some(HWND(*window as*mut _)),REFRESH_TRAY,WPARAM(0),LPARAM(0))};}}
+pub fn refresh_tray(){if let Some((_,window,_))=LOCAL.get(){let _=unsafe{PostMessageW(Some(HWND(*window as*mut _)),REFRESH_TRAY,WPARAM(0),LPARAM(0))};}}
 const MAX_PACKET:usize=128*1024;
 const MAX_WINDOW_THREADS:usize=16;
 const MAX_IDLE_WINDOW_THREADS:usize=1;
@@ -46,7 +50,19 @@ fn idle_retirees(mut idle:Vec<(usize,Duration)>)->Vec<usize>{
     idle.into_iter().enumerate().filter_map(|(rank,(index,age))|(rank>=MAX_IDLE_WINDOW_THREADS||age>=WINDOW_IDLE_TIMEOUT).then_some(index)).collect()
 }
 const MAX_QUEUED_WINDOWS:usize=64;
-static LOCAL:OnceLock<(PathBuf,isize)>=OnceLock::new();
+static LOCAL:OnceLock<(PathBuf,isize,mpsc::Sender<Notice>)>=OnceLock::new();
+
+// A closing file window can return only its still-undelivered launches.
+// Send before WindowReturned on this same channel so an idle host cannot
+// terminate between the close and its pending work.
+pub(crate) fn recover_opens(profile:&Path, requests:Vec<Vec<OsString>>) {
+    if requests.is_empty() || exiting() { return; }
+    if let Some((owned,window,tx))=LOCAL.get(){
+        if crate::explorer_forwarder::same_path(profile,owned) {
+            notify(*window,tx,Notice::Recover(requests));
+        }
+    }
+}
 #[derive(Serialize,Deserialize)]
 struct Request{args:Vec<OsString>}
 struct Ingress{profile:PathBuf,tx:mpsc::SyncSender<Request>,accepting:Cell<bool>,tray:RefCell<crate::explorer_tray::Tray>,quit:Cell<bool>}
@@ -73,7 +89,7 @@ fn send(hwnd:HWND,args:&[OsString])->Result<bool>{
 }
 /// Product actions can reuse the host directly instead of starting a launcher.
 pub fn enqueue_local(profile:&Path,mut args:Vec<OsString>)->Result<bool>{
-    let Some((owned,window))=LOCAL.get()else{return Ok(false);};
+    let Some((owned,window,_))=LOCAL.get()else{return Ok(false);};
     if !crate::explorer_forwarder::same_path(profile,owned){return Ok(false);}
     if !args.iter().any(|arg|arg=="--profile-dir"){
         args.extend(["--profile-dir".into(),profile.parent().context(zsdesk_core::i18n::text("缺少配置目录"))?.as_os_str().to_owned()]);
@@ -119,13 +135,31 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
     unsafe{DefWindowProcW(hwnd,message,wp,lp)}
 }
 struct Worker{id:u64,kind:&'static str,ending:bool,thread:thread::JoinHandle<()>}
-struct WindowJob{id:u64,args:Vec<OsString>}
+struct WindowJob{id:u64,args:Vec<OsString>,recovered:bool,queued_at:Instant}
+impl WindowJob {
+    fn new(id:u64,args:Vec<OsString>,recovered:bool)->Self {
+        Self{id,args,recovered,queued_at:Instant::now()}
+    }
+}
+
+// Only a forwarded launch returns while another window is still in use.
+// A file-window lifetime must not be mistaken for a slow folder request.
+fn open_diagnostic(wait:Duration,work:Duration,closed:bool,failed:bool,recovered:bool)->Option<String> {
+    let slow = Duration::from_millis(250);
+    if closed && !failed {
+        return (wait>=slow).then(||format!("queue-delay wait_ms={}",wait.as_millis()));
+    }
+    if !failed && !recovered && wait.saturating_add(work)<slow { return None; }
+    let result=if failed{"failed"}else if recovered{"recovered"}else{"slow"};
+    Some(format!("{result} wait_ms={} dispatch_ms={}",wait.as_millis(),work.as_millis()))
+}
 enum PoolCommand{Run(WindowJob),Stop}
 struct WindowWorker{
     id:u64,thread_id:Option<u32>,job:Option<u64>,requests:u64,ending:bool,idle_since:Option<Instant>,
     commands:mpsc::SyncSender<PoolCommand>,thread:thread::JoinHandle<()>,
 }
 enum Notice{
+    Recover(Vec<Vec<OsString>>),
     ComponentReturned(u64,Option<String>),
     PoolReady(u64,u32),
     WindowReturned(u64,u64,Option<String>,bool),
@@ -154,12 +188,20 @@ fn run_window_pool(id:u64,destination:isize,commands:mpsc::Receiver<PoolCommand>
             Ok(PoolCommand::Stop)=>{zsdesk_windows::shell::file_transfer::persist_thread_clipboard()?;return Ok(());},
             Ok(PoolCommand::Run(job))=>{
                 trace(&format!("window-job-start {} pool={id}",job.id));
+                let started=Instant::now();
+                RECOVERING.set(job.recovered);
                 let result=std::panic::catch_unwind(||crate::app::run_arguments(job.args,true));
+                RECOVERING.set(false);
+                let closed=FILE_WINDOW_CLOSED.replace(false);
+                if let Some(phase)=open_diagnostic(started.saturating_duration_since(job.queued_at),
+                    started.elapsed(),closed,!matches!(result,Ok(Ok(()))),job.recovered) {
+                    crate::window::diagnostics::record("window-open",&phase,None);
+                }
                 zsdesk_windows::flyout::release_thread_resources();
                 trace(&format!("window-job-return {} pool={id}",job.id));
                 let panicked=result.is_err();
                 let error=match result{Ok(Ok(()))=>None,Ok(Err(error))=>Some(format!("{error:#}")),Err(_)=>Some("文件窗口线程异常退出".into())};
-                notify(destination,sender,Notice::WindowReturned(id,job.id,error,FILE_WINDOW_CLOSED.replace(false)));
+                notify(destination,sender,Notice::WindowReturned(id,job.id,error,closed));
                 if panicked{bail!("文件窗口线程状态不可复用");}
                 // A destroyed window posts WM_QUIT for its nested message loop.
                 // It must not end the next window started on this same STA.
@@ -240,25 +282,30 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
     // potentially large session. The actual profile owner initializes it once.
     crate::storage::portable::apply_pending(&profile);
     crate::profile_sync::apply_pending(&profile);
-    crate::language::initialize_profile(&profile);
+    // Only retain the preferences needed by the host. The window owns its
+    // session, which may contain large histories and saved Shell selections.
+    let (language,tray)=crate::storage::load_ui(&profile)
+        .map(|ui|(ui.language,ui.explorer_tray))
+        .unwrap_or((crate::language::LanguagePreference::System,false));
+    crate::language::apply(language);
     // COM's first STA must outlive the other STAs. The host pumps messages
     // until every component has released its Shell/Office interfaces.
     unsafe{windows::Win32::System::Ole::OleInitialize(None)}?;let _apartment=Apartment;
     let _menus=zsdesk_windows::shell::menu::SharedMenuRuntime::new();
-    if let Ok(exe)=std::env::current_exe(){let _=zsdesk_windows::taskbar::repair_taskbar_shortcuts(&exe,crate::edition::application_id());}
     let (tx,rx)=mpsc::sync_channel(64);let mut ingress=Box::new(Ingress{profile:profile.clone(),tx,accepting:Cell::new(true),tray:RefCell::new(Default::default()),quit:Cell::new(false)});
     let module=unsafe{GetModuleHandleW(None)}?;let instance=windows::Win32::Foundation::HINSTANCE(module.0);
     unsafe{RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(procedure),hInstance:instance,lpszClassName:CLASS,..Default::default()});}
     let window=HostWindow(unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,CLASS,w!("ZSdesk"),WS_POPUP,0,0,0,0,None,None,Some(instance),Some((&mut*ingress as*mut Ingress).cast()))}?);
     let hwnd=window.0;unsafe{SetPropW(hwnd,PCWSTR(key.as_ptr()),Some(HANDLE(1usize as*mut _)))}?;
-    LOCAL.set((profile.clone(),hwnd.0 as isize)).map_err(|_|anyhow::anyhow!("应用宿主已初始化"))?;
+    let (finished_tx,finished_rx)=mpsc::channel::<Notice>();
+    LOCAL.set((profile.clone(),hwnd.0 as isize,finished_tx.clone())).map_err(|_|anyhow::anyhow!("应用宿主已初始化"))?;
     let folder_dde=match crate::folder_dde::Server::start(&profile){
         Ok(server)=>server,
         Err(error)=>{crate::window::diagnostics::record("folder-dde","startup-failed",None);trace(&format!("folder DDE startup: {error:#}"));None},
     };
-    ingress.tray.borrow_mut().update(hwnd,!crate::edition::desktop_only()&&crate::storage::load(&profile).is_ok_and(|session|session.ui.explorer_tray));
+    ingress.tray.borrow_mut().update(hwnd,!crate::edition::desktop_only()&&tray);
     ingress.tx.try_send(Request{args}).context("初始启动请求失败")?;
-    let (finished_tx,finished_rx)=mpsc::channel::<Notice>();let mut workers:Vec<Worker>=Vec::new();let mut pool:Vec<WindowWorker>=Vec::new();
+    let mut workers:Vec<Worker>=Vec::new();let mut pool:Vec<WindowWorker>=Vec::new();
     let mut queued:VecDeque<WindowJob>=VecDeque::new();let mut last_error=None;let mut serial=0u64;let mut shutting_down=false;let mut previous_status=RuntimeStatus::default();let mut accepted_request=None;let mut quit_started=false;
     let mut explicit_resident=false;
     let mut exit_after_close=false;
@@ -278,7 +325,15 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
             if request.args.iter().any(|a|a=="--background"){explicit_resident=true;exit_after_close=false;}
             let kind=if request.args.iter().any(|a|a=="--desktop"){"desktop"}else if request.args.iter().any(|a|a=="--background"||a=="--window-background"||a=="--quick-search"||a=="--quick-search-settings"){"background"}else{"window"};
             let destination=hwnd.0 as isize;let finished=finished_tx.clone();serial+=1;let id=serial;
-            if kind=="window"{queued.push_back(WindowJob{id,args:request.args});continue;}
+            if kind=="window"{
+                // Dispatch consecutive /select requests from one owner in
+                // order. No file probing or synchronous Shell calls here.
+                if queued.is_empty() && crate::app::direct_selection(&request.args)
+                    .is_some_and(|item|crate::instance::post_local_open(&profile,item,&request.args)) {
+                    continue;
+                }
+                queued.push_back(WindowJob::new(id,request.args,false));continue;
+            }
             let worker=thread::Builder::new().name(format!("zsdesk-{kind}")).spawn(move||{
                 trace(&format!("component-start {id} {kind}"));
                 let result=std::panic::catch_unwind(||crate::app::run_arguments(request.args,true));
@@ -289,6 +344,15 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
             match worker{Ok(thread)=>workers.push(Worker{id,kind,ending:false,thread}),Err(error)=>last_error=Some(error.to_string())}
         }
         while let Ok(notice)=finished_rx.try_recv(){match notice{
+            Notice::Recover(requests)=>{
+                if !quit_started {
+                    shutting_down=false;
+                    for args in requests {
+                        serial+=1;
+                        queued.push_back(WindowJob::new(serial,args,true));
+                    }
+                }
+            }
             Notice::ComponentReturned(id,error)=>{
                 if error.is_some(){last_error=error;}
                 if let Some(worker)=workers.iter_mut().find(|worker|worker.id==id){worker.ending=true;}
@@ -404,6 +468,16 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
 
 #[cfg(test)]mod idle_pool_tests{
     use super::*;
+    #[test]
+    fn reveal_timings_separate_a_busy_host_from_a_slow_receiver() {
+        let ms=Duration::from_millis;
+        assert_eq!(open_diagnostic(ms(1),ms(30),false,false,false),None);
+        assert_eq!(open_diagnostic(ms(1),ms(20000),true,false,false),None);
+        assert_eq!(open_diagnostic(ms(350),ms(20000),true,false,false).as_deref(),Some("queue-delay wait_ms=350"));
+        assert_eq!(open_diagnostic(ms(10),ms(240),false,false,false).as_deref(),Some("slow wait_ms=10 dispatch_ms=240"));
+        assert_eq!(open_diagnostic(ms(2),ms(3),false,true,false).as_deref(),Some("failed wait_ms=2 dispatch_ms=3"));
+        assert_eq!(open_diagnostic(ms(2),ms(3),false,false,true).as_deref(),Some("recovered wait_ms=2 dispatch_ms=3"));
+    }
     #[test]
     fn runtime_status_backs_off_on_failure_and_publishes_real_changes_immediately() {
         let mut status = RuntimeStatus::default();

@@ -376,7 +376,7 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
 fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
     group(zsdesk_core::i18n::text("预览与操作"), "settings-preview", vec![
         submenu(zsdesk_core::i18n::text("文件操作"), vec![
-            entry(zsdesk_core::i18n::text("快速复制（本地和 NAS 小文件）"), "fast-copy", true, ui.fast_copy),
+            entry(zsdesk_core::i18n::text("快速复制（文件和文件夹）"), "fast-copy", true, ui.fast_copy),
             entry(zsdesk_core::i18n::text("快速移动（同盘，不覆盖）"), "fast-move", true, ui.fast_move),
             entry(zsdesk_core::i18n::text("快速删除（确认后永久删除）"), "fast-delete", true, ui.fast_delete),
         ]),

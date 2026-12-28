@@ -243,6 +243,22 @@ pub(crate) fn runtime_profile(args:&[OsString])->Result<Option<PathBuf>>{
     if !managed(&options){return Ok(None);}
     Ok(Some(std::path::absolute(options.profile.map(|p|p.join("explorer-session.json")).unwrap_or_else(storage::config_path))?))
 }
+/// The host has already checked the target profile. Only explicit absolute
+/// file selections are unambiguous without a filesystem lookup.
+pub(crate) fn direct_selection(args:&[OsString])->Option<crate::instance::OpenRequest> {
+    let opts=parse(args.iter().cloned()).ok()?;
+    if !opts.select || opts.new_window || opts.focus_search || opts.mode!=Mode::Explorer || !managed(&opts) {
+        return None;
+    }
+    let target=PathBuf::from(opts.target?);
+    if !target.is_absolute(){return None;}
+    let path=std::path::absolute(target).ok()?;
+    Some(crate::instance::OpenRequest {
+        location:ShellLocation::Path(path.parent()?.to_owned()),
+        selection:Some(path.file_name()?.to_owned()),
+        selections:Vec::new(),
+    })
+}
 fn edition_arguments(mut args:Vec<OsString>)->Result<Vec<OsString>>{
     if !crate::edition::desktop_only(){return Ok(args);}
     let options=parse(args.iter().cloned())?;
@@ -377,7 +393,7 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     // An explicit window is still independent, but when it is the first
     // window, reserve the profile during startup until its HWND is published.
     let instance = if opts.new_window { crate::instance::try_own_session(&config)? } else {
-        let Some(instance)=crate::instance::enter(&config, requested.as_ref(), selection.as_deref())? else {return Ok(());}; Some(instance)
+        let Some(instance)=crate::instance::enter(&config, requested.as_ref(), selection.as_deref(),&args)? else {return Ok(());}; Some(instance)
     };
     if !opts.new_window && !opts.focus_search && requested.is_none() && opts.profile.is_none() {
         storage::portable::offer_first_run(&config);
@@ -417,6 +433,19 @@ fn activate(session: &mut ExplorerSession, target: ShellLocation, fresh: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn immediate_selection_only_accepts_explicit_unambiguous_requests() {
+        let item=r"C:\下载\定位, 1.txt";
+        for args in [vec!["--select",item],vec!["/select",item],vec![r"/select,C:\下载\定位, 1.txt"]] {
+            let request=direct_selection(&args.into_iter().map(OsString::from).collect::<Vec<_>>()).unwrap();
+            assert_eq!(request.location,ShellLocation::Path(r"C:\下载".into()));
+            assert_eq!(request.selection,Some(OsString::from("定位, 1.txt")));
+        }
+        for args in [vec!["--new-window","--select",item],vec!["--select","relative.txt"],
+            vec!["--shell-open",item],vec!["--select",r"C:\"],vec!["--focus-search","--select",item]] {
+            assert!(direct_selection(&args.into_iter().map(OsString::from).collect::<Vec<_>>()).is_none());
+        }
+    }
     #[test]
     fn cold_reveal_and_live_packet_address_the_same_file() {
         let profile=std::path::Path::new(r"C:\profiles\测试\explorer-session.json");

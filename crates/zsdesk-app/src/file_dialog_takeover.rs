@@ -12,11 +12,8 @@ pub(crate) fn has_active_dialog()->bool{DIALOG_BUSY.load(Ordering::Acquire)}
 pub(crate) struct Policy { open: bool, save: bool }
 impl Policy {
     pub(crate) fn load(profile: &Path) -> Self {
-        if crate::edition::desktop_only() { return Self::default(); }
-        crate::storage::load_or_default(profile).map(|session| Self {
-            open: session.ui.file_dialog_takeover,
-            save: session.ui.save_dialog_takeover,
-        }).unwrap_or_default()
+        let options=crate::storage::background_options(profile);
+        Self{open:options.open,save:options.save}
     }
     pub(crate) fn enabled(self) -> bool { self.open || self.save }
     fn allows(self, kind: SelectionKind) -> bool { if kind.save() { self.save } else { self.open } }
@@ -74,7 +71,9 @@ fn control_visible(mut window:HWND)->bool{
     }false
 }
 fn control_label(value:&str)->String{
-    let value=value.replace('&',"");let mut value=value.trim().trim_end_matches([':', '：']).trim();
+    let value=value.replace('&',"").replace('（',"(").replace('）',")");
+    let mut value=value.trim().trim_end_matches([':', '：']).trim();
+    value=value.strip_suffix("...").or_else(||value.strip_suffix('…')).unwrap_or(value).trim_end();
     // Native dialogs can append a localized accelerator, e.g. 上传(&U).
     // It is presentation, not part of the caller's selection contract.
     if let Some((prefix,suffix))=value.rsplit_once('('){
@@ -128,6 +127,7 @@ fn open_label(value:&str)->bool{let value=control_label(value);
     if value.contains("文件夹")||value.contains("folder"){return false;}
     excel::ordinary_open(&value)||value.starts_with("打开")||value.starts_with("open")||value.starts_with("选择文件")||value.starts_with("select file")}
 fn plain_save(label:&str)->bool {
+    let label=label.strip_suffix("...").or_else(||label.strip_suffix('…')).unwrap_or(label).trim_end();
     matches!(label, "保存" | "另存为" | "儲存" | "另存新檔" | "save" | "save as")
 }
 fn selection_kind(accept:&str,file_controls:bool,folder_field:bool)->Option<SelectionKind>{
@@ -445,6 +445,23 @@ impl Session{
 impl Drop for Session{fn drop(&mut self){self.restore();if self.worker.as_ref().is_some_and(JoinHandle::is_finished){if let Some(worker)=self.worker.take(){let _=worker.join();}}}}
 pub struct Bridge{stop:Arc<AtomicBool>,worker:Option<JoinHandle<()>>}
 impl Bridge{
+    /// A second profile can wait for ownership on the resident timer. The
+    /// worker still uses CreateMutex atomically before enabling any hooks.
+    pub(crate) fn occupied() -> bool {
+        use windows::Win32::{Foundation::CloseHandle,System::Threading::{OpenMutexW,SYNCHRONIZATION_SYNCHRONIZE}};
+        if let Ok(handle)=unsafe{OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE,false,w!("Local\\ZSDesk.CommonFilePicker"))}{
+            let _=unsafe{CloseHandle(handle)};
+            true
+        } else { false }
+    }
+    pub(crate) fn inactive(profile:&Path, options:crate::storage::BackgroundOptions)->Result<()> {
+        let state=if options.open||options.save {"another-instance-owns-watcher"} else {"disabled"};
+        let status=serde_json::json!({"pid":std::process::id(),"enabled":false,"open":options.open,"save":options.save,
+            "bridge_state":state,"active_pickers":0,"awaiting_caller":0,"last_confirmation":null,"last_kind":null,
+            "completed":0,"last_error":null,"early_masking":false,"preserved_native":0,"last_preservation":null});
+        crate::quick_search::control::atomic_write(&profile.with_file_name("file-dialog-takeover-status.json"),&serde_json::to_vec(&status)?)
+    }
+    pub(crate) fn finished(&self)->bool{self.worker.as_ref().is_none_or(JoinHandle::is_finished)}
     pub fn start(profile:&Path)->Result<Option<Self>>{
         if crate::edition::desktop_only(){return Ok(None);}
         let profile=profile.to_path_buf();let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
@@ -460,7 +477,8 @@ impl Bridge{
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.stop.store(true,Ordering::Release);
-        diagnostic("bridge-stopping");
+        if let Some(worker)=&self.worker{worker.thread().unpark();}
+        if !self.finished(){diagnostic("bridge-stopping");}
         if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             if let Some(worker)=self.worker.take(){let _=worker.join();}
         }
@@ -473,6 +491,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
     unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}let _apartment=Apartment;
     struct ActiveDialogs;impl Drop for ActiveDialogs{fn drop(&mut self){DIALOG_BUSY.store(false,std::sync::atomic::Ordering::Release);}}let _busy=ActiveDialogs;
     let mut automation:Option<IUIAutomation>=None;
+    let mut last_automation_use=Instant::now();
     let(tx,rx)=mpsc::channel();let mut sessions=Vec::<Session>::new();let mut preparing=Vec::<watcher::Claim>::new();let mut contracts=HashMap::<u64,StableContract>::new();
     let mut watcher:Option<watcher::Connection>=None;let mut policy=Policy::default();let mut enabled=false;let mut returning=HashMap::<u64,PendingReturn>::new();
     let mut refresh=Instant::now()-Duration::from_secs(3);let mut last_error=None::<String>;let mut previous=None;let mut retry_after:Option<Instant>=None;let mut completed=0u64;
@@ -503,7 +522,6 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                     diagnostic("watcher-disconnected");watcher.take();
                 }
             }
-            if enabled&&automation.is_none(){match dialog_automation(){Ok(value)=>automation=Some(value),Err(error)=>last_error=Some(error.to_string())}}
             if !enabled {
                 automation=None;preparing.clear();contracts.clear();
                 watcher.take();
@@ -513,7 +531,6 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
             let state = if !requested { "disabled" }
                 else if !enabled { "another-instance-owns-watcher" }
                 else if watcher.is_none() { "watcher-start-failed" }
-                else if automation.is_none() { "automation-unavailable" }
                 else { "watcher-ready" };
             if bridge_state != Some(state) {
                 diagnostic(state);
@@ -651,6 +668,23 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
             false
         });
         contracts.retain(|token,_|preparing.iter().any(|claim|claim.token()==*token));
+        // The masking helper needs no UI Automation client. Load it only
+        // for a confirmed claim and keep it across a burst of dialogs.
+        if !preparing.is_empty() || !sessions.is_empty() || !returning.is_empty() {
+            last_automation_use=Instant::now();
+            if enabled && automation.is_none() && !preparing.is_empty() {
+                match dialog_automation() {
+                    Ok(value)=>automation=Some(value),
+                    Err(error)=>{
+                        last_error=Some(error.to_string());
+                        for claim in preparing.drain(..){claim.record("automation-unavailable");}
+                        contracts.clear();
+                    }
+                }
+            }
+        } else if last_automation_use.elapsed()>=Duration::from_secs(10) {
+            automation=None;
+        }
         if enabled&&sessions.len()<4{
             let mut index=0;
             while index<preparing.len()&&sessions.len()<4{
@@ -764,7 +798,11 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                 .err().map(|_|Instant::now()+Duration::from_secs(30));
             previous=Some(snapshot);
         }
-        thread::sleep(Duration::from_millis(10));
+        // A disabled bridge drains existing pickers before retiring. The
+        // resident loop keeps watching for a later settings change.
+        let idle=sessions.is_empty()&&returning.is_empty()&&preparing.is_empty();
+        if idle && !policy.enabled(){break;}
+        thread::park_timeout(Duration::from_millis(if idle {250} else {10}));
     }
     for session in &mut sessions{session.close_picker();}Ok(())
 }

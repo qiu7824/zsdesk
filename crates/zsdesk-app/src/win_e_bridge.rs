@@ -187,7 +187,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM
     }
 }
 
-fn owned(executable: &Path) -> bool {
+pub(crate) fn owned(executable: &Path) -> bool {
     use zsdesk_windows::integration::{self, Integration};
     integration::current() == Integration::Default && integration::win_e_enabled(executable)
 }

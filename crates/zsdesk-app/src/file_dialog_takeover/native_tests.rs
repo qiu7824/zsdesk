@@ -143,6 +143,9 @@ fn settled_capabilities(window: HWND, part: &Parts, kind: SelectionKind, automat
 }
 
 fn original_save(directory:PathBuf,ready:mpsc::Sender<isize>)->Result<Option<(PathBuf,u32)>> {
+    save_fixture(directory,ready,false)
+}
+pub(super) fn save_fixture(directory:PathBuf,ready:mpsc::Sender<isize>,localized:bool)->Result<Option<(PathBuf,u32)>> {
     let hook=unsafe{SetWindowsHookExW(WH_CBT,Some(offscreen),None,GetCurrentThreadId())}?;
     struct Hook(HHOOK);
     impl Drop for Hook{fn drop(&mut self){let _=unsafe{UnhookWindowsHookEx(self.0)};}}
@@ -163,6 +166,10 @@ fn original_save(directory:PathBuf,ready:mpsc::Sender<isize>)->Result<Option<(Pa
             Common::COMDLG_FILTERSPEC{pszName:w!("CSV"),pszSpec:w!("*.csv")}])?;
         dialog.SetDefaultExtension(w!("txt"))?;
         dialog.SetFileName(w!("原 文件.txt"))?;
+        if localized {
+            dialog.SetTitle(w!("另存为"))?;
+            dialog.SetOkButtonLabel(w!("保存（&S）"))?;
+        }
     }
     let shown=unsafe{dialog.Show(None)};
     unsafe{dialog.Unadvise(cookie)}?;

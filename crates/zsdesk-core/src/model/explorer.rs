@@ -111,6 +111,21 @@ impl ExplorerTab {
         self.history[self.history_index] = location;
     }
 
+    /// A folder rename changes the identity's address in place, including
+    /// Back/Forward entries. It is not a navigation and must not clear a view.
+    pub fn remap_folders(&mut self, mut remap: impl FnMut(&Path) -> Option<PathBuf>) -> bool {
+        let mut changed = false;
+        for location in &mut self.history {
+            if let ShellLocation::Path(path) | ShellLocation::Search { scope: Some(path), .. } = location {
+                if let Some(replacement) = remap(path) {
+                    *path = replacement;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Do not duplicate credentials embedded in a provider address into the
     /// local history, including a previous page reachable with Back.
     pub fn can_remember_closed(&self) -> bool {

@@ -1114,3 +1114,215 @@ fn native_menu_workers_reuse_across_parent_stas_without_crossing_boundaries()->R
     fs::write(root.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;println!("{report}");
     result?;first_finished?;ensure!(retired&&closed&&other_closed,"cross-STA cleanup failed");Ok(())
 }
+
+#[test]
+#[ignore = "Private desktop, isolated menu worker and 64 MiB ZIP fixture; requires ZSDESK_NATIVE_TEST_OUTPUT"]
+fn native_large_zip_releases_menu_and_keeps_owner_responsive() -> Result<()> {
+    use std::io::Write;
+    use zsdesk_core::model::explorer::ShellLocation;
+
+    const PING: u32 = WM_APP + 311;
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == PING {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, wp.0 as isize); }
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    fn exercise_zip(root: &Path, desktop: &str) -> Result<serde_json::Value> {
+        unsafe { OleInitialize(None)?; }
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) { unsafe { OleUninitialize(); } }
+        }
+        let _com = Apartment;
+        let _desktop = Environment::set("ZSDESK_MENU_TEST_DESKTOP", desktop);
+        // Start even the worker's auxiliary Shell progress thread on the
+        // test desktop, not just its main thread.
+        let _station = Environment::set("ZSDESK_MENU_TEST_STATION", current_station_name()?);
+        let _workspace = Environment::set("ZSDESK_MENU_ROOT", root.join("workers"));
+        let _probe = Environment::set("ZSDESK_MENU_TEST_PROBE", "compress-zip");
+        let folder = root.join("files");
+        fs::create_dir(&folder)?;
+        let source = folder.join("测试 大文件.bin");
+        let archive = source.with_extension("zip");
+        let _files = Fixtures(vec![source.clone(), archive.clone()]);
+        const BLOCKS: usize = 1024;
+        let block: Vec<u8> = (0..65536u32).map(|i| ((i * 37) ^ (i >> 5)) as u8).collect();
+        {
+            let mut file = fs::File::create_new(&source)?;
+            for _ in 0..BLOCKS { file.write_all(&block)?; }
+        }
+        let pidl = zsdesk_windows::shell::pidl::location_pidl(&ShellLocation::Path(source.clone()))
+            .context("test file PIDL")?;
+        let module = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
+        let class = w!("ZSDesk.Test.ZipParent");
+        unsafe {
+            RegisterClassW(&WNDCLASSW {
+                hInstance: module, lpfnWndProc: Some(proc), lpszClassName: class, ..Default::default()
+            });
+        }
+        let owner = Owner(unsafe {
+            CreateWindowExW(WS_EX_NOACTIVATE, class, w!("ZIP fixture"), WS_OVERLAPPEDWINDOW,
+                20, 20, 640, 480, None, None, Some(module), None)?
+        });
+        unsafe { let _ = ShowWindow(owner.0, SW_SHOWNOACTIVATE); }
+        let _pool = PoolCleanup;
+        let mut pings = 0usize;
+        // Only address the fixture worker's own ZIP progress dialog on this
+        // private desktop, never any other application's file transfer UI.
+        fn cancel_zip(pid: u32) -> Result<bool> {
+            unsafe extern "system" fn find_button(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
+                let mut name = [0u16; 40];
+                let n = unsafe { GetClassNameW(hwnd, &mut name) }.max(0) as usize;
+                if !unsafe { IsWindowVisible(hwnd) }.as_bool() ||
+                    String::from_utf16_lossy(&name[..n]) != "Button" { return true.into(); }
+                // Modern Windows hosts a nested button with ID 0.
+                let n = unsafe { GetWindowTextW(hwnd, &mut name) }.max(0) as usize;
+                let title = String::from_utf16_lossy(&name[..n]).replace('&', "");
+                if unsafe { GetDlgCtrlID(hwnd) } == IDCANCEL.0 ||
+                    matches!(title.to_lowercase().as_str(), "取消" | "cancel") {
+                    unsafe { *(data.0 as *mut HWND) = hwnd; }
+                    return false.into();
+                }
+                true.into()
+            }
+            let mut after = None;
+            while let Ok(dialog) = unsafe { FindWindowExW(None, after, w!("#32770"), None) } {
+                after = Some(dialog);
+                let mut actual = 0;
+                unsafe { GetWindowThreadProcessId(dialog, Some(&mut actual)); }
+                if actual != pid || !unsafe { IsWindowVisible(dialog) }.as_bool() { continue; }
+                let mut title = [0u16; 160];
+                let n = unsafe { GetWindowTextW(dialog, &mut title) } as usize;
+                if !String::from_utf16_lossy(&title[..n]).contains("ZIP") { continue; }
+                let mut button = HWND::default();
+                let _ = unsafe { EnumChildWindows(Some(dialog), Some(find_button), LPARAM(&mut button as *mut _ as isize)) };
+                if button.is_invalid() || unsafe { GetAncestor(button, GA_ROOT) } != dialog { continue; }
+                unsafe { GetWindowThreadProcessId(button, Some(&mut actual)); }
+                if actual != pid { continue; }
+                unsafe { PostMessageW(Some(button), BM_CLICK, WPARAM(0), LPARAM(0))?; }
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        for (approve, cancel) in [(false, false), (true, true), (true, false)] {
+            let mut cancel_sent = false;
+            if cancel {
+                // Windows itself delays showing IProgressDialog. Keep the
+                // cancellation job alive past that delay without allocating
+                // a multi-GiB test file. The completion job uses the original
+                // 64 MiB payload for a full independent read-back below.
+                let file = fs::OpenOptions::new().write(true).open(&source)?;
+                let mut bytes=0;
+                unsafe { DeviceIoControl(HANDLE(file.as_raw_handle()), FSCTL_SET_SPARSE,
+                    None, 0, None, 0, Some(&mut bytes), None) }?;
+                file.set_len(2u64 * 1024 * 1024 * 1024)?;
+            }
+            let mut client = Client::spawn(
+                owner.0, POINT { x: 70, y: 100 }, vec![pidl.clone()], None,
+                ContextMenuOptions { modern: true, drawn: true, ..Default::default() },
+                MenuInterceptions { file_actions:true, ..Default::default() }, Mode::More,
+            )?;
+            let pid = client.pid().context("missing menu worker")?;
+            ensure!(pid != std::process::id(), "ZIP ran in the parent process");
+            let mut temporary_owner = None;
+            let mut approvals = 0;
+            let mut changed_before_approval = false;
+            let deadline = Instant::now() + Duration::from_secs(90);
+            let outcome = loop {
+                let result = client.poll(&mut |invoke| {
+                    if !invoke { return true; }
+                    approvals += 1;
+                    // Check before sending the decision, not after the child can start.
+                    changed_before_approval = !fs::read_dir(&folder).is_ok_and(|mut items| {
+                        items.next().is_some_and(|item| item.is_ok_and(|e| e.path() == source))
+                            && items.next().is_none()
+                    });
+                    approve && !changed_before_approval
+                });
+                if let Some(status) = &client.last_status {
+                    if status.phase == "validate" && status.before_invoke {
+                        ensure!(status.window != 0, "missing temporary menu owner at validation");
+                        temporary_owner = Some(HWND(status.window as *mut _));
+                    }
+                    if status.phase == "compressing" {
+                        ensure!(approve && client.committed && approvals == 1, "compression before approval");
+                        ensure!(status.window == 0 && status.created.is_empty(), "stale menu or premature result");
+                        let old = temporary_owner.context("no pre-compression menu owner")?;
+                        ensure!(!unsafe { IsWindow(Some(old)) }.as_bool(), "temporary menu owner still alive");
+                        pings += 1;
+                        unsafe { PostMessageW(Some(owner.0), PING, WPARAM(pings), LPARAM(0))?; }
+                        pump(0);
+                        ensure!(unsafe { GetWindowLongPtrW(owner.0, GWLP_USERDATA) } == pings as isize,
+                            "file window did not dispatch a message during compression");
+                        if cancel && !cancel_sent {
+                            cancel_sent = cancel_zip(pid)?;
+                        }
+                    }
+                }
+                if let Some(result) = result { break result; }
+                ensure!(Instant::now() < deadline, "ZIP worker timed out");
+                pump(0);
+                client.wait_for_progress(10);
+            };
+            ensure!(!changed_before_approval && approvals == 1, "unexpected ZIP authorization sequence");
+            let created = client.created_items();
+            if !approve {
+                ensure!(matches!(&outcome, Ok(MenuOutcome::Dismissed))
+                    || outcome.as_ref().is_err_and(|e| failure_code(e) == windows::Win32::Foundation::E_ABORT),
+                    "unexpected refusal result: {outcome:?}");
+                ensure!(!client.committed && created.is_empty() && !archive.exists()
+                    && fs::read_dir(&folder)?.count() == 1, "a refused request wrote files");
+            } else if cancel {
+                ensure!(cancel_sent && matches!(outcome,Ok(MenuOutcome::Dismissed)),
+                    "native ZIP cancellation did not finish: sent={cancel_sent} result={outcome:?}");
+                ensure!(created.is_empty() && !archive.exists() && fs::read_dir(&folder)?.count() == 1,
+                    "cancelled ZIP left a partial result");
+                fs::OpenOptions::new().write(true).open(&source)?.set_len((BLOCKS * block.len()) as u64)?;
+            } else {
+                ensure!(outcome? == MenuOutcome::ShellInvoked && pings > 0, "missing live compression phase");
+                ensure!(created.len() == 1 && created[0].path == archive && !created[0].rename,
+                    "wrong created-item notification");
+            }
+        }
+        let mut zip = zip::ZipArchive::new(fs::File::open(&archive)?)?;
+        ensure!(zip.len() == 1 && fs::read_dir(&folder)?.count() == 2, "unexpected entries or staging files");
+        let mut member = zip.by_index(0)?;
+        ensure!(member.name() == "测试 大文件.bin" && member.size() == (BLOCKS * block.len()) as u64);
+        let mut actual = vec![0; block.len()];
+        for _ in 0..BLOCKS {
+            member.read_exact(&mut actual)?;
+            ensure!(actual == block, "ZIP contents changed");
+        }
+        ensure!(member.read(&mut actual)? == 0, "unexpected trailing data");
+        Ok(serde_json::json!({"bytes":member.size(),"parent_messages":pings,
+            "menu_owner_destroyed":true,"refusal_left_no_files":true,"zip_verified":true}))
+    }
+
+    let output = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?);
+    ensure!(output.is_absolute() && output.parent().is_some(), "fixture directory required");
+    fs::create_dir_all(&output)?;
+    let tag = format!("{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos());
+    let root = output.join(format!("large-zip-{tag}"));
+    fs::create_dir(&root)?;
+    let name = format!("ZSDesk.ZipTest.{tag}");
+    let handle = unsafe { CreateDesktopW(wide(&name).as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x000f00ff, std::ptr::null()) };
+    ensure!(!handle.is_null(), "private ZIP test desktop unavailable");
+    let raw = handle as usize;
+    let target = root.clone();
+    let result = thread::spawn(move || {
+        ensure!(unsafe { SetThreadDesktop(raw as *mut c_void) } != 0, "cannot attach ZIP test desktop");
+        exercise_zip(&target, &name)
+    }).join().map_err(|_| anyhow::anyhow!("ZIP regression panicked")).and_then(|v| v);
+    let closed = unsafe { CloseDesktop(handle) } != 0;
+    let report = serde_json::json!({"checks":result.as_ref().map_err(|e|format!("{e:#}")),
+        "desktop_closed":closed,"desktop_switched":false,"workers_retired":pending_workers()==0});
+    fs::write(root.join("verification.current.json"), serde_json::to_vec_pretty(&report)?)?;
+    println!("{report}");
+    result?;
+    ensure!(closed && pending_workers() == 0, "ZIP test worker or desktop was left open");
+    Ok(())
+}

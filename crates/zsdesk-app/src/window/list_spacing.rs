@@ -3,6 +3,10 @@
 use super::*;
 use zsdesk_core::model::explorer::{ExplorerUi, FileListSpacing};
 
+#[cfg(test)]
+#[path = "list_icon_pixels.rs"]
+mod pixels;
+
 pub(super) fn keep_gutter(ui: &ExplorerUi) -> bool {
     ui.interface_text_percent != 100
         && ui.file_list_spacing == FileListSpacing::System
@@ -25,6 +29,9 @@ impl WindowState {
         if self.session.ui.interface_text_percent != 100 || self.file_layout.enabled() {
             self.apply_content_font();
             self.schedule_file_layout();
+        } else if matches!(self.view_mode.0, 2 | 4) {
+            // Windows 10 can keep a classic list even at default text size.
+            file_layout::refresh_view_icons(self.view_hwnd);
         }
         if keep_gutter(&self.session.ui) && self.picker.is_none() && !self.columns.active {
             self.relayout();

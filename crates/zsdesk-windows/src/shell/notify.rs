@@ -36,6 +36,15 @@ impl ChangeNotify {
     pub fn renames(hwnd: HWND, message: u32, folder: Vec<u8>) -> Option<Self> {
         Self::register_events(hwnd, message, &[folder], false, (SHCNE_RENAMEITEM.0 | SHCNE_RENAMEFOLDER.0) as i32)
     }
+    /// One Shell subscription for all tabs. Do not ask for recursive
+    /// filesystem interrupts on drives or create a watcher per directory.
+    pub fn folder_renames(hwnd: HWND, message: u32) -> Option<Self> {
+        let mut desktop = 0u16; // Desktop's absolute PIDL is just a terminator.
+        let entry = SHChangeNotifyEntry { pidl: (&mut desktop as *mut u16).cast(), fRecursive: BOOL::from(true) };
+        let id = unsafe { SHChangeNotifyRegister(hwnd, SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+            SHCNE_RENAMEFOLDER.0 as i32, message, 1, &entry) };
+        (id != 0).then(|| Self(vec![id]))
+    }
     fn register_events(hwnd: HWND, message: u32, folders: &[Vec<u8>], recursive: bool, events: i32) -> Option<Self> {
         if folders.is_empty() { return None; }
         let mut sources=SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery;

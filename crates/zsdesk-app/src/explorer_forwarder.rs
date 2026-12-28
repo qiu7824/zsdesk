@@ -152,14 +152,17 @@ pub fn owns_integration(profile:&Path)->bool{
 /// the resident listener even when the last file window closes.
 pub(crate) fn permanent_enabled(profile:&Path)->bool{
     !crate::edition::desktop_only() && owns_integration(profile)
-        && crate::storage::load(profile).is_ok_and(|session|session.ui.forward_unhandled_windows)
+        && crate::storage::background_options(profile).permanent
 }
 fn forwarding_policy(registered:bool,window_open:bool,permanent:bool,temporary:bool)->bool{
     if registered{permanent}else{window_open&&temporary}
 }
 pub(crate) fn enabled(profile:&Path)->bool{
-    !crate::edition::desktop_only()&&crate::storage::load(profile).is_ok_and(|session|
-        forwarding_policy(owns_integration(profile),find_target(profile).is_some(),session.ui.forward_unhandled_windows,session.ui.forward_while_running))
+    !crate::edition::desktop_only()&&enabled_for(profile,owns_integration(profile),crate::storage::background_options(profile))
+}
+pub(crate) fn enabled_for(profile:&Path,owned:bool,options:crate::storage::BackgroundOptions)->bool{
+    forwarding_policy(owned,!owned && options.temporary && find_target(profile).is_some(),
+        options.permanent,options.temporary)
 }
 struct Apartment;
 impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}
@@ -772,11 +775,14 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
 // One writer per worker. A restarted worker publishes its initial state even
 // when the previous worker stopped with identical counters.
 #[derive(Default)]
-struct ForwardingStatus {
+pub(crate) struct ForwardingStatus {
     last: Option<(bool, u64, Option<String>, Option<u32>)>,
     retry_after: Option<Instant>,
 }
 impl ForwardingStatus {
+    pub(crate) fn disabled(&mut self,profile:&Path){
+        self.publish(profile,false,0,None,None);
+    }
     fn publish(&mut self, profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard_pid:Option<u32>){
         let state = (active, forwarded, error.map(str::to_owned), guard_pid);
         if self.last.as_ref() == Some(&state) && self.retry_after.is_none_or(|at| Instant::now() < at) {

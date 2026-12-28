@@ -70,6 +70,64 @@ fn configure(hwnd:HWND,state:&mut State)->Result<bool>{
 fn window_scoped(visible:bool,login:bool,resident_integration:bool)->bool{
     !visible && !login && !resident_integration
 }
+
+// A search shortcut does not by itself require any shell hooks. Reuse the
+// resident STA's settings tick, including when a switch is enabled at runtime.
+#[derive(Default)]
+struct Integrations {
+    win_e: Option<crate::win_e_bridge::Bridge>,
+    dialogs: Option<crate::file_dialog_takeover::Bridge>,
+    inactive_dialogs: Option<(bool,bool)>,
+    folders: Option<crate::explorer_forwarder::Bridge>,
+    inactive: crate::explorer_forwarder::ForwardingStatus,
+}
+impl Integrations {
+    fn refresh(&mut self, state: &mut State) -> Result<()> {
+        use crate::explorer_forwarder as folders;
+        let profile = &state.profile;
+        let default = folders::same_path(&std::path::absolute(profile)?, &std::path::absolute(crate::storage::config_path())?);
+        let registered = default && folders::owns_integration(profile);
+        let options = crate::storage::background_options(profile);
+        let dialogs = options.open || options.save;
+        let forwarding = default && folders::enabled_for(profile,registered,options);
+        if self.dialogs.as_ref().is_some_and(|bridge|bridge.finished()) {
+            self.dialogs = None;
+        }
+        if self.dialogs.is_none() {
+            use crate::file_dialog_takeover::Bridge;
+            if dialogs && !Bridge::occupied() {
+                self.dialogs = Bridge::start(profile)?;
+                self.inactive_dialogs = None;
+            } else if self.inactive_dialogs != Some((options.open,options.save)) {
+                self.inactive_dialogs = Some((options.open,options.save));
+                let _=Bridge::inactive(profile,options);
+            }
+        }
+        // Let the dialog worker drain in-flight confirmations on disable.
+        // Forwarding has its own fail-open guard and can be stopped directly.
+        if forwarding {
+            if self.folders.is_none() {
+                self.folders = folders::Bridge::start(profile)?;
+                self.inactive = Default::default();
+            }
+        } else if default {
+            self.folders = None;
+            self.inactive.disabled(profile);
+        }
+        let win_e = default && std::env::current_exe().is_ok_and(|exe|crate::win_e_bridge::owned(&exe));
+        if !win_e {
+            self.win_e = None;
+        } else if self.win_e.is_none() {
+            self.win_e = crate::win_e_bridge::Bridge::start(profile).unwrap_or_else(|error| {
+                crate::win_e_bridge::report_error(profile, &format!("{error:#}")); None
+            });
+        }
+        state.resident_integration = dialogs || (registered && forwarding);
+        state.persistent = dialogs || registered || forwarding ||
+            control::load(profile).is_ok_and(|c|c.preferences.enabled);
+        Ok(())
+    }
+}
 unsafe extern "system" fn proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
     if message==WM_NCCREATE{
         let create=unsafe{&*(lp.0 as*const CREATESTRUCTW)};unsafe{SetWindowLongPtrW(hwnd,GWLP_USERDATA,create.lpCreateParams as isize)};return LRESULT(1);
@@ -105,11 +163,6 @@ unsafe extern "system" fn proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESU
     }
     if message==WM_TIMER&&wp.0==LIFETIME_TIMER{
         let state=unsafe{&mut*pointer};let visible=super::popup::is_open();
-        if state.lifetime_check.elapsed()>=std::time::Duration::from_secs(1){
-            state.lifetime_check=std::time::Instant::now();
-            state.resident_integration=resident_integration(&state.profile);
-            state.persistent=state.resident_integration||control::load(&state.profile).is_ok_and(|configuration|configuration.preferences.enabled)||super::needs_background(&state.profile);
-        }
         let scoped = window_scoped(visible, state.start_with_windows, state.resident_integration);
         if !visible && crate::runtime::stop_unowned_background(scoped){
             let _=unsafe{DestroyWindow(hwnd)};return LRESULT(0);
@@ -139,21 +192,60 @@ pub(super) fn run(profile:PathBuf,action:Action,instance:&control::Instance)->Re
     let mut state=Box::new(State{profile,registered:false,registration_id:HOTKEY,hotkey:String::new(),error:None,persistent:false,start_with_windows:false,resident_integration:false,visible:false,lifetime_check:std::time::Instant::now()});
     let hwnd=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,class,w!("ZSdesk"),WS_POPUP,0,0,0,0,None,None,Some(module),Some((&mut*state as*mut State).cast()))}?;
     struct Window(HWND);impl Drop for Window{fn drop(&mut self){if unsafe{IsWindow(Some(self.0))}.as_bool(){let _=unsafe{DestroyWindow(self.0)};}}}let _window=Window(hwnd);
-    state.persistent=configure(hwnd,&mut state)?;let listener=instance.listen_native(hwnd,EVENT)?;
-    let mut forwarder=crate::explorer_forwarder::Bridge::start(&state.profile)?;
+    state.persistent=configure(hwnd,&mut state)?;
+    let mut integrations=Integrations::default();
+    integrations.refresh(&mut state)?;
+    let commands=instance.command_handles();
     unsafe{SetTimer(Some(hwnd),LIFETIME_TIMER,250,None);}
-    let mut msg=MSG::default();while unsafe{GetMessageW(&mut msg,None,0,0)}.0>0{
-        if msg.hwnd==hwnd&&msg.message==WM_TIMER&&msg.wParam.0==LIFETIME_TIMER{
-            if let Some(bridge)=forwarder.as_mut(){bridge.poll();}
+    // The same STA services the named command events and its message queue.
+    // Drain bounded batches so neither continuous input nor a command burst
+    // can starve the other source.
+    let mut msg=MSG::default();
+    'pump: loop {
+        let result=unsafe{MsgWaitForMultipleObjectsEx(Some(&commands),u32::MAX,QS_ALLINPUT,MWMO_INPUTAVAILABLE)};
+        if result==windows::Win32::Foundation::WAIT_FAILED {return Err(windows::core::Error::from_thread().into());}
+        if (result.0 as usize)<commands.len() {
+            unsafe{PostMessageW(Some(hwnd),EVENT,WPARAM(result.0 as usize),LPARAM(0))?;}
         }
-        unsafe{let _=TranslateMessage(&msg);DispatchMessageW(&msg);}
+        for _ in 0..64 {
+            if !unsafe{PeekMessageW(&mut msg,None,0,0,PM_REMOVE)}.as_bool(){break;}
+            if msg.message==WM_QUIT{break 'pump;}
+            if msg.hwnd==hwnd {
+                let tick=msg.message==WM_TIMER && msg.wParam.0==LIFETIME_TIMER;
+                let reload=msg.message==EVENT && control::action_for_index(msg.wParam.0)==Some("reload");
+                if reload || (tick && state.lifetime_check.elapsed()>=std::time::Duration::from_secs(1)) {
+                    state.lifetime_check=std::time::Instant::now();
+                    if let Err(error)=integrations.refresh(&mut state) {
+                        control::write_status(&state.profile,Some(&error.to_string()),state.visible,&state.hotkey,state.registered);
+                    }
+                }
+                if tick {if let Some(bridge)=integrations.folders.as_mut(){bridge.poll();}}
+            }
+            unsafe{let _=TranslateMessage(&msg);DispatchMessageW(&msg);}
+        }
     }
-    drop(forwarder);
-    drop(listener);zsdesk_windows::shell::file_transfer::persist_thread_clipboard()?;Ok(())
+    drop(integrations);
+    zsdesk_windows::shell::file_transfer::persist_thread_clipboard()?;Ok(())
 }
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn resident_commands_share_the_sta_wait_and_retain_action_order() -> Result<()> {
+        let profile=std::env::temp_dir().join(format!("zsdesk-command-wait-{}.json",std::process::id()));
+        let owner=control::Instance::acquire(&profile)?.context("command owner")?;
+        let handles=owner.command_handles();
+        for (i,action) in ["open","settings","rebuild","reload","stop"].iter().enumerate(){
+            anyhow::ensure!(control::signal(&profile,action)?);
+            let ready=unsafe{MsgWaitForMultipleObjectsEx(Some(&handles),1000,QS_ALLINPUT,MWMO_INPUTAVAILABLE)};
+            assert_eq!(ready.0 as usize,i);
+            assert_eq!(control::action_for_index(i),Some(*action));
+        }
+        drop(owner);
+        assert!(!control::running(&profile));
+        assert!(!control::signal(&profile,"open")?);
+        Ok(())
+    }
     #[test]
     fn file_dialog_takeover_on_first_launch_and_after_settings_changes() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("zsdesk-picker-lifetime-{}", std::process::id()));

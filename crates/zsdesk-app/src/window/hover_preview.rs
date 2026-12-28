@@ -43,15 +43,24 @@ impl Worker {
         let thread=thread::Builder::new().name("zsdesk-item-hit-test".into()).spawn(move||worker_main(owner,work,message)).ok()?;
         Some(Self{shared,thread:Some(thread)})
     }
-    fn request(&self,request:Request) {
-        self.submit(request.generation,Work::Identify(request));
+    fn request(&self,request:Request) -> bool {
+        self.submit(request.generation,Work::Identify(request))
     }
-    fn submit(&self,generation:u64,request:Work) {
+    fn submit(&self,generation:u64,request:Work) -> bool {
         if let Ok(mut mailbox)=self.shared.mailbox.lock() {
-            if mailbox.stop {return;}
+            if mailbox.stop {return false;}
             mailbox.generation=generation;mailbox.reply=None;mailbox.request=Some(request);
             self.shared.ready.notify_one();
+            return true;
         }
+        false
+    }
+    fn identify(slot:&mut Option<Self>,owner:HWND,message:u32,request:Request)->bool {
+        if slot.as_ref().is_some_and(|worker|worker.request(request)){return true;}
+        // Timeout and submission are serialized by the mailbox lock. A
+        // request racing retirement is resubmitted to the replacement.
+        *slot=Self::new(owner,message);
+        slot.as_ref().is_some_and(|worker|worker.request(request))
     }
     fn cancel(&self,generation:u64) {
         if let Ok(mut mailbox)=self.shared.mailbox.lock() {
@@ -63,7 +72,6 @@ impl Worker {
             mailbox.stop=true;mailbox.request=None;mailbox.reply=None;self.shared.ready.notify_one();
         }
     }
-    fn stopped(&self)->bool {self.shared.mailbox.lock().map_or(true,|m|m.stop)}
     fn finished(&self)->bool {self.thread.as_ref().is_none_or(JoinHandle::is_finished)}
     fn take(&self)->Option<Reply> {self.shared.mailbox.lock().ok()?.reply.take()}
 }
@@ -154,11 +162,9 @@ impl HoverPreview {
         let (request,_)=self.candidate.unwrap();
         let dwell=if info {Duration::from_millis(400)} else {DWELL};
         if !self.sent && request.created.elapsed()>=dwell {
-            if self.worker.as_ref().is_some_and(|worker|worker.stopped() && worker.finished()) {self.worker=None;}
-            if self.worker.is_none() {self.worker=Worker::new(self.owner,READY);}
-            if let Some(worker)=self.worker.as_ref().filter(|worker|!worker.stopped()) {
-                let request=Request{created:Instant::now(),..request};
-                self.candidate=Some((request,identity));worker.request(request);self.sent=true;
+            let request=Request{created:Instant::now(),..request};
+            if Worker::identify(&mut self.worker,self.owner,READY,request) {
+                self.candidate=Some((request,identity));self.sent=true;
             } else {self.reset(preview);}
         }
         if self.sent {
@@ -186,8 +192,7 @@ impl HoverPreview {
                     && contains(hit.bounds,point) && !busy(self.owner);
                 if let Some(path)=path.filter(|_|still_current) {
                     if info {
-                        if let Some(worker)=&self.worker {
-                            worker.submit(self.generation,Work::ReadInfo(hit,path));
+                        if self.worker.as_ref().is_some_and(|worker|worker.submit(self.generation,Work::ReadInfo(hit,path))) {
                             return ours;
                         }
                         self.reset(preview);return ours;
@@ -262,7 +267,11 @@ fn worker_main(owner:isize,shared:Arc<Shared>,message:u32) {
         let (generation,work)={
             let Ok(mut mailbox)=shared.mailbox.lock() else {break;};
             while !mailbox.stop && mailbox.request.is_none() {
-                let Ok(next)=shared.ready.wait(mailbox) else {return;};mailbox=next;
+                let Ok((next,timeout))=shared.ready.wait_timeout(mailbox,Duration::from_secs(15)) else {return;};mailbox=next;
+                if timeout.timed_out() && mailbox.request.is_none() {
+                    mailbox.stop=true;
+                    return;
+                }
             }
             if mailbox.stop {break;} (mailbox.generation,mailbox.request.take().unwrap())
         };
@@ -390,10 +399,9 @@ impl MiddleClick{
         let Some(context)=context else{self.down=None;return false;};
         if msg.message==WM_MBUTTONDOWN{self.down=Some(point);return true;}
         if !self.down.take().is_some_and(|start|near(start,point)){return true;}
-        if self.worker.as_ref().is_some_and(Worker::finished){self.worker=None;}
-        if self.worker.is_none(){self.worker=Worker::new(self.owner,MIDDLE_READY);}
         self.generation=self.generation.wrapping_add(1);
-        if let Some(worker)=&self.worker{let created=Instant::now();worker.request(Request{generation:self.generation,view:context.view.0 as isize,bounds:context.bounds,point,created});self.pending=Some((context,created));}
+        let created=Instant::now();
+        if Worker::identify(&mut self.worker,self.owner,MIDDLE_READY,Request{generation:self.generation,view:context.view.0 as isize,bounds:context.bounds,point,created}){self.pending=Some((context,created));}
         true
     }
     fn ctrl_click(&mut self,msg:&MSG,slot:&Slot)->bool{

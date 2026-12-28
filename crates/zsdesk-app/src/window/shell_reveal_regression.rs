@@ -223,6 +223,21 @@ fn native_forwarded_burst_opens_one_tab_and_confirms_late_selection() -> Result<
             let busy = unsafe { SendMessageW(hwnd, WM_COPYDATA, None, Some(LPARAM(&packet as *const _ as isize))) };
             ensure!(busy.0 == crate::instance::OPEN_BUSY as isize && held.as_ref().unwrap().open_inbox.is_empty(),
                 "reentrant request must report busy without queueing");
+            // The runtime worker can post into the same FIFO even while
+            // this STA is inside a Shell operation and not pumping messages.
+            let raw=hwnd.0 as isize;
+            let token=unsafe{GetPropW(hwnd,open_inbox::MARKER)}.0 as usize;
+            let profile=held.as_ref().unwrap().config_path.clone();
+            let path=folder.clone();
+            let worker=thread::spawn(move||{
+                let target=HWND(raw as *mut _);
+                let request=||crate::instance::OpenRequest{location:ShellLocation::Path(path.clone()),selection:None,selections:Vec::new()};
+                assert_eq!(open_inbox::deliver(target,token,&profile.with_extension("other"),Some(request()),&[]),None);
+                assert_eq!(open_inbox::deliver(target,token.wrapping_add(1),&profile,Some(request()),&[]),None);
+                open_inbox::deliver(target,token,&profile,Some(request()),&[path.into_os_string()])
+            });
+            ensure!(worker.join().ok()==Some(Some(true)) && held.as_ref().unwrap().open_inbox.len()==1,
+                "busy UI rejected an in-process launch");
         }
         let began = Instant::now();
         for _ in 0..48 { ensure!(send(COPYDATA_TAG, &open), "burst refused"); }

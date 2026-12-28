@@ -126,6 +126,121 @@ fn gesture_header_edit_and_changed_source_keep_their_native_contract()->Result<(
 }
 
 #[test]
+fn native_list_blank_release_reaches_both_navigation_modes() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let point = POINT { x: 60, y: 180 };
+    for single in [true, false] {
+        {
+            let mut guard = fixture.slot.borrow_mut();
+            let state = guard.as_mut().unwrap();
+            state.session.tabs[0].navigate(ShellLocation::Path(std::env::temp_dir()));
+            state.session.ui.single_click_blank_up = single;
+            state.session.ui.double_click_blank_up = !single;
+        }
+        let mut clicks = BlankClicks::default();
+        let down = fixture.event(WM_LBUTTONDOWN, 100, 1, point)?;
+        let up = fixture.event(WM_LBUTTONUP, 120, 0, point)?;
+        ensure!(!blank_double_click(&fixture.slot, &down, &mut clicks));
+        // Dispatch a real ListView press. Its internal marquee loop may
+        // remove the release before the application's next GetMessage.
+        unsafe {
+            PostMessageW(Some(fixture.view), WM_LBUTTONUP, up.wParam, up.lParam)?;
+        }
+        clicks.dispatch(&fixture.slot, &down);
+        let mut outer = MSG::default();
+        if unsafe { PeekMessageW(&mut outer, Some(fixture.view), WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) }.as_bool() {
+            ensure!(!blank_double_click(&fixture.slot, &outer, &mut clicks));
+            unsafe { DispatchMessageW(&outer); }
+        }
+        if !single {
+            ensure!(fixture.ticket().is_none(), "first click navigated in double-click mode");
+            let second = fixture.event(WM_LBUTTONDBLCLK, 160, 1, point)?;
+            ensure!(blank_double_click(&fixture.slot, &second, &mut clicks), "lost double-click");
+        }
+        let message = fixture.ticket().context("lost blank click after native list dispatch")?;
+        ensure!(matches!(take(fixture.owner, message.wParam.0).map(|e| e.intent),
+            Some(Intent::Action(action)) if action == Command::Up.id() as usize));
+        ensure!(fixture.ticket().is_none(), "one gesture navigated twice");
+
+        let mut clicks = BlankClicks::default();
+        ensure!(!blank_double_click(&fixture.slot, &down, &mut clicks));
+        let away = fixture.event(WM_MOUSEMOVE, 105, 1, POINT { x: point.x + 48, ..point })?;
+        unsafe {
+            PostMessageW(Some(fixture.view), WM_MOUSEMOVE, WPARAM(1), away.lParam)?;
+            PostMessageW(Some(fixture.view), WM_MOUSEMOVE, WPARAM(1), down.lParam)?;
+            PostMessageW(Some(fixture.view), WM_LBUTTONUP, up.wParam, up.lParam)?;
+        }
+        clicks.dispatch(&fixture.slot, &down);
+        while unsafe { PeekMessageW(&mut outer, Some(fixture.view), WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE) }.as_bool() {
+            ensure!(!blank_double_click(&fixture.slot, &outer, &mut clicks));
+            unsafe { DispatchMessageW(&outer); }
+        }
+        ensure!(clicks.last.is_none() && fixture.ticket().is_none(),
+            "dragging away and back was treated as a click");
+
+        let mut bounds = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
+        ensure!(unsafe {
+            SendMessageW(fixture.view, LVM_GETITEMRECT, None,
+                Some(LPARAM((&mut bounds as *mut RECT) as isize)))
+        }.0 != 0);
+        let file = POINT { x: 12, y: (bounds.top + bounds.bottom) / 2 };
+        for (at, keys) in [(file, 0), (point, 4), (point, 8)] {
+            for (kind, time, buttons) in [(WM_LBUTTONDOWN, 200, 1), (WM_LBUTTONUP, 220, 0),
+                (WM_LBUTTONDBLCLK, 240, 1), (WM_LBUTTONUP, 260, 0)] {
+                let event = fixture.event(kind, time, buttons | keys, at)?;
+                ensure!(!blank_double_click(&fixture.slot, &event, &mut clicks));
+            }
+            ensure!(fixture.ticket().is_none(), "file or modified click navigated");
+        }
+    }
+    Ok(())
+}
+
+/// Exercise the child control which receives actual mouse input, including
+/// Shell views that run a nested message loop for rectangle selection.
+pub(super) fn dispatch_folder_click(slot: &Slot, single: bool) -> Result<()> {
+    let view = slot.borrow().as_ref().unwrap().view_hwnd;
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(view, &mut rect)?; }
+    let mut point = POINT { x: rect.right - 40, y: rect.bottom - 40 };
+    unsafe { ClientToScreen(view, &mut point) }.ok()?;
+    let mut target = view;
+    let mut client = point;
+    for _ in 0..32 {
+        client = point;
+        unsafe { ScreenToClient(target, &mut client) }.ok()?;
+        let child = unsafe { ChildWindowFromPointEx(target, client, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED) };
+        if child.is_invalid() || child == target { break; }
+        target = child;
+    }
+    ensure!(target != view, "no file view child at blank point");
+    let mut class = [0u16; 64];
+    let size = unsafe { GetClassNameW(target, &mut class) } as usize;
+    let class = String::from_utf16_lossy(&class[..size]);
+    println!("dispatch blank click single={single} child={class}");
+    let down = MSG {
+        hwnd: target, message: WM_LBUTTONDOWN, time: 100, pt: point, wParam: WPARAM(1),
+        lParam: LPARAM(((client.x as u16 as u32) | ((client.y as u16 as u32) << 16)) as isize),
+        ..Default::default()
+    };
+    let mut clicks = BlankClicks::default();
+    ensure!(!blank_double_click(slot, &down, &mut clicks) && clicks.last.is_some(),
+        "initial blank press missed on {class}");
+    unsafe { PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), down.lParam)?; }
+    clicks.dispatch(slot, &down);
+    let mut up = MSG::default();
+    if unsafe { PeekMessageW(&mut up, Some(target), WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) }.as_bool() {
+        ensure!(!blank_double_click(slot, &up, &mut clicks));
+        clicks.dispatch(slot, &up);
+    }
+    if !single {
+        let double = MSG { message: WM_LBUTTONDBLCLK, time: 160, ..down };
+        ensure!(blank_double_click(slot, &double, &mut clicks), "double click lost on {class}");
+    }
+    Ok(())
+}
+
+#[test]
 fn raw_blank_click_pair_is_single_use_and_drag_or_disabled_mode_never_navigates()->Result<()>{
     let fixture=Fixture::new()?;let point=POINT{x:60,y:180};
     for native in [false,true]{

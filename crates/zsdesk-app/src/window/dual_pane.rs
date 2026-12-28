@@ -15,6 +15,7 @@ pub(super) struct InactivePane {
     pub(super) browser: Option<ExplorerBrowserHost>,
     browser_source: usize,
     pub(super) folder_sizes: folder_sizes::FolderSizes,
+    pub(super) folder_watch: Option<folder_sizes::FilesystemWatch>,
     pub(super) media:media_sort::MediaSort,
     view_hwnd: HWND,
     navigation_epoch: u64,
@@ -41,12 +42,12 @@ pub(super) struct InactivePane {
     fast_restore: Option<global_search::SelectionRestore>,
     wheel_remainder: i32,
     deferred_selection: Option<deferred_selection::Pending>,
-    pub(super) open_requests: std::collections::VecDeque<crate::instance::OpenRequest>,
+    pub(super) open_requests: std::collections::VecDeque<open_inbox::Pending>,
 }
 
 impl Default for InactivePane {
     fn default() -> Self {
-        Self { browser:None, browser_source:0, folder_sizes:Default::default(), media:Default::default(), view_hwnd:HWND::default(), navigation_epoch:0, pending:None,
+        Self { browser:None, browser_source:0, folder_sizes:Default::default(), folder_watch:None, media:Default::default(), view_hwnd:HWND::default(), navigation_epoch:0, pending:None,
             queued:None, shown_tab:None, view_status:ViewStatus::default(),
             view_mode:(0,0), search_panel:Default::default(), search_scope:None, search_result:None,
             browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None,file_layout:Default::default(), fast_search:None, fast_generation:0, fast_submitted:None,
@@ -142,10 +143,10 @@ impl WindowState {
         Ok(browser)
     }
 
-    fn swap_pane_runtime(&mut self) {
+    pub(super) fn swap_pane_runtime(&mut self) {
         let other=&mut self.other_pane;
         macro_rules! swap { ($($field:ident),+ $(,)?) => { $(std::mem::swap(&mut self.$field,&mut other.$field);)+ }; }
-        swap!(browser,browser_source,folder_sizes,media,view_hwnd,navigation_epoch,pending,queued,shown_tab,view_status,
+        swap!(browser,browser_source,folder_sizes,folder_watch,media,view_hwnd,navigation_epoch,pending,queued,shown_tab,view_status,
             view_mode,search_panel,search_scope,search_result,browser_role,bin_contents,native_theme_dark,file_layout,fast_search,fast_generation,
             fast_submitted,fast_found,search_progress,fast_events,fast_reset_pending,fast_clearing,
             fast_restore,wheel_remainder,deferred_selection,open_requests);
@@ -211,8 +212,8 @@ impl WindowState {
             if paths.iter().all(|path|path.parent().is_some_and(|parent|crate::explorer_forwarder::same_path(parent,&destination))){
                 return Err(windows::core::Error::new(windows::core::HRESULT(0x80070057u32 as i32),zsdesk_core::i18n::text("两栏显示同一目录，无需复制或移动")));
             }
-            // Snapshot and submit one native batch. No clipboard roundtrip,
-            // recursive Rust copy, or second enumeration of selected files.
+            // One selection snapshot for the shared transfer queue. The
+            // worker enumerates descendants without touching the clipboard.
             let owner=self.other_pane.browser.as_ref().and_then(|browser|browser.view_window()).ok_or_else(||windows::core::Error::from_hresult(windows::core::HRESULT(0x8000000au32 as i32)))?;
             zsdesk_windows::shell::file_transfer::transfer_paths(owner,paths,destination,moving)
         })();
