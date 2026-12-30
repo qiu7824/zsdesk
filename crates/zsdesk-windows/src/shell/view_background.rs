@@ -34,16 +34,20 @@ fn paint_owner(hwnd:HWND)->Option<PaintOwner>{
     }
 }
 fn prepare_list_view(hwnd:HWND,colors:Colors){
+    use windows::Win32::UI::Controls::{LVM_GETBKCOLOR,LVM_GETTEXTBKCOLOR,LVM_GETTEXTCOLOR,LVM_GETEXTENDEDLISTVIEWSTYLE};
     let color=if colors.high_contrast{unsafe{GetSysColor(COLOR_WINDOW)}}else{colors.background};
     // Mask only the buffering bit: keep Shell-owned selection, checkboxes and
     // layout styles. Let the control erase within its own buffered paint.
     unsafe{
-        SendMessageW(hwnd,LVM_SETEXTENDEDLISTVIEWSTYLE,Some(WPARAM(LVS_EX_DOUBLEBUFFER as usize)),Some(LPARAM(LVS_EX_DOUBLEBUFFER as isize)));
-        SendMessageW(hwnd,LVM_SETBKCOLOR,None,Some(LPARAM(color as isize)));
-        SendMessageW(hwnd,LVM_SETTEXTBKCOLOR,None,Some(LPARAM(color as isize)));
+        let query=|msg|SendMessageW(hwnd,msg,None,None).0 as u32;
+        if query(LVM_GETEXTENDEDLISTVIEWSTYLE)&LVS_EX_DOUBLEBUFFER==0{
+            SendMessageW(hwnd,LVM_SETEXTENDEDLISTVIEWSTYLE,Some(WPARAM(LVS_EX_DOUBLEBUFFER as usize)),Some(LPARAM(LVS_EX_DOUBLEBUFFER as isize)));
+        }
+        if query(LVM_GETBKCOLOR)!=color {SendMessageW(hwnd,LVM_SETBKCOLOR,None,Some(LPARAM(color as isize)));}
+        if query(LVM_GETTEXTBKCOLOR)!=color {SendMessageW(hwnd,LVM_SETTEXTBKCOLOR,None,Some(LPARAM(color as isize)));}
         let text=if colors.high_contrast{GetSysColor(COLOR_WINDOWTEXT)}else if colors.dark{0xffffff}else{0};
-        SendMessageW(hwnd,LVM_SETTEXTCOLOR,None,Some(LPARAM(text as isize)));
-        if colors.dark && !colors.high_contrast {
+        if query(LVM_GETTEXTCOLOR)!=text {SendMessageW(hwnd,LVM_SETTEXTCOLOR,None,Some(LPARAM(text as isize)));}
+        if colors.dark && !colors.high_contrast && query(LVM_GETSELECTEDCOLUMN) as i32>=0 {
             SendMessageW(hwnd, LVM_SETSELECTEDCOLUMN, Some(WPARAM(usize::MAX)), None);
         }
     }
@@ -110,6 +114,12 @@ pub(super) fn install(view:&IShellView,colors:Rc<Cell<Colors>>,permit:ThemePermi
 /// selection visuals. The matching completion enables the queued palette.
 pub(super) fn install_pending(view:&IShellView,colors:Rc<Cell<Colors>>){install_phase(view,colors,false,None);}
 
+// The ExplorerBrowserControl is an ancestor of DefView. Hooking just the
+// view leaves the exposed frame white while Explorer replaces its children.
+pub(super) fn install_container(hwnd:HWND,colors:Rc<Cell<Colors>>){
+    install_one_phase(hwnd,colors,PaintOwner::Container,false,None);
+}
+
 #[cfg(test)]fn install_one(hwnd:HWND,colors:Rc<Cell<Colors>>,owner:PaintOwner){install_one_phase(hwnd,colors,owner,true,None);}
 #[cfg(test)]fn install_children(hwnd:HWND,colors:&Rc<Cell<Colors>>){install_children_phase(hwnd,colors,true,None);}
 
@@ -152,6 +162,24 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,id:usi
         unsafe{drop(Box::from_raw(data as*mut State));}
         return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};
     }
+    // Refresh, deletion and late Shell initialization can reset individual
+    // colors without a theme change. Keep the foreground and background
+    // paired, before the control invalidates or paints the next hot row.
+    if matches!(msg,LVM_SETBKCOLOR|LVM_SETTEXTBKCOLOR|LVM_SETTEXTCOLOR|LVM_SETSELECTEDCOLUMN){
+        let override_color={
+            let state=unsafe{&*(data as *const State)};
+            let colors=state.colors.get();
+            (state.owner==PaintOwner::ListView && colors.dark && !colors.high_contrast
+                && permitted(state.apply_theme,state.permit.as_ref())).then_some(colors.background)
+        };
+        if let Some(bg)=override_color {
+            if msg==LVM_SETSELECTEDCOLUMN {
+                return unsafe{DefSubclassProc(hwnd,msg,WPARAM(usize::MAX),lp)};
+            }
+            let color=if msg==LVM_SETTEXTCOLOR{0xffffff}else{bg};
+            return unsafe{DefSubclassProc(hwnd,msg,wp,LPARAM(color as isize))};
+        }
+    }
     if matches!(msg, WM_PAINT | WM_PRINT | WM_PRINTCLIENT | WM_NOTIFY) {
         let dark_list = {
             let state = unsafe { &*(data as *const State) };
@@ -185,8 +213,9 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,id:usi
         // Shell can restore a light sorted-column tint internally after a sort,
         // bypassing LVM_SETSELECTEDCOLUMN. Clear only the visual tint. The
         // IFolderView sort keys, header arrow and selected rows remain native.
-        if dark_list && unsafe { SendMessageW(hwnd, LVM_GETSELECTEDCOLUMN, None, None) }.0 as i32 >= 0 {
-            unsafe { SendMessageW(hwnd, LVM_SETSELECTEDCOLUMN, Some(WPARAM(usize::MAX)), None); }
+        if dark_list {
+            let colors=unsafe{(*(data as *const State)).colors.get()};
+            prepare_list_view(hwnd,colors);
         }
     }
     if msg==WM_ERASEBKGND && wp.0!=0{
@@ -194,7 +223,15 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,id:usi
         // DirectUI and ListView own both row painting and scroll buffering.
         // Filling their client DC here creates a visible blank intermediate
         // frame before their WM_PAINT, defeating that native buffering.
-        if !matches!(state.owner,PaintOwner::Container|PaintOwner::DefView){return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
+        if !matches!(state.owner,PaintOwner::Container|PaintOwner::DefView){
+            // Never publish an unthemed erase between two buffered frames.
+            // WM_PAINT remains fully owned by the native renderer.
+            if colors.dark && !colors.high_contrast &&
+                (state.owner==PaintOwner::Native || (state.owner==PaintOwner::ListView && !state.apply_theme)) {
+                return LRESULT(1);
+            }
+            return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};
+        }
         let brush=if colors.high_contrast{unsafe{GetSysColorBrush(COLOR_WINDOW)}}else{
             if state.last!=Some(colors.background){
                 let next=unsafe{CreateSolidBrush(COLORREF(colors.background))};
@@ -208,10 +245,15 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,id:usi
         let (colors,apply_theme,permit)={let state=unsafe{&*(data as*const State)};(state.colors.clone(),state.apply_theme,state.permit.clone())};let child=HWND(lp.0 as*mut _);
         if let Some(owner)=paint_owner(child){install_one_phase(child,colors.clone(),owner,apply_theme,permit.clone());}install_children_phase(child,&colors,apply_theme,permit);
     }
-    if msg==WM_THEMECHANGED{
+    if matches!(msg,WM_THEMECHANGED|WM_SETTINGCHANGE|windows::Win32::UI::WindowsAndMessaging::WM_SYSCOLORCHANGE){
         let (owner,colors,apply_theme,permit)={let state=unsafe{&*(data as*const State)};(state.owner,state.colors.clone(),state.apply_theme,state.permit.clone())};
         let result=unsafe{DefSubclassProc(hwnd,msg,wp,lp)};
-        if permitted(apply_theme,permit.as_ref())&&owner==PaintOwner::ListView{prepare_list_view(hwnd,colors.get());}return result;
+        let mut current=0;
+        if owner==PaintOwner::ListView && permitted(apply_theme,permit.as_ref())
+            && unsafe{GetWindowSubclass(hwnd,Some(procedure),id,Some(&mut current))}.as_bool() && current==data {
+            prepare_list_view(hwnd,colors.get());
+        }
+        return result;
     }
     unsafe{DefSubclassProc(hwnd,msg,wp,lp)}
 }
@@ -248,6 +290,38 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,id:usi
         canvas.fill(sentinel);
         assert_eq!(unsafe{SendMessageW(window.0,WM_ERASEBKGND,Some(WPARAM(canvas.dc.0 as usize)),None)},expected);
         assert_eq!(unsafe{GetPixel(canvas.dc,3,3)},expected_pixel,"application filled a native renderer's scroll surface");
+    }
+
+    #[test]
+    fn dark_native_erase_does_not_publish_a_white_frame(){
+        let window=owner();
+        let canvas=MemoryDc::new();
+        canvas.fill(0x202020);
+        let colors=Rc::new(Cell::new(Colors{background:0x202020,high_contrast:false,dark:true}));
+        install_one_phase(window.0,colors,PaintOwner::Native,false,None);
+        for _ in 0..5{
+            assert_eq!(unsafe{SendMessageW(window.0,WM_ERASEBKGND,Some(WPARAM(canvas.dc.0 as usize)),None)}.0,1);
+            assert_eq!(unsafe{GetPixel(canvas.dc,3,3)}.0,0x202020);
+        }
+    }
+
+    #[test]
+    fn dark_list_rejects_partial_shell_color_resets_but_releases_high_contrast(){
+        use windows::Win32::UI::Controls::*;
+        assert!(unsafe{InitCommonControlsEx(&INITCOMMONCONTROLSEX{dwSize:std::mem::size_of::<INITCOMMONCONTROLSEX>()as u32,dwICC:ICC_LISTVIEW_CLASSES})}.as_bool());
+        let window=Window(unsafe{CreateWindowExW(WINDOW_EX_STYLE::default(),windows::core::w!("SysListView32"),None,
+            WS_POPUP|windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(LVS_REPORT),0,0,120,80,None,None,None,None)}.unwrap());
+        let colors=Rc::new(Cell::new(Colors{background:0x202020,high_contrast:false,dark:true}));
+        install_one(window.0,colors.clone(),PaintOwner::ListView);
+        let value=|msg,color|unsafe{SendMessageW(window.0,msg,None,Some(LPARAM(color)))}.0 as u32;
+        for (set,get,incoming,wanted) in [(LVM_SETBKCOLOR,LVM_GETBKCOLOR,0xffffff,0x202020),
+            (LVM_SETTEXTCOLOR,LVM_GETTEXTCOLOR,0,0xffffff),(LVM_SETTEXTBKCOLOR,LVM_GETTEXTBKCOLOR,0xffffff,0x202020)]{
+            value(set,incoming);
+            assert_eq!(value(get,0),wanted);
+        }
+        colors.set(Colors{background:0,high_contrast:true,dark:false});
+        value(LVM_SETTEXTCOLOR,0x223344);
+        assert_eq!(value(LVM_GETTEXTCOLOR,0),0x223344);
     }
 
     #[test]

@@ -147,6 +147,7 @@ pub struct NamespaceTreeHost {
     syncing: Rc<Cell<u32>>,
     pending_sync:Rc<PendingTreeSync>,
     bounds:Cell<RECT>,
+    applied_palette:Cell<Option<(HWND,bool,bool)>>,
     libraries_visible: bool,
     spacing: NavigationSpacing,
     style: NavigationStyle,
@@ -262,7 +263,7 @@ impl NamespaceTreeHost {
         let changes = quick_access.as_ref().and_then(super::pidl::item_pidl).and_then(|pidl|
             super::notify::ChangeNotify::quick_access(parent, super::WM_QUICK_ACCESS_CHANGED, pidl));
         let host = Self { tree, events, _filter: filter, quick_access, network, network_index, _quick_access_changes: changes, advise_cookie, hwnd, last_location,
-            last_auto_expand: Cell::new(false), syncing,pending_sync,bounds:Cell::new(bounds),libraries_visible,spacing:options.spacing,style:options.style };
+            last_auto_expand: Cell::new(false), syncing,pending_sync,bounds:Cell::new(bounds),applied_palette:Cell::new(None),libraries_visible,spacing:options.spacing,style:options.style };
         if let Some(view) = host.tree_view() {
             unsafe {SetWindowSubclass(view,Some(tree_sync_subclass),SYNC_TIMER,hwnd.0 as usize)}.ok()?;
             host.pending_sync.native_tree.set(view);
@@ -366,12 +367,22 @@ impl NamespaceTreeHost {
 
     /// Applies light/dark colors to the tree.
     pub fn apply_theme(&self, dark: bool, background: u32, text: u32) {
-        crate::theme::theme_control(self.hwnd, dark);
+        use windows::Win32::UI::Controls::{TVM_GETBKCOLOR,TVM_GETTEXTCOLOR};
         if let Some(view) = self.tree_view() {
-            crate::theme::theme_control(view, dark);
+            let key=(view,dark,crate::theme::high_contrast());
+            // Replacing the tree's theme on every tab switch erases its
+            // visible rows. Only a new renderer or scheme needs that work.
+            if self.applied_palette.replace(Some(key))!=Some(key){
+                crate::theme::theme_control(self.hwnd, dark);
+                crate::theme::theme_control(view, dark);
+            }
             unsafe {
-                SendMessageW(view, TVM_SETBKCOLOR, None, Some(LPARAM(COLORREF(background).0 as isize)));
-                SendMessageW(view, TVM_SETTEXTCOLOR, None, Some(LPARAM(COLORREF(text).0 as isize)));
+                if SendMessageW(view, TVM_GETBKCOLOR,None,None).0 as u32!=background{
+                    SendMessageW(view, TVM_SETBKCOLOR, None, Some(LPARAM(COLORREF(background).0 as isize)));
+                }
+                if SendMessageW(view, TVM_GETTEXTCOLOR,None,None).0 as u32!=text{
+                    SendMessageW(view, TVM_SETTEXTCOLOR, None, Some(LPARAM(COLORREF(text).0 as isize)));
+                }
             }
         }
         self.refresh_metrics();

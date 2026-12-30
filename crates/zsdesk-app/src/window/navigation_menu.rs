@@ -222,13 +222,26 @@ fn start(
     owner: HWND,
     view: HWND,
     identity: pane_input::Identity,
-    options: ContextMenuOptions,
+    mut options: ContextMenuOptions,
     target: Target,
     keyboard: bool,
 ) -> anyhow::Result<()> {
     cancel(owner);
     context_menu::close(owner);
     let foreground = unsafe { GetForegroundWindow() };
+    // Resolve the actual tree row, never the unrelated file-pane selection.
+    if let Some(path)=crate::quick_access::target(std::slice::from_ref(&target.id)).filter(|p|p.file_name().is_some()){
+        if !valid(owner, view, identity){return Ok(());}
+        let ptr=unsafe{GetWindowLongPtrW(owner,GWLP_USERDATA)} as *const Slot;
+        if !ptr.is_null(){
+            if let Ok(slot)=unsafe{&*ptr}.try_borrow(){
+                if let Some(state)=slot.as_ref().filter(|s|s.picker.is_none()){
+                    options.pin_folder=Some(state.session.ui.pinned_folders.iter().any(|p|crate::explorer_forwarder::same_path(p,&path)));
+                    options.mark_color=true;
+                }
+            }
+        }
+    }
     let context = MenuViewContext {
         folder: None,
         results: false,
@@ -321,6 +334,13 @@ pub(super) fn poll(owner: HWND) {
         }
     };
     match action {
+        MenuOutcome::ToggleFolderPin | MenuOutcome::MarkColor => {
+            if let Some(path)=crate::quick_access::target(std::slice::from_ref(&s.pidl)){
+                if valid(owner,s.view,identity) {
+                    pane_input::post(owner,identity,pane_input::Intent::MarkFolder(path,action==MenuOutcome::ToggleFolderPin));
+                }
+            }
+        }
         MenuOutcome::Open
         | MenuOutcome::Explore
         | MenuOutcome::NewTabHere

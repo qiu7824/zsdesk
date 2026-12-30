@@ -43,7 +43,7 @@ path = "examples/enum_probe.rs"
 required-features = []
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem","Win32_UI_Controls_Dialogs","Win32_System_LibraryLoader","Win32_System_Environment","Win32_System_Threading","Win32_Security","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem","Win32_UI_Controls_Dialogs","Win32_System_LibraryLoader","Win32_System_Environment","Win32_System_Threading","Win32_Security","Win32_Security_Credentials","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
   "Data_Pdf", "Graphics_Imaging", "Storage_Streams",

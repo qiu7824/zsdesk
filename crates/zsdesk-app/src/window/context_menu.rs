@@ -44,7 +44,6 @@ struct OwnerPreferences {
     profile: PathBuf,
     normal: bool,
     results: Option<bool>,
-    mark_color: bool,
     pinned: Option<Vec<PathBuf>>,
 }
 impl WindowState{
@@ -284,12 +283,11 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
         unsafe{&*pointer}.try_borrow().ok().and_then(|slot|slot.as_ref().map(|state|{
             let ui=&state.session.ui;
             let normal=state.picker.is_none();
-            let pin=normal && !new && !catalog && pidls.len()==1 && ui.folder_pin_bar;
+            let pin=normal && !new && !catalog && pidls.len()==1;
             OwnerPreferences {
                 profile:state.config_path.clone(),
                 normal,
                 results:state.menu_source_is_results(identity.source),
-                mark_color:ui.folder_color_marks,
                 pinned:pin.then(||ui.pinned_folders.clone()),
             }
         }))
@@ -316,13 +314,9 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
     }
     if !new && !catalog && pidls.len()==1 {
         if let Some(prefs)=snapshot.filter(|s|s.normal) {
-            options.mark_color=prefs.mark_color;
-            if let Some(pinned)=prefs.pinned {
-                if let Ok(paths)=file_transfer::paths_from_pidls(&pidls){
-                    if let [path]=paths.as_slice(){
-                        options.pin_folder=Some(pinned.iter().any(|p|crate::explorer_forwarder::same_path(p,path)));
-                    }
-                }
+            if let (Some(pinned),Some(path))=(prefs.pinned,selected_paste_destination(&pidls).filter(|p|p.file_name().is_some())) {
+                options.mark_color=true;
+                options.pin_folder=Some(pinned.iter().any(|p|crate::explorer_forwarder::same_path(p,&path)));
             }
         }
     }

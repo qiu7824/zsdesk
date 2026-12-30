@@ -6,6 +6,8 @@ mod network_navigation;
 mod list_spacing_regression;
 #[path="folder_rename_regression.rs"]
 mod folder_rename_regression;
+#[path="dark_folder_regression.rs"]
+mod dark_folder_regression;
 use anyhow::ensure;
 use std::{ffi::c_void, fs, path::Path, ptr, thread, time::{Duration, Instant}};
 use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};

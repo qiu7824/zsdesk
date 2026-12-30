@@ -11,6 +11,7 @@ mod geometry;
 mod window_actions;
 mod close_prompt;
 mod tab_transfer;
+mod tab_outline;
 mod detail_columns;
 mod size_units;
 mod input;
@@ -354,6 +355,11 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
         }
         if diagnostics::dispatch(&msg){continue;}
         if picker::pre_translate(&slot,&msg){continue;}
+        if msg.message==WM_KEYDOWN && msg.wParam.0==VK_ESCAPE.0 as usize
+            && slot.try_borrow().is_ok_and(|s|s.as_ref().is_some_and(|s|s.tab_drag.is_some())){
+            unsafe{SendMessageW(hwnd,WM_CANCELMODE,None,None);}
+            continue;
+        }
         if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize
             && slot.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|w| w.address_press.is_some()))
         {
@@ -632,6 +638,7 @@ struct WindowState {
     tracking_mouse: bool,
     right_tab_press: Option<(input::TabRightAction,POINT)>,
     tab_drag: Option<TabDrag>,
+    tab_outline: Option<tab_outline::Outline>,
     bookmark_drag:Option<BookmarkDrag>,
     splitter_drag: Option<(i32, i32)>,
     bookmark_resize: Option<(i32,i32)>,
@@ -709,7 +716,7 @@ impl WindowState {
             tooltip: HWND::default(), tooltip_text: vec![0], font: HFONT::default(), gfx: None, surface: None,
             palette: Palette::light(), dark: false, mica: false, solid_caption: false, active: true, layout: ChromeLayout::default(),
             crumbs: Vec::new(), crumb_slots: Vec::new(), crumbs_for: None, address_editing: false, open_chevron: None,
-            hover: Hit::None, hover_crumb: None, address_press: None, pressed: None, tracking_mouse: false, right_tab_press:None, tab_drag: None,bookmark_drag:None, splitter_drag: None,bookmark_resize:None,preview_resize:None,folder_filter:None,selected_color:None,organizer:Default::default(),media:Default::default(),
+            hover: Hit::None, hover_crumb: None, address_press: None, pressed: None, tracking_mouse: false, right_tab_press:None, tab_drag: None,tab_outline:None,bookmark_drag:None, splitter_drag: None,bookmark_resize:None,preview_resize:None,folder_filter:None,selected_color:None,organizer:Default::default(),media:Default::default(),
             side_tab_resize:None,side_tab_scroll_drag:None,side_tab_first:None,side_tab_wheel:0,
             icons: HashMap::new(), view_status: ViewStatus::default(), view_mode: (0, 0), bookmark_widths: Vec::new(), bookmark_measurements:HashMap::new(), bookmark_job:None, custom_command_widths: Vec::new(),bookmark_order:Vec::new(),
             drop_registration: None, drop_zones: Rc::new(Cell::new(DropZones::default())), last_focus: HWND::default(),
@@ -1205,6 +1212,7 @@ impl WindowState {
 
     unsafe fn destroy(&mut self) {
         if std::mem::replace(&mut self.destroyed,true){return;}
+        self.tab_outline=None;
         // A close has now been accepted. Withdraw the destination before
         // Shell teardown can re-enter our procedure and accept a lost open.
         if self.picker.is_none() {
@@ -1215,6 +1223,13 @@ impl WindowState {
                 let _ = RemovePropW(self.hwnd, PCWSTR(route.as_ptr()));
             }
             self.retire_open_inbox();
+            // Capture the maximized/normal placement while it is still
+            // meaningful. Hide only after the close decision, before native
+            // Shell controls and their themed backgrounds are destroyed.
+            self.remember_placement();
+            if unsafe{IsWindowVisible(self.hwnd)}.as_bool(){
+                let _=unsafe{ShowWindow(self.hwnd,SW_HIDE)};
+            }
         }
         if let Some(picker)=&self.picker{
             // Return while the UI is closing, before Shell COM teardown can
@@ -1247,7 +1262,6 @@ impl WindowState {
         unsafe { self.capture_active(); self.commit_bookmark_rename(); }
         #[cfg(test)]println!("window teardown: other pane");
         self.columns.release_middle();self.destroy_other_pane();
-        self.remember_placement();
         self.drop_registration = None;
         #[cfg(test)]println!("window teardown: tree");
         self.tree = None;
@@ -1925,12 +1939,14 @@ impl WindowState {
                 if wp.0==TIMER_SHELL_HEADER {
                     let _=unsafe{KillTimer(Some(self.hwnd),TIMER_SHELL_HEADER)};
                     if self.pending.is_none() && self.queued.is_none(){
-                        if let Some(browser)=&self.browser{let _=browser.settle_column_header();}
+                        if let Some(browser)=&self.browser{let _=browser.settle_column_header();browser.reapply_content_background();}
                     }
                     if self.session.ui.dual_pane && self.other_pane.ready_for_columns(){
-                        if let Some(browser)=&self.other_pane.browser{let _=browser.settle_column_header();}
+                        if let Some(browser)=&self.other_pane.browser{let _=browser.settle_column_header();browser.reapply_content_background();}
                     }
                     self.settle_file_layout();
+                    if let Some(tree)=&self.tree {tree.apply_theme(self.dark,colorref(self.palette.content),colorref(self.palette.text));}
+                    if self.session.ui.folder_color_marks||self.session.ui.thumbnail_folder_sizes{self.sync_organizer();}
                 }
                 if wp.0==name_width::WATCH && unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}>=0{
                     self.finish_name_width();
@@ -1994,13 +2010,14 @@ impl WindowState {
                 if !unsafe{ScreenToClient(self.hwnd,&mut p)}.as_bool() || !self.tab_strip_right_button(p,msg!=WM_NCRBUTTONUP){return None;}
             }
             WM_CANCELMODE => {
+                self.tab_outline=None;
                 self.right_tab_press=None;
                 self.address_press=None;self.tab_drag = None;self.bookmark_drag=None; self.splitter_drag = None; self.bookmark_resize=None;self.preview_resize=None;self.pane_splitter_drag=None;self.side_tab_resize=None;self.side_tab_scroll_drag=None; self.pressed = None;
                 if unsafe { GetCapture() } == self.hwnd { let _ = unsafe { ReleaseCapture() }; }
                 self.set_hover(Hit::None, None); self.invalidate();
                 return None; // DefWindowProc also cancels native system-menu tracking.
             }
-            WM_CAPTURECHANGED => { self.right_tab_press=None;self.address_press=None;self.tab_drag = None;self.bookmark_drag=None; self.splitter_drag = None; self.bookmark_resize=None;self.preview_resize=None;self.pane_splitter_drag=None;self.side_tab_resize=None;self.side_tab_scroll_drag=None; self.pressed = None; self.invalidate(); }
+            WM_CAPTURECHANGED => { self.tab_outline=None;self.right_tab_press=None;self.address_press=None;self.tab_drag = None;self.bookmark_drag=None; self.splitter_drag = None; self.bookmark_resize=None;self.preview_resize=None;self.pane_splitter_drag=None;self.side_tab_resize=None;self.side_tab_scroll_drag=None; self.pressed = None; self.invalidate(); }
             WM_SETCURSOR => {
                 if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
                     let mut p = POINT::default();

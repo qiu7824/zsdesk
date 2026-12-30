@@ -21,6 +21,7 @@ struct Options {
     classic: bool,
     target: Option<OsString>,
     window_location:Option<ShellLocation>,
+    detached_bounds:Option<zsdesk_core::model::explorer::WindowPlacement>,
     shell_open:bool,
     select: bool,
     mode: Mode,
@@ -42,6 +43,17 @@ fn parse(args: impl IntoIterator<Item=OsString>) -> Result<Options> {
     let mut opts = Options::default();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
+        if arg=="--detached-bounds" {
+            let raw=iter.next().context("缺少拖出窗口的坐标")?;
+            let raw=raw.to_str().filter(|s|s.len()<=64).context("无效的窗口坐标")?;
+            let [x,y,width,height]:[i32;4]=serde_json::from_str(raw).context("无效的窗口坐标")?;
+            if opts.detached_bounds.is_some() || !(480..=32767).contains(&width)
+                || !(320..=32767).contains(&height) || x.checked_add(width).is_none() || y.checked_add(height).is_none(){
+                bail!("无效的拖出窗口范围");
+            }
+            opts.detached_bounds=Some(zsdesk_core::model::explorer::WindowPlacement{x,y,width,height,maximized:false});
+            continue;
+        }
         if arg=="--window-location"{
             let value=iter.next().context("缺少窗口位置数据")?;
             let location=decode_window_location(&value)?;
@@ -117,6 +129,11 @@ fn parse(args: impl IntoIterator<Item=OsString>) -> Result<Options> {
         }
         let target = if arg == "--this-pc" { OsString::from("shell:MyComputerFolder") } else { arg };
         if opts.target.replace(target).is_some() { bail!("只能指定一个文件或目录"); }
+    }
+    if opts.detached_bounds.is_some() && (!opts.new_window || opts.mode!=Mode::Explorer || opts.select || opts.shell_open
+        || opts.win_e || opts.focus_search || opts.integration_enable || opts.integration_refresh || opts.uninstall_integration
+        || opts.routing_apply || opts.diagnostics_main.is_some() || (opts.target.is_none() && opts.window_location.is_none())){
+        bail!("拖出窗口必须指定独立窗口和目录");
     }
     if opts.window_location.is_some()&&(!opts.new_window||opts.mode!=Mode::Explorer||opts.target.is_some()||opts.select||opts.shell_open
         ||opts.integration_enable||opts.integration_refresh||opts.uninstall_integration||opts.routing_apply||opts.win_e
@@ -422,7 +439,8 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
         storage::portable::offer_first_run(&config);
     }
     let loaded = if config.try_exists()? { Some(storage::load(&config)?) } else { None };
-    let session=prepare_window_session(loaded,requested,opts.new_window);
+    let mut session=prepare_window_session(loaded,requested,opts.new_window);
+    if let Some(placement)=opts.detached_bounds {session.ui.window=Some(placement);}
     window::run(session, config, selection, !opts.classic,instance.is_none(),opts.focus_search.then_some(opts.search_settings),opts.win_e)
 }
 
@@ -485,6 +503,20 @@ mod tests {
         assert!(!plain.select);
         assert_eq!(plain.target.as_deref(),Some(folder.as_os_str()));
         assert!(crate::explorer_forwarder::launch_arguments(profile,folder,&[PathBuf::from(r"D:\other\wrong.pdf")],false).is_err());
+    }
+    #[test]
+    fn detached_bounds_are_local_to_an_explicit_new_window(){
+        let parse_bounds=|args:&[&str]|parse(args.iter().map(OsString::from));
+        let opts=parse_bounds(&["--new-window","--this-pc","--detached-bounds","[-1370,12,1050,700]"]).unwrap();
+        let b=opts.detached_bounds.unwrap();
+        assert_eq!((b.x,b.y,b.width,b.height,b.maximized),(-1370,12,1050,700,false));
+        for raw in ["[0,0,479,700]","[0,0,700,0]","[2147483647,0,700,600]","[1,2,3]","junk"] {
+            assert!(parse_bounds(&["--new-window","--this-pc","--detached-bounds",raw]).is_err());
+        }
+        for mode in ["--win-e","--select","--quick-search","--desktop"]{
+            assert!(parse_bounds(&["--new-window","--this-pc","--detached-bounds","[0,0,800,600]",mode]).is_err());
+        }
+        assert!(parse_bounds(&["--this-pc","--detached-bounds","[0,0,800,600]"]).is_err());
     }
     #[test]fn typed_window_location_preserves_namespace_identity(){
         let location=ShellLocation::Shell{parsing_name:String::new(),title:"设备存储 中文".into(),pidl:Some(vec![4,0,7,9,0,0])};

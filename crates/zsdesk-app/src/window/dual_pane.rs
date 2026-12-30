@@ -330,7 +330,7 @@ impl WindowState {
         let id=self.session.active_tab().id;
         self.search_panel.tabs.entry(id).or_default().draft=Some(navigation::window_text(self.search_edit));
         let _=unsafe{KillTimer(Some(self.hwnd),TIMER_SEARCH)};
-        self.tab_drag=None;self.pressed=None;
+        self.tab_outline=None;self.tab_drag=None;self.pressed=None;
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
         self.swap_pane_runtime();
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
@@ -458,6 +458,10 @@ impl WindowState {
         }
         if other{self.background_pane=true;self.swap_pane_runtime();}
         if self.pending.is_none()&&self.queued.is_none(){
+            if self.dark && matches!(completion.operation,zsdesk_windows::shell::file_transfer::Operation::Delete{..}) {
+                if let Some(browser)=&self.browser {browser.reapply_content_background();}
+                self.schedule_file_layout();
+            }
             if let Some(directory)=self.current_location().as_path(){
                 let names=completion.outputs.iter().filter(|path|path.parent().is_some_and(|parent|crate::explorer_forwarder::same_path(parent,directory)))
                     .filter_map(|path|path.file_name().map(std::ffi::OsStr::to_os_string)).collect::<Vec<_>>();

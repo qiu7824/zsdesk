@@ -29,6 +29,12 @@ pub(super) struct Organizer {
 fn same(a: &Path, b: &Path) -> bool {
     crate::explorer_forwarder::same_path(a, b)
 }
+fn label_tint(tint: COLORREF, dark: bool) -> COLORREF {
+    let [r,g,b,_]=tint.0.to_le_bytes();
+    let [r,g,b]=if dark { [r,g,b].map(|v|v+((255-u16::from(v))*2/5) as u8) }
+    else { [r,g,b].map(|v|(u16::from(v)*3/4) as u8) };
+    COLORREF(u32::from_le_bytes([r,g,b,0]))
+}
 fn rect(r: LayoutRect) -> RectF {
     RectF::new(r.x as f32, r.y as f32, r.width as f32, r.height as f32)
 }
@@ -288,10 +294,8 @@ impl WindowState {
             path.clone()
         };
         if right {
-            let mut entries = vec![menus::item(tr("取消置顶文件夹"), "unpin")];
-            if self.session.ui.folder_color_marks {
-                entries.push(menus::item(tr("设置颜色标签…"), "color"));
-            }
+            let entries = vec![menus::item(tr("取消置顶文件夹"), "unpin"),
+                menus::item(tr("设置颜色标签…"), "color")];
             if let Some(choice) = input::popup(self.hwnd, &menus::menu(entries), None) {
                 self.mark_folder(path, choice == "unpin");
             }
@@ -305,9 +309,6 @@ impl WindowState {
         if self.picker.is_some() || !path.is_absolute() || path.file_name().is_none() {
             return;
         }
-        if pin && !self.session.ui.folder_pin_bar || !pin && !self.session.ui.folder_color_marks {
-            return;
-        }
         let choice = if pin {
             None
         } else {
@@ -318,7 +319,7 @@ impl WindowState {
                             tr(label),
                             &id.to_string(),
                             true,
-                            self.session.ui.file_colors.get(&path) == Some(&id),
+                            self.session.ui.file_colors.iter().any(|(p,c)|same(p,&path) && *c==id),
                         )
                     })
                 })
@@ -330,23 +331,31 @@ impl WindowState {
             };
             action.parse::<u8>().ok().filter(|id| *id < 6)
         };
+        self.apply_folder_mark(path,pin,choice);
+    }
+    pub(super) fn apply_folder_mark(&mut self,path:PathBuf,pin:bool,choice:Option<u8>){
+        if self.picker.is_some() || !path.is_absolute() || path.file_name().is_none()
+            || choice.is_some_and(|i|file_colors::color(i).is_none()){return;}
         let result = storage::update_shared_ui(&self.config_path, |ui| {
             if pin {
                 if let Some(i) = ui.pinned_folders.iter().position(|p| same(p, &path)) {
                     ui.pinned_folders.remove(i);
                 } else if ui.pinned_folders.len() < 1024 {
                     ui.pinned_folders.push(path.clone());
+                    ui.folder_pin_bar=true;
                 } else {
                     return None;
                 }
             } else if let Some(index) = choice {
-                if !ui.file_colors.contains_key(&path) && ui.file_colors.len() >= 8192 {
+                if !ui.file_colors.keys().any(|p|same(p,&path)) && ui.file_colors.len() >= 8192 {
                     return None;
                 }
+                ui.file_colors.retain(|p,_|!same(p,&path));
                 ui.file_colors.insert(path.clone(), index);
+                ui.folder_color_marks=true;
                 ui.hide_file_colors = false;
             } else {
-                ui.file_colors.remove(&path);
+                ui.file_colors.retain(|p,_|!same(p,&path));
             }
             Some(ui.clone())
         });
@@ -470,10 +479,12 @@ impl WindowState {
 const COLOR_HOOK: usize = 0x5a53_434c;
 struct Marks {
     list: HWND,
+    dark: bool,
     view: windows::Win32::UI::Shell::IFolderView2,
     colors: HashMap<String, u8>,
     reading: std::cell::Cell<bool>,
-    active: Cell<Option<(usize, COLORREF)>>,
+    active: Cell<Option<(usize, COLORREF, bool)>>,
+    icon_buffer: RefCell<Option<Surface>>,
     captions: Rc<thumbnail_sizes::Captions>,
     caption: RefCell<Option<(usize, Rc<[u16]>)>>,
 }
@@ -533,12 +544,14 @@ fn install_colors(
     };
     let data = Box::into_raw(Box::new(Rc::new(Marks {
         list,
+        dark: zsdesk_windows::theme::menus_dark(),
         view,
         colors,
         captions,
         caption: RefCell::new(None),
         reading: std::cell::Cell::new(false),
         active: Cell::new(None),
+        icon_buffer: RefCell::new(None),
     })));
     if !unsafe { SetWindowSubclass(parent, Some(mark_proc), COLOR_HOOK, data as usize) }.as_bool() {
         unsafe {
@@ -546,9 +559,41 @@ fn install_colors(
         }
     }
 }
-// Explorer themes can override custom text colors. Anchor a small swatch
-// to the icon, leaving the native label, hit targets and thumbnail intact.
-fn swatch(list: HWND, dc: HDC, index: usize, tint: COLORREF) {
+// Recolor only the yellow pixels of a normal small Shell folder icon.
+// Preserve its shading, selection background, overlays and original image
+// list. Custom icons, thumbnails and files retain their native appearance.
+fn tint_folder(marks:&Marks,dc:HDC,rect:RECT,tint:COLORREF)->bool{
+    use windows::Win32::Graphics::Gdi::{GetClipBox,GdiFlush};
+    let (w,h)=(rect.right-rect.left,rect.bottom-rect.top);
+    if !(12..=64).contains(&w) || !(12..=120).contains(&h){return false;}
+    let mut clip=RECT::default();
+    unsafe{let _=GetClipBox(dc,&mut clip);}
+    if clip.left>rect.left || clip.top>rect.top || clip.right<rect.right || clip.bottom<rect.bottom{return false;}
+    let Ok(mut buffer)=marks.icon_buffer.try_borrow_mut() else{return false;};
+    let Some(surface)=Surface::ensure(&mut buffer,w,h) else{return false;};
+    if unsafe{BitBlt(surface.dc,0,0,w,h,Some(dc),rect.left,rect.top,SRCCOPY)}.is_err(){return false;}
+    unsafe{let _=GdiFlush();}
+    let bytes=unsafe{std::slice::from_raw_parts_mut(surface.bits,(w*h*4)as usize)};
+    let [red,green,blue,_]=tint.0.to_le_bytes();
+    let mut changed=0;
+    for p in bytes.chunks_exact_mut(4){
+        let (r,g,b)=(p[2],p[1],p[0]);
+        if r>=160 && g>=93 && g<=r && r.saturating_sub(b)>50 && g.saturating_sub(b)>32{
+            let shade=|v:u8|->u8{
+                let light=(i32::from(g)-181).clamp(-80,72);
+                if light>=0 {(i32::from(v)+(255-i32::from(v))*light/135)as u8}
+                else {(i32::from(v)*(225+light)/225)as u8}
+            };
+            p[..3].copy_from_slice(&[shade(blue),shade(green),shade(red)]);
+            changed+=1;
+        }
+    }
+    if changed<w*w/5{return false;}
+    unsafe{BitBlt(dc,rect.left,rect.top,w,h,Some(surface.dc),0,0,SRCCOPY)}.is_ok()
+}
+
+fn swatch(marks:&Marks, dc: HDC, index: usize, tint: COLORREF,folder:bool) {
+    let list=marks.list;
     use windows::Win32::Graphics::Gdi::{
         Ellipse, GetStockObject, RestoreDC, SaveDC, SelectObject, SetDCBrushColor, DC_BRUSH,
         NULL_PEN,
@@ -570,6 +615,10 @@ fn swatch(list: HWND, dc: HDC, index: usize, tint: COLORREF) {
         return;
     }
     let diameter = ((unsafe { GetDpiForWindow(list) } as i32 * 9 + 48) / 96).clamp(7, 24);
+    if folder && matches!(unsafe{SendMessageW(list,LVM_GETVIEW,None,None)}.0 as u32,
+        LV_VIEW_DETAILS | LV_VIEW_SMALLICON | LV_VIEW_LIST) && tint_folder(marks,dc,bounds,tint) {
+        return;
+    }
     if bounds.right - bounds.left < diameter || bounds.bottom - bounds.top < diameter {
         return;
     }
@@ -635,8 +684,8 @@ unsafe extern "system" fn mark_proc(
                 .captions
                 .draw(marks.list, unsafe { (*draw).nmcd.hdc }, index, &text);
         }
-        if let Some((_, tint)) = marks.active.take().filter(|(row, _)| *row == index) {
-            swatch(marks.list, unsafe { (*draw).nmcd.hdc }, index, tint);
+        if let Some((_, tint,folder)) = marks.active.take().filter(|(row, ..)| *row == index) {
+            swatch(&marks, unsafe { (*draw).nmcd.hdc }, index, tint,folder);
         }
         return result;
     }
@@ -644,7 +693,8 @@ unsafe extern "system" fn mark_proc(
         && stage.0 == (CDDS_ITEMPREPAINT.0 | CDDS_SUBITEM.0)
         && unsafe { (*draw).iSubItem } == 0
     {
-        if let Some((_, tint)) = marks.active.get().filter(|(row, _)| *row == index) {
+        if let Some((_, tint,_)) = marks.active.get().filter(|(row, ..)| *row == index) {
+            let tint=label_tint(tint,marks.dark);
             unsafe {
                 (*draw).clrText = tint;
                 SetTextColor((*draw).nmcd.hdc, tint);
@@ -683,11 +733,15 @@ unsafe extern "system" fn mark_proc(
                     marks.colors.get(&path).and_then(|v| file_colors::color(*v))
                 {
                     let tint = COLORREF(u32::from_le_bytes([r, g, b, 0]));
-                    marks.active.set(Some((index, tint)));
+                    use windows::Win32::System::SystemServices::{SFGAO_FOLDER,SFGAO_STREAM,SFGAO_LINK};
+                    let folder=unsafe{item.GetAttributes(SFGAO_FOLDER|SFGAO_STREAM|SFGAO_LINK)}
+                        .is_ok_and(|v|v.contains(SFGAO_FOLDER)&&v.0&(SFGAO_STREAM|SFGAO_LINK).0==0);
+                    marks.active.set(Some((index, tint,folder)));
                     // Preserve the native selection text and draw just the badge.
                     if selected {
                         return LRESULT(result.0 | CDRF_NOTIFYPOSTPAINT as isize);
                     }
+                    let tint=label_tint(tint,marks.dark);
                     unsafe {
                         (*draw).clrText = tint;
                         SetTextColor((*draw).nmcd.hdc, tint);

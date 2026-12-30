@@ -87,7 +87,7 @@ impl WindowState {
 
     pub(super) fn focus_view(&self) { if let Some(browser) = &self.browser { unsafe { browser.focus(); } } }
 
-    unsafe fn execute(&mut self, command: Command) {
+    pub(super) unsafe fn execute(&mut self, command: Command) {
         if matches!(command,Command::NewFolder)&&(self.pending.is_some()||self.queued.is_some()){
             self.show_message(zsdesk_core::i18n::text("文件夹正在加载，请完成后再操作").into());return;
         }
@@ -119,6 +119,8 @@ impl WindowState {
                     self.capture_active();
                     let result=self.browser.as_ref().map(|browser|browser.current_view().and_then(|view|view.Refresh()));
                     self.shell_result(result);
+                    if let Some(browser)=&self.browser{browser.reapply_content_background();}
+                    self.schedule_file_layout();
                 }
             },
             Command::AddBookmark => self.add_current_bookmark(),
@@ -312,6 +314,10 @@ impl WindowState {
                 // Move only the painted tabs until drop. Cancelling capture
                 // must not reorder the model or persist a half-finished drag.
                 drag.point = p;
+                if self.tab_dragged_out(p) && self.picker.is_none() && self.session.tabs.len()>1
+                    && self.session.tabs.get(drag.index).is_some_and(|t|t.id==drag.id && !t.locked) {
+                    self.preview_detached_tab(drag);
+                }else{self.tab_outline=None;}
                 self.invalidate_rect(if self.layout.vertical_tabs { self.layout.tab_panel } else { self.layout.strip });
             }
             self.tab_drag = Some(drag);
@@ -391,12 +397,16 @@ impl WindowState {
         if self.pane_splitter_drag.take().is_some() {if had_capture{let _=unsafe{ReleaseCapture()};}self.save();self.invalidate();return;}
         if self.splitter_drag.take().is_some() { if had_capture { let _ = unsafe { ReleaseCapture() }; } self.save(); self.invalidate(); return; }
         if let Some(drag) = self.tab_drag.take() {
+            self.tab_outline=None;
             if had_capture { let _ = unsafe { ReleaseCapture() }; }
             if !drag.moved { return; }
             self.invalidate_rect(if self.layout.vertical_tabs { self.layout.tab_panel } else { self.layout.strip });
             if !had_capture || self.session.active_tab != drag.index || self.session.active_tab().id != drag.id { return; }
             if self.merge_dragged_tab(drag.index,p){return;}
-            if self.tab_dragged_out(p) { unsafe { self.tear_off_tab(drag.index); } return; }
+            if self.tab_dragged_out(p) {
+                let placement=self.detached_placement(TabDrag{point:p,..drag});
+                unsafe { self.tear_off_tab(drag.index,placement); } return;
+            }
             if let Some(target) = self.layout.drag_preview(drag.index, (drag.start.x,drag.start.y), (p.x,p.y))
                 .map(|preview| preview.target).filter(|&i| i != drag.index && i < self.session.tabs.len()) {
                 let tab = self.session.tabs.remove(drag.index);
@@ -463,7 +473,7 @@ impl WindowState {
         }
         if self.session.ui.double_click_close_tab {
             if let Hit::Tab(index)=self.chrome_hit(p.x,p.y) {
-                self.tab_drag=None;self.pressed=None;
+                self.tab_outline=None;self.tab_drag=None;self.pressed=None;
                 if unsafe{GetCapture()}==self.hwnd{let _=unsafe{ReleaseCapture()};}
                 unsafe{self.close_tab(index);}return;
             }

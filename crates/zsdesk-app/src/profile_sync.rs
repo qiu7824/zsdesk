@@ -17,6 +17,7 @@ use zsdesk_core::model::{
 };
 
 mod dav;
+mod credentials;
 mod dialog;
 #[cfg(test)]
 mod tests;
@@ -281,7 +282,7 @@ fn load_account(profile: &Path) -> Result<Account> {
     }
     Ok(serde_json::from_slice(&read_limited(&path)?)?)
 }
-fn store_account(profile: &Path, account: &Account) -> Result<()> {
+fn validate_account(account: &Account) -> Result<()> {
     if account.enabled || !account.folder.is_empty() {
         dav::endpoint(&account.folder)?;
     }
@@ -290,6 +291,10 @@ fn store_account(profile: &Path, account: &Account) -> Result<()> {
         "{}",
         tr("WebDAV 用户名无效")
     );
+    Ok(())
+}
+fn store_account(profile: &Path, account: &Account) -> Result<()> {
+    validate_account(account)?;
     storage::write_atomic(
         &profile.with_file_name(CONFIG),
         &serde_json::to_vec_pretty(account)?,

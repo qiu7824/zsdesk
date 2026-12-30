@@ -25,6 +25,7 @@ const TEST: i32 = 310;
 const PUSH: i32 = 311;
 const PULL: i32 = 312;
 const UNDO: i32 = 313;
+const REMEMBER: i32 = 314;
 const TIMER: usize = 710;
 static BUSY: AtomicBool = AtomicBool::new(false);
 struct Open;
@@ -36,6 +37,7 @@ impl Drop for Open {
 struct State {
     profile: PathBuf,
     account: Account,
+    saved: RefCell<Option<String>>,
     task: RefCell<Option<mpsc::Receiver<Result<&'static str>>>>,
     dark: bool,
 }
@@ -74,7 +76,7 @@ fn toggle(h: HWND, state: &State) {
     let enabled = unsafe { IsDlgButtonChecked(h, ENABLE) } == BST_CHECKED.0;
     let pending = state.profile.with_file_name(PENDING).is_file();
     for id in [
-        1, 2, ENABLE, ADDRESS, USER, PASSWORD, TEST, PUSH, PULL, UNDO,
+        1, 2, ENABLE, ADDRESS, USER, PASSWORD, REMEMBER, TEST, PUSH, PULL, UNDO,
     ] {
         let active = !busy
             && match id {
@@ -98,6 +100,7 @@ pub(crate) fn show(owner: HWND, profile: &Path) -> Result<()> {
     let state = State {
         profile: profile.to_owned(),
         account: load_account(profile)?,
+        saved: RefCell::new(None),
         task: RefCell::new(None),
         dark: zsdesk_windows::theme::menus_dark() && !zsdesk_windows::theme::high_contrast(),
     };
@@ -125,13 +128,14 @@ fn init(h: HWND, state: &State) {
         state.dark,
         1,
         &[1, 2, TEST, PUSH, PULL, UNDO],
-        &[ENABLE],
+        &[ENABLE, REMEMBER],
     );
     for (id, label) in [
         (ENABLE, "启用 WebDAV 同步"),
         (302, "WebDAV 文件夹地址（HTTPS）"),
         (304, "用户名"),
-        (306, "应用密码（不保存）"),
+        (306, "应用密码"),
+        (REMEMBER, "记住应用密码（仅此电脑的当前 Windows 用户）"),
         (
             308,
             "手动同步收藏、分类、界面设置和桌面格子布局。仅传输配置与路径，不上传文件内容。",
@@ -155,6 +159,18 @@ fn init(h: HWND, state: &State) {
     }
     set(h, ADDRESS, &state.account.folder);
     set(h, USER, &state.account.user);
+    let mut unavailable = false;
+    if let Some(key) = credentials::target(&state.profile, &state.account) {
+        match credentials::read(&key) {
+            Ok(Some(_)) => {
+                *state.saved.borrow_mut() = Some(key);
+                let _ = unsafe { CheckDlgButton(h, REMEMBER, BST_CHECKED) };
+                password_label(h, state);
+            }
+            Ok(None) => {}
+            Err(_) => unavailable = true,
+        }
+    }
     let _ = unsafe {
         CheckDlgButton(
             h,
@@ -168,6 +184,14 @@ fn init(h: HWND, state: &State) {
     };
     if state.profile.with_file_name(PENDING).is_file() {
         set(h, INFO, tr("已有待应用的配置，请先完全退出并重新启动"));
+    } else if unavailable {
+        set(h, INFO, tr("无法读取 Windows 凭据，请重新输入应用密码"));
+    } else if state.saved.borrow().is_some() {
+        set(
+            h,
+            INFO,
+            tr("已记住应用密码。留空可沿用，取消勾选并保存即可清除。"),
+        );
     } else if let Ok(status) = fs::read_to_string(state.profile.with_file_name(STATUS)) {
         set(h, INFO, &status);
     } else {
@@ -178,6 +202,29 @@ fn init(h: HWND, state: &State) {
         );
     }
     toggle(h, state);
+}
+fn account(h: HWND) -> Result<Account> {
+    Ok(Account {
+        folder: text(h, ADDRESS)?,
+        user: text(h, USER)?,
+        enabled: unsafe { IsDlgButtonChecked(h, ENABLE) } == BST_CHECKED.0,
+    })
+}
+fn password_label(h: HWND, s: &State) {
+    let remembered = unsafe { IsDlgButtonChecked(h, REMEMBER) } == BST_CHECKED.0
+        && account(h)
+            .ok()
+            .and_then(|a| credentials::target(&s.profile, &a))
+            .is_some_and(|key| Some(&key) == s.saved.borrow().as_ref());
+    set(
+        h,
+        306,
+        tr(if remembered {
+            "应用密码（留空沿用）"
+        } else {
+            "应用密码"
+        }),
+    );
 }
 fn command(h: HWND, s: &State, id: i32) -> Result<()> {
     if s.task.borrow().is_some() {
@@ -200,20 +247,36 @@ fn command(h: HWND, s: &State, id: i32) -> Result<()> {
         }
         return Ok(());
     }
-    let account = Account {
-        folder: text(h, ADDRESS)?,
-        user: text(h, USER)?,
-        enabled: unsafe { IsDlgButtonChecked(h, ENABLE) } == BST_CHECKED.0,
-    };
-    if id == 1 {
-        store_account(&s.profile, &account)?;
-        set(h, INFO, tr("设置已保存，应用密码不会写入磁盘"));
-        return Ok(());
+    let account = account(h)?;
+    validate_account(&account)?;
+    if id != 1 {
+        ensure!(account.enabled, "{}", tr("请先启用 WebDAV 同步"));
     }
-    let client = dav::Client::new(&account, dav::Password(read(h, PASSWORD)?))?;
     if id==PUSH && !ask(h,tr("将本机收藏、分类、设置和桌面格子布局上传到此地址，并替换现有云端配置？配置包含文件路径。")){return Ok(());}
     if id==PULL && !ask(h,tr("使用此服务器的配置替换本机收藏、分类、设置和桌面格子布局？下次完全退出并启动时生效，原配置会自动备份。只恢复可信来源的配置。")){return Ok(());}
-    store_account(&s.profile, &account)?;
+    let remember = unsafe { IsDlgButtonChecked(h, REMEMBER) } == BST_CHECKED.0;
+    let entered = dav::Password(read(h, PASSWORD)?);
+    let previous = s.saved.borrow().clone();
+    let (saved, password) =
+        credentials::save(&s.profile, &account, previous.as_deref(), remember, entered)?;
+    *s.saved.borrow_mut() = saved;
+    if remember {
+        set(h, PASSWORD, "");
+    }
+    password_label(h, s);
+    if id == 1 {
+        set(
+            h,
+            INFO,
+            tr(if remember {
+                "已记住应用密码。留空可沿用，取消勾选并保存即可清除。"
+            } else {
+                "设置已保存，未记住应用密码。"
+            }),
+        );
+        return Ok(());
+    }
+    let client = dav::Client::new(&account, password)?;
     let profile = s.profile.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     ensure!(
@@ -238,6 +301,83 @@ fn command(h: HWND, s: &State, id: i32) -> Result<()> {
     *s.task.borrow_mut() = Some(rx);
     set(h, INFO, tr("正在连接 WebDAV…"));
     toggle(h, s);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Hidden native WebDAV dialogs and a disposable Windows credential, no network"]
+fn native_webdav_dialog_remembers_without_refilling_secret() -> Result<()> {
+    let root =
+        PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("isolated directory")?);
+    let profile = root.join("explorer-session.json");
+    let a = Account {
+        enabled: true,
+        folder: "https://dialog-test.invalid/WebDAV/".into(),
+        user: "测试".into(),
+    };
+    let key = credentials::target(&profile, &a).unwrap();
+    ensure!(credentials::read(&key)?.is_none());
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = credentials::remove(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(key.clone());
+    struct Window(HWND);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+    for pass in 0..3 {
+        let state = State {
+            profile: profile.clone(),
+            account: load_account(&profile)?,
+            saved: RefCell::new(None),
+            task: RefCell::new(None),
+            dark: true,
+        };
+        let module = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
+        let window = Window(unsafe {
+            CreateDialogParamW(
+                Some(module),
+                PCWSTR(300usize as *const u16),
+                None,
+                Some(procedure),
+                LPARAM(&state as *const _ as isize),
+            )
+        }?);
+        let h = window.0;
+        let checked = || unsafe { IsDlgButtonChecked(h, REMEMBER) } == BST_CHECKED.0;
+        ensure!(
+            checked() == (pass == 1),
+            "unexpected saved state on open {pass}"
+        );
+        ensure!(read(h, PASSWORD)? == [0], "credential exposed to edit");
+        if pass == 0 {
+            set(h, ADDRESS, &a.folder);
+            set(h, USER, &a.user);
+            set(h, PASSWORD, "test 甲乙 123");
+            unsafe {
+                CheckDlgButton(h, ENABLE, BST_CHECKED)?;
+                CheckDlgButton(h, REMEMBER, BST_CHECKED)?;
+            }
+            command(h, &state, 1)?;
+            ensure!(read(h, PASSWORD)? == [0] && credentials::read(&key)?.is_some());
+        } else if pass == 1 {
+            command(h, &state, 1)?;
+            set(h, ADDRESS, "https://different.invalid/");
+            ensure!(command(h, &state, 1).is_err() && credentials::read(&key)?.is_some());
+            set(h, ADDRESS, &a.folder);
+            unsafe {
+                CheckDlgButton(h, REMEMBER, BST_UNCHECKED)?;
+            }
+            command(h, &state, 1)?;
+            ensure!(credentials::read(&key)?.is_none());
+        }
+    }
     Ok(())
 }
 fn finish(h: HWND, s: &State) {
@@ -273,6 +413,11 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     match msg {
         WM_COMMAND => {
             let id = (wp.0 & 0xffff) as i32;
+            if id == REMEMBER || (matches!(id, ADDRESS | USER) && (wp.0 >> 16) as u32 == EN_CHANGE)
+            {
+                password_label(h, state);
+                return 1;
+            }
             if !matches!(id, 1 | 2 | ENABLE | TEST | PUSH | PULL | UNDO) {
                 return 0;
             }

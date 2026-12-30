@@ -771,6 +771,7 @@ impl ExplorerBrowserHost {
             // Establish the host's scheme before its DefView/ItemsView exists.
             // Retheming an already-created ItemsView can lose its native
             // selection visuals and does not reliably change its colors.
+            view_background::install_container(window,self.background.clone());
             crate::theme::allow_dark_for_window(window,colors.dark);self.container_theme.set(Some(wanted));
         }
     }
@@ -785,6 +786,11 @@ impl ExplorerBrowserHost {
     /// The Shell keeps ownership of row rendering, selection and accessibility.
     pub fn set_content_background(&self,dark:bool,colorref:u32){
         self.background.set(view_background::Colors{background:colorref,high_contrast:crate::theme::high_contrast(),dark});
+        self.prepare_container_theme();
+        self.reapply_content_background();
+    }
+    pub fn reapply_content_background(&self){
+        if self.destroyed.get(){return;}
         if !self.navigation_pending.get(){if let Ok(view)=unsafe{self.current_view()}{view_background::install(&view,self.background.clone(),view_background::ThemePermit::new(self.navigation_pending.clone(),self.theme_generation.clone()));}}
     }
     /// Changes presentation without rebuilding the file view or losing its
