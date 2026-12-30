@@ -445,7 +445,7 @@ pub fn failure_message() -> u32 {
 
 #[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
 extern "C" {
-    fn zs_menu_install_fault_report(path:PCWSTR)->windows::core::HRESULT;
+    fn zs_menu_install_fault_report(path:PCWSTR,preserve:i32)->windows::core::HRESULT;
     fn zs_menu_dismiss_active(owner:HWND)->windows::core::HRESULT;
     fn zs_menu_for_mixed_items(owner: HWND, count: u32, pidls: *const *const ITEMIDLIST, context: *mut *mut core::ffi::c_void) -> windows::core::HRESULT;
     fn zs_menu_set_hidden_features(hidden: u32);
@@ -457,14 +457,23 @@ extern "C" {
         outcome: *mut NativeMenuResult) -> windows::core::HRESULT;
 }
 
-/// Last-chance native fault evidence for an isolated extension worker only.
-/// The handler writes code/module/offset and keeps normal crash propagation.
+/// Fresh report for a single isolated extension worker.
 pub fn install_fault_report(path:&std::path::Path)->Result<()>{
+    install_process_report(path,false)
+}
+
+/// Keep the last native fault across application restarts. Install once, in
+/// the profile host only, independently of the menu workers' reports.
+pub fn install_host_fault_report(path:&std::path::Path)->Result<()>{
+    install_process_report(path,true)
+}
+
+fn install_process_report(path:&std::path::Path,preserve:bool)->Result<()>{
     if !path.is_absolute(){return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070057u32 as i32)));}
     #[cfg(all(target_arch="x86_64",target_env="msvc"))]{
         use std::os::windows::ffi::OsStrExt;
         let text:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
-        return unsafe{zs_menu_install_fault_report(PCWSTR(text.as_ptr()))}.ok();
+        return unsafe{zs_menu_install_fault_report(PCWSTR(text.as_ptr()),i32::from(preserve))}.ok();
     }
     #[cfg(not(all(target_arch="x86_64",target_env="msvc")))]
     Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80004001u32 as i32)))
@@ -1239,10 +1248,12 @@ unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     if msg==windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY && lp.0!=0 {
         use windows::Win32::UI::{Controls::{NMHDR,LVN_BEGINDRAG,LVN_BEGINRDRAG},Shell::IResultsFolder};
         let header=unsafe{&*(lp.0 as *const NMHDR)};
-        if matches!(header.code,LVN_BEGINDRAG|LVN_BEGINRDRAG) && state.view.cast::<IFolderView2>().and_then(|folder|unsafe{folder.GetFolder::<IResultsFolder>()}).is_ok() {
+        if matches!(header.code,LVN_BEGINDRAG|LVN_BEGINRDRAG) {
             let view=state.view.clone();
-            if let Ok(paths)=super::file_transfer::selected_paths(&view) {
-                if !paths.is_empty() && super::file_transfer::drag_paths(hwnd,&paths).is_ok(){return LRESULT(0);}
+            if view.cast::<IFolderView2>().and_then(|folder|unsafe{folder.GetFolder::<IResultsFolder>()}).is_ok() {
+                if let Ok(paths)=super::file_transfer::selected_paths(&view) {
+                    if !paths.is_empty() && super::file_transfer::drag_paths(hwnd,&paths).is_ok(){return LRESULT(0);}
+                }
             }
         }
     }
@@ -1252,23 +1263,28 @@ unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         // Accessibility can dispatch WM_NCDESTROY. Hold the COM view, not a
         // reference to subclass storage, across those calls.
         let view = state.view.clone();
-        let target=match menu_target::prepare(hwnd,source,lp){
+        let target=menu_target::prepare(hwnd,source,lp);
+        let mut current=0;
+        if !unsafe{GetWindowSubclass(hwnd,Some(view_menu_proc),VIEW_MENU_SUBCLASS,Some(&mut current))}.as_bool()
+            || current!=data {return LRESULT(0);}
+        // Only an identified native control owns its own popup. Falling
+        // through on a failed or ambiguous file hit runs unfiltered Shell
+        // extensions synchronously in the Explorer host, bypassing isolation.
+        let target=match target{
+            Ok(ViewMenuTarget::NativeControl)=>return unsafe{DefSubclassProc(hwnd,msg,wp,lp)},
+            Ok(ViewMenuTarget::Unresolved) if !view_menu_is_delegated() || !menu_target::waiting_for_list(hwnd,lp)=>{
+                report_failure(hwnd,SELECTION_PENDING);
+                return LRESULT(0);
+            }
+            Err(error)=>{report_failure(hwnd,error.code());return LRESULT(0);}
             Ok(target)=>target,
-            Err(error)=>{diagnostic("native-hit-fallback",error.code());return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
         };
-        if target==ViewMenuTarget::NativeControl{return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
-        if target==ViewMenuTarget::Unresolved{return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
         if let Some(delegate)=VIEW_MENU_DELEGATE.with(Cell::get){
             if unsafe { view.GetWindow() }.ok() != Some(hwnd) { return LRESULT(0); }
             diagnostic("main-context-delegate",windows::core::HRESULT(0));
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||delegate(hwnd,&view,source,lp,target)))
                 .unwrap_or_else(|_|Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000ffffu32 as i32))));
-            if let Err(error)=result{
-                if error.code()==SELECTION_PENDING {
-                    return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};
-                }
-                report_failure(hwnd,error.code());
-            }
+            if let Err(error)=result{report_failure(hwnd,error.code());}
             return LRESULT(0);
         }
     }

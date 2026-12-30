@@ -1,14 +1,11 @@
 //! Explicit, mutually exclusive search backends with bounded asynchronous results.
 mod ntfs;
-mod metadata;
+use zsdesk_search::metadata;
 mod native_scan;
 mod parallel;
 mod snapshot;
 pub(crate) mod mapped;
-pub(crate) mod query;
-
-/// Includes generated scope paths and file-type restrictions around the input.
-pub(crate) const MAX_EXPRESSION_CHARS:usize = 8192;
+pub(crate) use zsdesk_search::{query,MAX_EXPRESSION_CHARS};
 pub(crate) mod file_types {
     macro_rules! extensions {
         ($($name:ident = $values:literal),+) => {

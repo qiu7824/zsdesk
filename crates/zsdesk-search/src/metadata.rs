@@ -1,4 +1,4 @@
-//! Compact filename columns; only result rows materialize full paths.
+//! Compact filename columns. Only result rows materialize full paths.
 use std::{borrow::Cow,collections::HashMap,hash::{Hash,Hasher},ffi::{OsStr,OsString},os::windows::ffi::{OsStrExt,OsStringExt},path::{Path,PathBuf}};
 use anyhow::{Result,ensure,Context};
 pub const NONE:u32=u32::MAX;

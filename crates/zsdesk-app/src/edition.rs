@@ -201,16 +201,17 @@ pub(crate) fn active() -> Modules {
 }
 
 pub fn desktop_only() -> bool {
-    !active().core
+    let selected=active();
+    DESKTOP_BOX || !selected.core
 }
 pub fn desktop() -> bool {
-    active().desktop
+    DESKTOP_BOX || active().desktop
 }
 pub fn network() -> bool {
-    active().network
+    !DESKTOP_BOX && active().network
 }
 pub fn themed() -> bool {
-    active().theme
+    !DESKTOP_BOX && active().theme
 }
 
 // These identifiers belong to an installation, never to an optional module.

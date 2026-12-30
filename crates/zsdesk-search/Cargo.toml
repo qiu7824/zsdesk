@@ -1,0 +1,17 @@
+[package]
+name = "zsdesk-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Compact filename index and query matching for ZSDesk"
+
+[dependencies]
+anyhow.workspace = true
+
+[build-dependencies]
+pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
+
+[dev-dependencies]
+pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }

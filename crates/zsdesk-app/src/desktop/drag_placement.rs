@@ -72,7 +72,8 @@ pub(super) fn place_on_grid(offsets:&[Bounds],grabbed:usize,pointer:(i32,i32),ar
     Some(result)
 }
 
-/// Translate the whole selection once. Never repack individual selected icons.
+/// Translate a valid selection once. Old layouts and mixed-source drops
+/// can contain duplicate offsets, which must be reflowed even in free space.
 pub(super) fn place(offsets:&[Bounds],pointer:(i32,i32),area:(i32,i32),occupied:&[Bounds])->Option<Vec<Bounds>>{
     if offsets.is_empty(){return Some(Vec::new());}
     if offsets.iter().any(|b|b.w<=0||b.h<=0||b.w>area.0||b.h>area.1){return None;}
@@ -81,7 +82,8 @@ pub(super) fn place(offsets:&[Bounds],pointer:(i32,i32),area:(i32,i32),occupied:
     let clamp=|x:i32,y:i32| (x.clamp(-left,(area.0-right).max(-left)),y.clamp(-top,(area.1-bottom).max(-top)));
     let origin=clamp(pointer.0,pointer.1);
     let overlap=|x:i32,y:i32| offsets.iter().any(|b|occupied.iter().any(|o|b.x+x<o.right()&&b.right()+x>o.x&&b.y+y<o.bottom()&&b.bottom()+y>o.y));
-    let fits=right-left<=area.0&&bottom-top<=area.1;
+    let fits=right-left<=area.0&&bottom-top<=area.1 && offsets.iter().enumerate().all(|(i,b)|
+        offsets[..i].iter().all(|a|a.right()<=b.x||b.right()<=a.x||a.bottom()<=b.y||b.bottom()<=a.y));
     let mut best=origin;let mut distance=i64::MAX;let mut found=fits&&!overlap(origin.0,origin.1);
     if fits&&!found{
         // Candidate translations follow obstacle boundaries, ordered by distance
@@ -120,6 +122,12 @@ pub(super) fn place(offsets:&[Bounds],pointer:(i32,i32),area:(i32,i32),occupied:
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn free_drag_does_not_preserve_stacked_offsets(){
+        let item=Bounds::new(-40,-40,96,104);
+        let placed=place(&[item,item],(240,200),(800,600),&[]).unwrap();
+        assert_ne!(placed[0],placed[1]);
+        assert_eq!(place(&[item,item],(40,40),(96,104),&[]),None);
+    }
     #[test]fn a_dense_system_grid_does_not_double_the_icon_spacing(){
         let grid=Grid{origin:(0,5),spacing:(75,85)};
         let offsets=[Bounds::new(-40,-50,96,104),Bounds::new(56,-50,96,104)];

@@ -265,9 +265,9 @@ pub(super) fn run(profile:PathBuf,action:Action,instance:&control::Instance)->Re
             assert_eq!(window_scoped(false, false, resident_integration(&profile)), !enabled);
         };
         let supported = !crate::edition::desktop_only();
-        check(supported && crate::storage::default_session().ui.file_dialog_takeover);
+        check(false);
         assert!(!profile.exists(), "checking defaults must not create a session");
-        crate::storage::save_file_dialog_takeover(&profile, false)?;
+        crate::storage::save(&profile, &crate::storage::default_session())?;
         check(false);
         crate::storage::update_shared_ui(&profile,|ui|ui.save_dialog_takeover=true)?;
         check(supported);
@@ -275,6 +275,8 @@ pub(super) fn run(profile:PathBuf,action:Action,instance:&control::Instance)->Re
         check(false);
         crate::storage::save_file_dialog_takeover(&profile, true)?;
         check(supported);
+        crate::storage::save_file_dialog_takeover(&profile, false)?;
+        check(false);
         std::fs::write(&profile, b"{invalid")?;
         check(false);
         assert_eq!(std::fs::read(&profile)?, b"{invalid");

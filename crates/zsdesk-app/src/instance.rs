@@ -109,6 +109,12 @@ pub fn property(path:&Path)->Vec<u16>{
 /// without opening a second COM apartment. Never synchronously query another
 /// file window here. A false result means nothing entered the inbox.
 pub(crate) fn post_local_open(profile:&Path, request:OpenRequest, args:&[std::ffi::OsString])->bool {
+    post_local(profile,Some(request),args)
+}
+pub(crate) fn post_local_activation(profile:&Path)->bool {
+    post_local(profile,None,&[])
+}
+fn post_local(profile:&Path,request:Option<OpenRequest>,args:&[std::ffi::OsString])->bool {
     let key=property(profile);
     let mut previous=None;
     while let Ok(hwnd)=unsafe{FindWindowExW(None,previous,w!("ZSDesk.Native.Explorer"),None)} {
@@ -118,7 +124,7 @@ pub(crate) fn post_local_open(profile:&Path, request:OpenRequest, args:&[std::ff
         unsafe{GetWindowThreadProcessId(hwnd,Some(&mut pid));}
         let token=unsafe{GetPropW(hwnd,crate::window::open_inbox::MARKER)}.0 as usize;
         if pid!=std::process::id() || token==0 {return false;}
-        return crate::window::open_inbox::deliver(hwnd,token,profile,Some(request),args)==Some(true);
+        return crate::window::open_inbox::deliver(hwnd,token,profile,request,args)==Some(true);
     }
     false
 }

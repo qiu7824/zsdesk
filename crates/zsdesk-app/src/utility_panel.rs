@@ -4,6 +4,7 @@ use anyhow::{Result,Context,ensure};
 use windows::{core::{w,PCWSTR},Win32::{Foundation::*,Graphics::Gdi::*,System::LibraryLoader::GetModuleHandleW,
     UI::{Controls::*,HiDpi::GetDpiForWindow,Input::KeyboardAndMouse::*,Shell::{ShellExecuteW,SetWindowSubclass,RemoveWindowSubclass,DefSubclassProc},WindowsAndMessaging::*}}};
 use crate::fast_search::{FastSearch,SearchOptions};
+use zsdesk_core::model::explorer::ExplorerUi;
 use zsdesk_ui::theme::{Palette,Mode};
 #[path="utility_content.rs"]mod content;
 use content::InfoRow;
@@ -34,13 +35,21 @@ const FEEDBACK_GROUP:&str="1081902270";
 const HEADINGS:[&str;5]=["名称","路径","大小","修改时间","创建时间"];
 
 const RESULTS:u32=WM_APP+101;const UPDATE:u32=WM_APP+102;const DEBOUNCE:usize=1;const DEFERRED_RESULTS:usize=2;const DEFERRED_DETAILS:usize=3;const PRESENT_PAGE:usize=4;
+const DEFERRED_UPDATE:usize=5;
 thread_local!{static SEARCH:Cell<isize>=const{Cell::new(0)};}
+thread_local!{
+    static ABOUT:RefCell<std::rc::Weak<RefCell<Panel>>>=const{RefCell::new(std::rc::Weak::new())};
+}
 #[cfg(test)]thread_local!{static TEST_NO_ACTIVATE:Cell<bool>=const{Cell::new(false)};}
 #[derive(Clone,Copy,PartialEq)]enum Kind{Search,About,Shortcuts}
 fn panel_title(kind:Kind)->&'static str{
     zsdesk_core::i18n::text(match kind{Kind::Search=>"快速搜索",Kind::About=>"关于 ZSDesk",Kind::Shortcuts=>"键盘快捷键"})
 }
-struct UpdateReply{alive:AtomicBool,value:Mutex<Option<Result<crate::update_check::Outcome,String>>>}
+struct UpdateReply{
+    alive:AtomicBool,
+    automatic:Mutex<Option<bool>>,
+    value:Mutex<Option<Result<crate::update_check::Outcome,String>>>,
+}
 struct Panel{hwnd:HWND,edit:HWND,list:HWND,action:HWND,close:HWND,font:HFONT,title_font:HFONT,brush:HBRUSH,input_brush:HBRUSH,
     search_apps:bool,dpi:u32,text_percent:u16,palette:Palette,kind:Kind,profile:PathBuf,body:String,status:String,paths:Vec<PathBuf>,incoming:Vec<PathBuf>,awaiting_page:bool,engine:Option<FastSearch>,generation:u64,reply:Arc<UpdateReply>,adopted:bool,
     result_menu:Option<result_menu::Session>,rename_target:Option<result_menu::Target>,search_view:SearchView,sort:SearchSort,offset:u32,has_next:bool,detail_reader:Option<details::Reader>,
@@ -100,13 +109,28 @@ pub(crate) fn show_search(profile:&Path)->Result<()>{
     }
     show(HWND::default(),profile,Kind::Search,String::new())?;Ok(())
 }
-pub(crate) fn about(owner:HWND,profile:&Path)->Result<()>{show(owner,profile,Kind::About,
-    format!("ZSDesk {} {}",env!("CARGO_PKG_VERSION"),crate::edition::name())).map(|_|())}
-pub(crate) fn offer_update(owner:HWND,profile:&Path,release:crate::update_check::Release)->Result<()>{
-    let hwnd=show(owner,profile,Kind::About,format!("ZSDesk {} {}",env!("CARGO_PKG_VERSION"),crate::edition::name()))?;
-    let pointer=unsafe{GetWindowLongPtrW(hwnd,GWLP_USERDATA)}as*const RefCell<Panel>;
-    if !pointer.is_null(){unsafe{&*pointer}.borrow_mut().update_result(Ok(crate::update_check::Outcome::Available(release)));}
-    Ok(())
+pub(crate) fn about(owner:HWND,profile:&Path,ui:&ExplorerUi,release:Option<crate::update_check::Release>)->Result<HWND>{
+    // An automatic update notice can arrive while About is already visible.
+    // Retain the panel for the duration of synchronous focus/paint callbacks.
+    if let Some(panel)=ABOUT.with(|slot|slot.borrow().upgrade()){
+        let hwnd=panel.try_borrow()?.hwnd;
+        if unsafe{GetWindow(hwnd,GW_OWNER)}.ok()==Some(owner)
+            && unsafe{GetWindowLongPtrW(hwnd,GWLP_USERDATA)}==Rc::as_ptr(&panel) as isize {
+            if let Some(release)=release {
+                let mut state=panel.try_borrow_mut()?;
+                if unsafe{IsWindowEnabled(state.action)}.as_bool() && state.update_package.is_none(){
+                    state.update_result(Ok(crate::update_check::Outcome::Available(release)));
+                }
+            }
+            unsafe{
+                if IsIconic(hwnd).as_bool(){let _=ShowWindow(hwnd,SW_RESTORE);}
+                let _=SetForegroundWindow(hwnd);
+            }
+            return Ok(hwnd);
+        }
+    }
+    let title=format!("ZSDesk {} {}",env!("CARGO_PKG_VERSION"),crate::edition::name());
+    show_with_ui(owner,profile,Kind::About,title,ui,release)
 }
 pub(crate) fn shortcuts(owner:HWND,profile:&Path,body:&str)->Result<()>{
     show(owner,profile,Kind::Shortcuts,shortcut_body(profile, body)?).map(|_|())
@@ -118,7 +142,10 @@ fn shortcut_body(profile:&Path, body:&str)->Result<String>{
     Ok(zsdesk_core::tr_format!("{body}\n\n全局搜索\n{} 打开快速搜索（{}）" , prefs.hotkey, if prefs.enabled{zsdesk_core::i18n::text("已启用")}else{zsdesk_core::i18n::text("未启用")}, body=body))
 }
 fn show(owner:HWND,profile:&Path,kind:Kind,body:String)->Result<HWND>{
-    let ui=crate::storage::load(profile)?.ui;
+    let ui=crate::storage::load_ui(profile)?;
+    show_with_ui(owner,profile,kind,body,&ui,None)
+}
+fn show_with_ui(owner:HWND,profile:&Path,kind:Kind,body:String,ui:&ExplorerUi,release:Option<crate::update_check::Release>)->Result<HWND>{
     let dark=match ui.appearance.color_scheme{zsdesk_core::model::explorer::ColorScheme::Dark=>true,zsdesk_core::model::explorer::ColorScheme::Light=>false,_=>zsdesk_windows::theme::system_dark_mode()};
     let dark=if kind==Kind::Search{zsdesk_windows::theme::configure_color_scheme(ui.appearance.color_scheme)}else{dark&&!zsdesk_windows::theme::high_contrast()};let palette=if kind==Kind::Search{search_ui::palette(dark)}else{Palette::for_mode(if dark{Mode::Dark}else{Mode::Light})};
     let instance=HINSTANCE(unsafe{GetModuleHandleW(None)?}.0);
@@ -129,13 +156,13 @@ fn show(owner:HWND,profile:&Path,kind:Kind,body:String)->Result<HWND>{
     let state=Rc::new(RefCell::new(Panel{hwnd:HWND::default(),edit:HWND::default(),list:HWND::default(),action:HWND::default(),close:HWND::default(),
         font:HFONT::default(),title_font:HFONT::default(),brush:HBRUSH::default(),input_brush:HBRUSH::default(),search_apps:ui.search_applications,dpi:96,text_percent:ui.interface_text_percent,palette,kind,profile:profile.into(),body,
         status:match kind{Kind::Search=>String::new(),Kind::Shortcuts=>zsdesk_core::i18n::text("滚动查看全部快捷键 · Esc 关闭").into(),Kind::About=>String::new()},paths:Vec::new(),incoming:Vec::new(),awaiting_page:false,engine:None,generation:0,
-        reply:Arc::new(UpdateReply{alive:AtomicBool::new(true),value:Mutex::new(None)}),adopted:false,result_menu:None,rename_target:None,search_view:if kind==Kind::Search{SearchView::load(profile)}else{SearchView::default()},sort:SearchSort::NameAsc,offset:0,has_next:false,detail_reader:None,info,scroll:0,busy:false,search_error:false,update_release:None,update_package:None}));
+        reply:Arc::new(UpdateReply{alive:AtomicBool::new(true),automatic:Mutex::new(None),value:Mutex::new(None)}),adopted:false,result_menu:None,rename_target:None,search_view:if kind==Kind::Search{SearchView::load(profile)}else{SearchView::default()},sort:SearchSort::NameAsc,offset:0,has_next:false,detail_reader:None,info,scroll:0,busy:false,search_error:false,update_release:None,update_package:None}));
     let pointer=Rc::into_raw(state.clone());
     let result=unsafe{CreateWindowExW(WINDOW_EX_STYLE::default(),w!("ZSDesk.UtilityPanel"),PCWSTR(wide(caption).as_ptr()),WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_CLIPCHILDREN|if kind==Kind::Search{WS_MAXIMIZEBOX|WS_MINIMIZEBOX}else{WINDOW_STYLE(0)},
         CW_USEDEFAULT,CW_USEDEFAULT,740,560,(!owner.0.is_null()).then_some(owner),None,Some(instance),Some(pointer.cast()))};
     let hwnd=match result{Ok(hwnd)=>hwnd,Err(error)=>{if !state.borrow().adopted{unsafe{drop(Rc::from_raw(pointer));}}return Err(error.into());}};
     struct Owner(HWND);impl Drop for Owner{fn drop(&mut self){if !self.0.0.is_null(){let _=unsafe{DestroyWindow(self.0)};}}}let mut owned=Owner(hwnd);
-    let initialized={let mut state=unsafe{&*pointer}.borrow_mut();state.adopted=true;state.hwnd=hwnd;state.dpi=ui.interface_dpi(unsafe{GetDpiForWindow(hwnd)});zsdesk_windows::flyout::set_text_percent(hwnd,ui.interface_text_percent);state.search_view.table.dpi(state.dpi);state.init()};
+    let initialized={let mut state=state.borrow_mut();state.adopted=true;state.hwnd=hwnd;state.dpi=ui.interface_dpi(unsafe{GetDpiForWindow(hwnd)});zsdesk_windows::flyout::set_text_percent(hwnd,ui.interface_text_percent);state.search_view.table.dpi(state.dpi);state.init()};
     if let Err(error)=initialized{return Err(error);}
     zsdesk_windows::theme::set_dark_frame(hwnd,dark);zsdesk_windows::theme::round_corners(hwnd,false);
     if kind==Kind::Search{zsdesk_windows::theme::set_backdrop(hwnd,zsdesk_core::model::explorer::BackdropStyle::Mica);}
@@ -145,7 +172,11 @@ fn show(owner:HWND,profile:&Path,kind:Kind,body:String)->Result<HWND>{
     let width=scale(match kind{Kind::About=>560,Kind::Shortcuts=>800,Kind::Search=>960}).min(info.rcWork.right-info.rcWork.left);
     let height=scale(match kind{Kind::About=>406,Kind::Shortcuts=>640,Kind::Search=>540}).min(info.rcWork.bottom-info.rcWork.top);
     unsafe{SetWindowPos(hwnd,None,info.rcWork.left+(info.rcWork.right-info.rcWork.left-width)/2,info.rcWork.top+(info.rcWork.bottom-info.rcWork.top-height)/3,width,height,SWP_NOZORDER|SWP_NOACTIVATE)?;}
-    if kind==Kind::Search{state.borrow_mut().warm_search(&ui);SEARCH.with(|slot|slot.set(hwnd.0 as isize));}
+    if kind==Kind::Search{state.borrow_mut().warm_search(ui);SEARCH.with(|slot|slot.set(hwnd.0 as isize));}
+    if kind==Kind::About{
+        ABOUT.with(|slot|*slot.borrow_mut()=Rc::downgrade(&state));
+        if let Some(release)=release{state.borrow_mut().update_result(Ok(crate::update_check::Outcome::Available(release)));}
+    }
     let activate=true;
     #[cfg(test)]let activate=activate&&!TEST_NO_ACTIVATE.with(Cell::get);
     unsafe{let _=ShowWindow(hwnd,if activate{SW_SHOWNORMAL}else{SW_SHOWNOACTIVATE});if activate{let _=SetForegroundWindow(hwnd);PostMessageW(Some(hwnd),WM_APP+103,WPARAM(0),LPARAM(0))?;}}
@@ -212,7 +243,21 @@ impl Panel{
         }else if self.kind==Kind::About{
             self.action=self.child(w!("BUTTON"),zsdesk_core::i18n::text("检查更新"),12,WS_TABSTOP)?;self.child(w!("BUTTON"),zsdesk_core::i18n::text("项目主页"),14,WS_TABSTOP)?;
             let automatic=self.child(w!("BUTTON"),zsdesk_core::i18n::text("启动时检查更新"),15,WS_TABSTOP|WINDOW_STYLE(BS_AUTOCHECKBOX as u32))?;
-            unsafe{SendMessageW(automatic,BM_SETCHECK,Some(WPARAM(usize::from(crate::update_check::automatic(&self.profile)))),None);}
+            // Portable profiles can be on slow or disconnected storage. The
+            // checkbox can wait for its preference without delaying the panel.
+            let _=unsafe{EnableWindow(automatic,false)};
+            let profile=self.profile.clone();
+            let reply=self.reply.clone();
+            let hwnd=self.hwnd.0 as isize;
+            if std::thread::Builder::new().name("zsdesk-about-settings".into()).spawn(move||{
+                let enabled=crate::update_check::automatic(&profile);
+                if reply.alive.load(Ordering::Acquire){
+                    *reply.automatic.lock().unwrap_or_else(|e|e.into_inner())=Some(enabled);
+                    let _=unsafe{PostMessageW(Some(HWND(hwnd as *mut _)),UPDATE,WPARAM(0),LPARAM(0))};
+                }
+            }).is_err(){
+                self.status=zsdesk_core::i18n::text("无法读取更新设置").into();
+            }
         }
         else{self.action=self.child(w!("BUTTON"),zsdesk_core::i18n::text("搜索快捷键设置"),12,WS_TABSTOP)?;}
         if self.kind!=Kind::Search{self.close=self.child(w!("BUTTON"),zsdesk_core::i18n::text("关闭"),13,WS_TABSTOP)?;}self.layout();Ok(())
@@ -499,6 +544,7 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
     if msg==WM_NOTIFY{if let Some(r)=unsafe{result_table::notify(lp)}{return r;}}
     if msg==WM_DRAWITEM && lp.0!=0 && search_buttons::owner_draw(unsafe{&*(lp.0 as *const DRAWITEMSTRUCT)}){return LRESULT(1);}
     let Ok(mut state)=slot.try_borrow_mut()else{
+        if msg==UPDATE{unsafe{SetTimer(Some(hwnd),DEFERRED_UPDATE,40,None);}return LRESULT(0);}
         if msg==crate::context_menu_process::progress_message(){unsafe{SetTimer(Some(hwnd),result_menu::TIMER,50,None);}return LRESULT(0);}
         if msg==details::READY{unsafe{SetTimer(Some(hwnd),DEFERRED_DETAILS,40,None);}return LRESULT(0);}
         if msg==RESULTS||msg==WM_TIMER&&wp.0==DEFERRED_RESULTS{unsafe{SetTimer(Some(hwnd),DEFERRED_RESULTS,50,None);}return LRESULT(0);}
@@ -507,15 +553,15 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
     match msg{
         crate::language::CHANGED=>state.refresh_language(),
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_APP_SEARCH_COLORS => {
-            if let Ok(session) = crate::storage::load(&state.profile) {
-                let dark = match session.ui.appearance.color_scheme {
+            if let Ok(ui) = crate::storage::load_ui(&state.profile) {
+                let dark = match ui.appearance.color_scheme {
                     zsdesk_core::model::explorer::ColorScheme::Dark => true,
                     zsdesk_core::model::explorer::ColorScheme::Light => false,
                     _ => zsdesk_windows::theme::system_dark_mode(),
                 } && !zsdesk_windows::theme::high_contrast();
                 if state.apply_search_colors(dark) {
                     drop(state);
-                    zsdesk_windows::theme::configure_color_scheme(session.ui.appearance.color_scheme);
+                    zsdesk_windows::theme::configure_color_scheme(ui.appearance.color_scheme);
                     zsdesk_windows::theme::set_dark_frame(hwnd,dark);
                     unsafe { let _=RedrawWindow(Some(hwnd),None,None,RDW_INVALIDATE|RDW_ALLCHILDREN); }
                 }
@@ -688,7 +734,21 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
         }
         WM_TIMER if wp.0==DEBOUNCE=>{if unsafe{GetPropW(state.edit,w!("ZSDesk.ImeActive"))}.0.is_null(){let _=unsafe{KillTimer(Some(hwnd),DEBOUNCE)};state.search();}},
         WM_TIMER if wp.0==DEFERRED_RESULTS=>{let _=unsafe{KillTimer(Some(hwnd),DEFERRED_RESULTS)};state.results();},
-        RESULTS=>state.results(),UPDATE=>{let result=state.reply.value.lock().unwrap_or_else(|e|e.into_inner()).take();if let Some(result)=result{state.update_result(result);}},
+        RESULTS=>state.results(),
+        m if m==UPDATE || (m==WM_TIMER && wp.0==DEFERRED_UPDATE)=>{
+            let _=unsafe{KillTimer(Some(hwnd),DEFERRED_UPDATE)};
+            let automatic=state.reply.automatic.lock().unwrap_or_else(|e|e.into_inner()).take();
+            if let Some(enabled)=automatic{
+                if let Ok(check)=unsafe{GetDlgItem(Some(hwnd),15)}{
+                    unsafe{
+                        SendMessageW(check,BM_SETCHECK,Some(WPARAM(usize::from(enabled))),None);
+                        let _=EnableWindow(check,true);
+                    }
+                }
+            }
+            let result=state.reply.value.lock().unwrap_or_else(|e|e.into_inner()).take();
+            if let Some(result)=result{state.update_result(result);}
+        }
         search_ui::WIDTH_CHANGED=>{let profile=state.profile.clone();let dpi=state.dpi;
             if let Err(e)=state.search_view.note_width(&profile,wp.0,lp.0 as i32,dpi){state.status=e.to_string();}}
         search_ui::COPY_PATH=>{if let Err(e)=state.copy_result_selection(wp.0!=0){state.status=e.to_string();}}

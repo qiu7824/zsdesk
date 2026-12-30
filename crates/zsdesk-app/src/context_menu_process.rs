@@ -311,6 +311,7 @@ pub fn failure_code(error:&anyhow::Error)->windows::core::HRESULT{
 }
 pub fn failure_message(error:&anyhow::Error)->String{
     if let Some(failure)=error.downcast_ref::<MenuFailure>(){
+        if failure.phase=="worker-exit"{return failure.detail.clone();}
         let action=if failure.invoked{"右键菜单命令执行失败"}else{match failure.phase.as_str(){
             "binding"=>"无法获取当前位置的系统菜单","populating"=>"系统菜单项目加载失败","tracking"=>"系统菜单显示失败",_=>"系统菜单未完成",
         }};
@@ -570,6 +571,7 @@ impl Client{
         let value=serde_json::json!({"schema":"ZSDesk.MenuDiagnostics.v1","timestamp_unix_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|time|time.as_millis()as u64),
             "parent_pid":std::process::id(),"worker_pid":self.pid(),"worker_created":self.child_created,"owner_class":self.owner_class,"mode":self.mode,"selection_count":self.item_count,
             "phase":self.last_status.as_ref().map(|status|status.phase.as_str()).unwrap_or("launch"),"worker_exit_code":exit,
+            "outcome":self.last_status.as_ref().and_then(|status|status.outcome),
             "error_phase":self.last_status.as_ref().and_then(|status|status.error_phase.as_deref()),"error_hresult":self.last_status.as_ref().and_then(|status|status.error_hresult).map(|code|format!("0x{:08X}",code as u32)),
             "worker_exit_hex":exit.map(|code|format!("0x{:08X}",code as u32)),"committed":self.committed,
             "bind_microseconds":self.last_status.as_ref().map(|status|status.bind_microseconds),"populate_microseconds":self.last_status.as_ref().map(|status|status.populate_microseconds),
@@ -613,13 +615,14 @@ impl Client{
             if !exit.success(){
                 let code=exit.code();
                 let detail=match code{
-                    Some(c) if c as u32==0xc0000005=>"右键菜单进程发生内存访问冲突（0xC0000005）".to_owned(),
-                    Some(c)=>format!("右键菜单进程异常退出（0x{:08X}）",c as u32),
-                    None=>"右键菜单进程异常退出".to_owned(),
+                    Some(c) if c as u32==0xc0000005=>zsdesk_core::i18n::text("内存访问冲突 0xC0000005").to_owned(),
+                    Some(c)=>format!("0x{:08X}",c as u32),
+                    None=>zsdesk_core::i18n::text("无退出码").to_owned(),
                 };
+                let detail=zsdesk_core::tr_format!("系统扩展菜单异常退出（{}），文件管理窗口可继续使用。",detail);
                 let saved=self.record(code,Some(&detail));
-                let detail=if saved{format!("{detail}；已保存本次故障记录")}else{detail};
-                return Some(Err(MenuFailure{phase:self.last_status.as_ref().map(|s|s.phase.clone()).unwrap_or_else(||"launch".into()),
+                let detail=if saved{format!("{detail}{}",zsdesk_core::i18n::text("已保存本次故障记录。"))}else{detail};
+                return Some(Err(MenuFailure{phase:"worker-exit".into(),
                     code,detail,invoked:self.committed}.into()));
             }
             let error=if let Some(status)=self.last_status.as_ref().filter(|status|matches!(status.phase.as_str(),"done"|"idle")){status.error.clone()}
@@ -980,12 +983,12 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
             }
             #[cfg(test)]if matches!(state.request.probe.as_deref(),Some("modern-owner-copy"|"modern-expand-copy"|"modern-owner-new-folder"|"modern-owner-static-probe"|"modern-owner-properties"|"modern-owner-extension"))&&state.menu_open.get(){
                 if let Some(command)=state.command.take(){
-                    if state.request.probe.as_deref()==Some("modern-owner-copy") && zsdesk_windows::shell::menu::drawn_menu_open() {
-                        if isolation_tests::click_drawn_copy(command).is_some() {
+                    if matches!(state.request.probe.as_deref(),Some("modern-owner-copy"|"modern-owner-new-folder")) && zsdesk_windows::shell::menu::drawn_menu_open() {
+                        if isolation_tests::click_drawn_command(command).is_some() {
                             state.classic_commands.set(state.classic_commands.get()+1);
                         } else {
                             let snap=zsdesk_windows::shell::menu::drawn_menu_snapshot();
-                            eprintln!("Missing copy target: id={command} root={:?} toolbar={:?}",isolation_tests::private_drawn_window(),
+                            eprintln!("Missing drawn command: id={command} root={:?} toolbar={:?}",isolation_tests::private_drawn_window(),
                                 snap["levels"][0]["toolbar"].as_array().map(|buttons|buttons.iter().map(|b| (&b["id"], &b["enabled"])).collect::<Vec<_>>()));
                             let _=zsdesk_windows::shell::menu::dismiss_active_menu(hwnd);
                         }
@@ -1282,7 +1285,15 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         }
         #[cfg(test)]if request.probe.as_deref()==Some("modern-owner-new-folder"){
             ensure!(request.options.modern,"modern creation probe requires the native presenter");
-            watch.command.set(Some(isolation_tests::new_item_command(&menu,false)?));
+            // The drawn menu has a top-level shortcut. Its command ID differs
+            // from the item inside the native ShellNew submenu.
+            let command=if effective_options.drawn{
+                (0..unsafe{GetMenuItemCount(Some(menu.hmenu()))})
+                    .map(|index|unsafe{GetMenuItemID(menu.hmenu(),index)})
+                    .find(|&id|id!=u32::MAX && menu.verb(id).is_some_and(|verb|verb.eq_ignore_ascii_case("newfolder")))
+                    .context("top-level New Folder command missing")?
+            }else{isolation_tests::new_item_command(&menu,false)?};
+            watch.command.set(Some(command));
         }
         #[cfg(test)]if request.probe.as_deref()==Some("modern-owner-properties"){
             let command=(0..unsafe{GetMenuItemCount(Some(menu.hmenu()))})

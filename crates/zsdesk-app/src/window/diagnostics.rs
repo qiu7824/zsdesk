@@ -48,6 +48,47 @@ pub(crate) fn directory()->PathBuf {
         .unwrap_or_else(||dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join(crate::edition::profile_name()).join("diagnostics"))
 }
 
+const HOST_FAULT:&str="main-last-fault.json";
+const HOST_PANIC:&str="main-last-panic.json";
+
+pub(crate) fn install_host_reports() {
+    static INSTALLED:std::sync::Once=std::sync::Once::new();
+    INSTALLED.call_once(||{
+        let root=directory();
+        if fs::create_dir_all(&root).is_err(){return;}
+        if let Err(error)=zsdesk_windows::shell::menu::install_host_fault_report(&root.join(HOST_FAULT)){
+            record("host","fault-report-unavailable",Some(error.code().0));
+        }
+        // A panic crossing a window callback can abort before the asynchronous
+        // logger runs. Keep the source location, never the payload or user paths.
+        let path=root.join(HOST_PANIC);
+        let previous=std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info|{
+            if let Some(site)=info.location(){
+                let source=site.file().rsplit(['\\','/']).next().unwrap_or_default();
+                let value=serde_json::json!({
+                    "version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),
+                    "tid":unsafe{windows::Win32::System::Threading::GetCurrentThreadId()},
+                    "time_unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+                    "source":source,"line":site.line(),"column":site.column()
+                });
+                let _=fs::write(&path,value.to_string());
+            }
+            previous(info);
+        }));
+    });
+}
+
+fn host_reports(root:&Path)->serde_json::Value {
+    use std::io::Read;
+    let read=|name:&str|->Option<serde_json::Value>{
+        let file=fs::File::open(root.join(name)).ok()?;
+        let value:serde_json::Value=serde_json::from_reader(file.take(4096)).ok()?;
+        value.is_object().then_some(value)
+    };
+    serde_json::json!({"last_unhandled_exception":read(HOST_FAULT),"last_panic_including_caught":read(HOST_PANIC)})
+}
+
 /// Covers check/rotate/append across app instances; acquired only by background I/O.
 struct LogFileGuard(HANDLE);
 impl Drop for LogFileGuard {fn drop(&mut self){let _=unsafe{ReleaseMutex(self.0)};let _=unsafe{CloseHandle(self.0)};}}
@@ -161,9 +202,13 @@ fn log_tail(path:&Path)->String {
     use std::io::{Read,Seek,SeekFrom};
     let Ok(mut file)=fs::File::open(path)else{return String::new();};
     let Ok(size)=file.metadata().map(|metadata|metadata.len())else{return String::new();};
-    if size>32768{let _=file.seek(SeekFrom::Start(size-32768));}
-    let mut bytes=Vec::new();let _=file.take(32768).read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
+    // Read one extra byte to distinguish an exact line boundary from the
+    // middle of a JSON record (possibly in the middle of a UTF-8 character).
+    const LIMIT:u64=32768;
+    if size>LIMIT && file.seek(SeekFrom::Start(size-LIMIT-1)).is_err(){return String::new();}
+    let mut bytes=Vec::new();let _=file.take(LIMIT+1).read_to_end(&mut bytes);
+    let start=if size>LIMIT{bytes.iter().position(|&b|b==b'\n').map_or(bytes.len(),|i|i+1)}else{0};
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
 }
 fn report(root:&Path)->String {
     let (current,previous)=match lock_files(root) {
@@ -172,7 +217,8 @@ fn report(root:&Path)->String {
     };
     let menu=crate::context_menu_process::read_recent_diagnostics();
     let body=serde_json::to_string_pretty(&menu).unwrap_or_default();
-    let text=zsdesk_core::tr_format!("ZSDesk {} {}\r\n本地诊断日志\r\n\r\n日志目录：{}\r\n\r\n记录状态\r\n{}\r\n\r\n右键菜单诊断\r\n{}\r\n\r\n最近事件\r\n{}\r\n\r\n上一代事件\r\n{}", env!("CARGO_PKG_VERSION"), crate::edition::name(), root.display(), status_text(), body, current, previous);
+    let host=serde_json::to_string_pretty(&host_reports(root)).unwrap_or_default();
+    let text=zsdesk_core::tr_format!("ZSDesk {} {}\r\n本地诊断日志\r\n\r\n日志目录：{}\r\n\r\n记录状态\r\n{}\r\n\r\n主程序异常记录\r\n{}\r\n\r\n右键菜单诊断\r\n{}\r\n\r\n最近事件\r\n{}\r\n\r\n上一代事件\r\n{}", env!("CARGO_PKG_VERSION"), crate::edition::name(), root.display(), status_text(), host, body, current, previous);
     let text=if text.chars().count()>200_000 {text.chars().take(200_000).chain(zsdesk_core::i18n::text("\r\n日志显示已截断，可在日志目录查看完整记录。").chars()).collect()}else{text};
     text.replace("\r\n","\n").replace('\n',"\r\n")
 }
@@ -334,6 +380,68 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_tail_keeps_only_whole_lines()->std::io::Result<()> {
+        let path=std::env::temp_dir().join(format!("zsdesk-tail-{}.jsonl",std::process::id()));
+        for n in [32766,32767,32768]{
+            let entry=format!("{}\n","a".repeat(n));
+            fs::write(&path,format!("中文\n{entry}"))?;
+            assert_eq!(log_tail(&path),if n<32768{entry}else{String::new()});
+        }
+        fs::remove_file(path)
+    }
+    #[test]
+    #[ignore="Private child for the main application fault-report test"]
+    fn host_report_child_entry()->anyhow::Result<()> {
+        #[link(name="kernel32")]
+        unsafe extern "system"{
+            fn SetErrorMode(mode:u32)->u32;
+            fn RaiseException(code:u32,flags:u32,count:u32,arguments:*const usize);
+        }
+        let mode=std::env::var("ZSDESK_TEST_HOST_REPORT")?;
+        let root=PathBuf::from(std::env::var_os("ZSDESK_DIAGNOSTICS_ROOT").context("test root")?);
+        anyhow::ensure!(root.is_absolute() && root.file_name()==Some("host-report-fixture".as_ref()));
+        unsafe{SetErrorMode(0x0003);}
+        install_host_reports();
+        if mode=="fault"{
+            let _=std::panic::catch_unwind(||panic!("private-payload-must-not-appear"));
+            unsafe{RaiseException(0xe0425344,1,0,std::ptr::null());}
+            anyhow::bail!("test exception unexpectedly returned");
+        }
+        anyhow::ensure!(mode=="restart");
+        let text=report(&root);
+        anyhow::ensure!(text.contains("0xE0425344") && text.contains("diagnostics.rs"));
+        anyhow::ensure!(!text.contains("private-payload-must-not-appear"));
+        Ok(())
+    }
+    #[test]
+    #[ignore="Exercises the native exception filter only in a disposable subprocess"]
+    fn native_host_report_survives_restart()->anyhow::Result<()> {
+        use std::{os::windows::process::CommandExt,process::{Command,Stdio}};
+        let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("isolated output")?)
+            .join("host-report-fixture");
+        anyhow::ensure!(root.is_absolute() && !root.exists());
+        fs::create_dir_all(&root)?;
+        let run=|mode:&str|->anyhow::Result<_>{
+            let mut child=Command::new(std::env::current_exe()?)
+                .args(["window::diagnostics::tests::host_report_child_entry","--ignored","--exact","--nocapture"])
+                .env("ZSDESK_TEST_HOST_REPORT",mode).env("ZSDESK_DIAGNOSTICS_ROOT",&root)
+                .env("ZSDESK_MENU_ROOT",root.join("menus")).creation_flags(0x08000000)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            Ok((child.id(),child.wait()?))
+        };
+        let (pid,exit)=run("fault")?;
+        assert_eq!(exit.code().map(|v|v as u32),Some(0xe0425344));
+        let before=host_reports(&root);
+        let fault=&before["last_unhandled_exception"];
+        assert_eq!(fault["pid"],pid);
+        assert_eq!(fault["exception_code"],"0xE0425344");
+        assert!(fault["module_known"]==true && fault["time_unix_ms"].is_u64());
+        assert_eq!(before["last_panic_including_caught"]["source"],"diagnostics.rs");
+        anyhow::ensure!(run("restart")?.1.success());
+        assert_eq!(before,host_reports(&root));
+        Ok(())
+    }
     #[test]
     fn diagnostics_timeout_drains_late_entry_and_flush_before_retiring() {
         let (sender,receiver)=mpsc::sync_channel(2);

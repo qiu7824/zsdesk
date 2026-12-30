@@ -106,6 +106,24 @@ fn mode(runner: &Runner, mode: i32, icon: i32) -> Result<()> {
     );
     Ok(())
 }
+fn check_tip_font(runner: &Runner, list: HWND) -> Result<()> {
+    let tip = HWND(unsafe { SendMessageW(list, LVM_GETTOOLTIPS, None, None) }.0 as *mut _);
+    ensure!(!tip.is_invalid(), "missing native file tooltip");
+    let font = |hwnd| unsafe { SendMessageW(hwnd, WM_GETFONT, None, None) }.0;
+    let label = runner.slot.borrow().as_ref().unwrap().font.0 as isize;
+    let metrics = font(list);
+    let actual = font(tip);
+    ensure!(
+        metrics != label && metrics != 0,
+        "row font was not installed"
+    );
+    ensure!(
+        actual == label,
+        "file tooltip uses {actual:#x}, expected label {label:#x}, row metrics {metrics:#x}"
+    );
+    Ok(())
+}
+
 fn check_rows(list: HWND) -> Result<i32> {
     let b = item(list, 0, LVIR_BOUNDS)?;
     let icon = item(list, 0, LVIR_ICON)?;
@@ -146,7 +164,14 @@ fn check_document_icons(runner: &Runner, root: &Path) -> Result<serde_json::Valu
         .set_checkboxes(false)?;
     let folder = root.join("文档");
     fs::create_dir_all(&folder)?;
-    for name in ["01 报告.docx", "02 清单.xlsx", "03 说明.pdf", "04 目录.txt"] {
+    for name in [
+        "01 报告.docx",
+        "02 清单.xlsx",
+        "03 说明.pdf",
+        "04 目录.txt",
+        "A设计清单.xlsx",
+        "中文Project.docx",
+    ] {
         fs::write(folder.join(name), b"")?;
     }
     go(runner, &folder)?;
@@ -154,12 +179,18 @@ fn check_document_icons(runner: &Runner, root: &Path) -> Result<serde_json::Valu
     let mut rows = Vec::new();
     // Use actual Shell icons as well as the deterministic pixel fixtures.
     // Switch back to a normal label after testing a much taller row.
-    for (text, spacing) in [(130, "system"), (100, "relaxed"), (100, "compact")] {
+    for (text, spacing) in [
+        (115, "system"),
+        (130, "system"),
+        (100, "relaxed"),
+        (100, "compact"),
+    ] {
         choose(runner, &format!("file-spacing-{spacing}"))?;
         choose(runner, &format!("interface-text-{text}"))?;
         for (kind, caption) in [(4, "details"), (2, "small")] {
             mode(runner, kind, 16)?;
             let list = size_units::find_list(view(runner)?).context("file list")?;
+            check_tip_font(runner, list)?;
             let images = HIMAGELIST(
                 unsafe {
                     SendMessageW(
@@ -196,6 +227,140 @@ fn check_document_icons(runner: &Runner, root: &Path) -> Result<serde_json::Valu
     mode(runner, 4, 16)?;
     capture(runner, root, "details-restored")?;
     Ok(serde_json::json!({"views":rows,"restored":true}))
+}
+
+#[test]
+#[ignore = "Private desktop, real Shell list, generated documents and synthetic selection drift"]
+fn native_selection_preserves_top_without_undoing_wheel() -> Result<()> {
+    isolated_navigation("selection-scroll", |root| {
+        unsafe {
+            OleInitialize(None)?;
+        }
+        let _apartment = Apartment;
+        let runner = create(root)?;
+        let folder = root.join("项目文件");
+        fs::create_dir_all(&folder)?;
+        for i in 0..160 {
+            fs::write(folder.join(format!("{i:03} 中文A.txt")), b"fixture")?;
+        }
+        go(&runner, &folder)?;
+        mode(&runner, 4, 16)?;
+        if size_units::find_list(view(&runner)?).is_none() {
+            let shell = unsafe {
+                runner
+                    .slot
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .browser
+                    .as_ref()
+                    .unwrap()
+                    .current_view()
+            }?;
+            selection_scroll::check_direct_ui(&shell, || pump(runner.hwnd, 180))?;
+        }
+        choose(&runner, "interface-text-115")?;
+        mode(&runner, 4, 16)?;
+        let list = size_units::find_list(view(&runner)?).context("expected details list")?;
+        let scroll = |command: SCROLLBAR_COMMAND| unsafe {
+            SendMessageW(list, WM_VSCROLL, Some(WPARAM(command.0 as usize)), None)
+        };
+        let top = || unsafe { SendMessageW(list, LVM_GETTOPINDEX, None, None) }.0;
+        let click = |index: usize| -> Result<MSG> {
+            let r = item(list, index, LVIR_LABEL)?;
+            let mut point = POINT {
+                x: r.left + 5,
+                y: (r.top + r.bottom) / 2,
+            };
+            let l = LPARAM((point.x | (point.y << 16)) as isize);
+            unsafe { ClientToScreen(list, &mut point) }.ok()?;
+            Ok(MSG {
+                hwnd: list,
+                message: WM_LBUTTONDOWN,
+                wParam: WPARAM(1),
+                lParam: l,
+                pt: point,
+                ..Default::default()
+            })
+        };
+        let mut guard = selection_scroll::Click::default();
+        for index in [1, 4, 7] {
+            scroll(SB_TOP);
+            ensure!(top() == 0);
+            let press = click(index)?;
+            guard.before(&runner.slot, &press);
+            let mut state = LVITEMW {
+                stateMask: LVIS_SELECTED,
+                state: LIST_VIEW_ITEM_STATE_FLAGS(0),
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    list,
+                    LVM_SETITEMSTATE,
+                    Some(WPARAM(usize::MAX)),
+                    Some(LPARAM(&mut state as *mut _ as isize)),
+                );
+            }
+            state.state = LVIS_SELECTED;
+            unsafe {
+                SendMessageW(
+                    list,
+                    LVM_SETITEMSTATE,
+                    Some(WPARAM(index)),
+                    Some(LPARAM(&mut state as *mut _ as isize)),
+                );
+            }
+            // Model a provider revealing its old focus during a plain click.
+            scroll(SB_LINEDOWN);
+            ensure!(top() > 0, "test did not scroll");
+            let up = MSG {
+                message: WM_LBUTTONUP,
+                wParam: WPARAM(0),
+                ..press
+            };
+            guard.before(&runner.slot, &up);
+            guard.after(&runner.slot, &up);
+            ensure!(top() == 0, "top moved on row {index}");
+            ensure!(
+                unsafe {
+                    SendMessageW(
+                        list,
+                        LVM_GETITEMSTATE,
+                        Some(WPARAM(index)),
+                        Some(LPARAM(LVIS_SELECTED.0 as isize)),
+                    )
+                }
+                .0 != 0
+            );
+            guard.before(&runner.slot, &press);
+            guard.before(
+                &runner.slot,
+                &MSG {
+                    message: WM_MOUSEWHEEL,
+                    ..press
+                },
+            );
+            scroll(SB_LINEDOWN);
+            guard.after(&runner.slot, &up);
+            ensure!(top() > 0, "wheel was cancelled");
+            let press = click(index + 1)?;
+            guard.before(&runner.slot, &press);
+            scroll(SB_LINEDOWN);
+            guard.after(
+                &runner.slot,
+                &MSG {
+                    message: WM_LBUTTONUP,
+                    wParam: WPARAM(0),
+                    ..press
+                },
+            );
+            ensure!(top() >= 2, "selection away from top was changed");
+        }
+        Ok(
+            serde_json::json!({"top_restored":true,"kept_selection":true,"wheel":true,"away_from_top":true}),
+        )
+    })
 }
 
 #[test]
@@ -238,6 +403,7 @@ fn native_file_list_spacing() -> Result<()> {
         for (index, id) in ["compact", "normal", "relaxed"].into_iter().enumerate() {
             choose(&runner, &format!("file-spacing-{id}"))?;
             let list = size_units::find_list(view(&runner)?).context("expected a native list")?;
+            check_tip_font(&runner, list)?;
             let height = check_rows(list)?;
             ensure!(
                 height > rows.last().copied().unwrap_or(0),
@@ -438,6 +604,7 @@ fn native_file_list_spacing() -> Result<()> {
         for percent in [115, 130, 150] {
             choose(&runner, &format!("interface-text-{percent}"))?;
             let list = size_units::find_list(view(&runner)?).context("scaled list")?;
+            check_tip_font(&runner, list)?;
             let rect = item(list, 0, LVIR_BOUNDS)?;
             let row = rect.bottom - rect.top;
             let left = item(list, 0, LVIR_ICON)?.left;
@@ -456,6 +623,7 @@ fn native_file_list_spacing() -> Result<()> {
             }
             system_rows.push(row);
             if percent == 115 {
+                capture(&runner, root, "system-115-list")?;
                 let system_area = runner.slot.borrow().as_ref().unwrap().layout.browser;
                 choose(&runner, "file-spacing-compact")?;
                 let compact_area = runner.slot.borrow().as_ref().unwrap().layout.browser;

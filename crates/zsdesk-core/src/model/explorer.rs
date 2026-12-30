@@ -639,6 +639,8 @@ pub struct ExplorerUi {
     pub explorer_tray: bool,
     /// End the local tray, hotkey and dialog listeners after the last file window closes.
     pub exit_on_last_window: bool,
+    /// Also close this profile's desktop host, restoring Explorer's icons.
+    pub exit_desktop_on_last_window: bool,
     pub show_preview: bool,
     pub preview_width: Option<i32>,
     /// Independent of the document preview. Stored in logical pixels.
@@ -670,6 +672,7 @@ pub struct ExplorerUi {
     pub forward_unhandled_windows: bool,
     /// Opt-in forwarding while a file window is open, without default-handler registration.
     pub forward_while_running: bool,
+    /// Intercept another application's Open dialog only after opting in.
     #[serde(alias="file_dialog_tabs")]
     pub file_dialog_takeover: bool,
     /// Only ordinary native Save As windows. The source app still saves the file.
@@ -737,7 +740,7 @@ impl Default for ExplorerUi {
             navigation_spacing:NavigationSpacing::System, navigation_style:NavigationStyle::System, file_size_unit:FileSizeUnit::System, mouse_gestures:true, everything_folder_sizes:false,
             file_list_spacing:FileListSpacing::System, file_area_margin:0,
             confirm_close_tab:false, confirm_close_window:false,
-            close_window_on_last_tab:true,exit_on_last_window:false,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
+            close_window_on_last_tab:true,exit_on_last_window:false,exit_desktop_on_last_window:false,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
             show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, details_width: None, system_details_pane: false, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),
             command_bar: CommandBarPreferences::default(), context_menu: ContextMenuPreferences::default(),
             search_all_files: true, search_switch_scope: false, search_applications: false, search_backend: SearchBackendPreference::NativeNtfs, space_preview: true,
@@ -746,7 +749,7 @@ impl Default for ExplorerUi {
             hover_preview: false, hover_info: false, archives_open_externally: false, preview_provider: PreviewProviderPreference::System,
             forward_unhandled_windows: true,
             forward_while_running: false,
-            file_dialog_takeover: true,
+            file_dialog_takeover: false,
             save_dialog_takeover: false, filee_enabled: false, filee_executable: None,
             navigation_auto_expand: None,navigation_show_libraries:None,navigation_show_recycle_bin:true,navigation_show_network:true,navigation_expand_this_pc:None,
             appearance: AppearancePreferences::default(),
@@ -1018,6 +1021,25 @@ pub fn path_title(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_dialog_takeover_requires_a_saved_opt_in() {
+        let flags = |ui: &ExplorerUi| (ui.file_dialog_takeover, ui.save_dialog_takeover);
+        assert_eq!(flags(&ExplorerSession::default().ui), (false, false));
+        for (json, expected) in [
+            (r#"{}"#, (false, false)),
+            (r#"{"file_dialog_tabs":true}"#, (true, false)),
+            (r#"{"file_dialog_takeover":true}"#, (true, false)),
+            (r#"{"save_dialog_takeover":true}"#, (false, true)),
+            (r#"{"file_dialog_takeover":false,"save_dialog_takeover":true}"#, (false, true)),
+            (r#"{"file_dialog_takeover":true,"save_dialog_takeover":true}"#, (true, true)),
+        ] {
+            let ui: ExplorerUi = serde_json::from_str(json).unwrap();
+            assert_eq!(flags(&ui), expected, "{json}");
+            let saved = serde_json::to_vec(&ui).unwrap();
+            assert_eq!(flags(&serde_json::from_slice(&saved).unwrap()), expected);
+        }
+    }
 
     #[test]
     fn legacy_namespace_titles_are_readable_without_rewriting_addresses() {

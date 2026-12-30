@@ -1150,7 +1150,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zsdesk-app"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "aes",
  "anyhow",
@@ -1158,7 +1158,6 @@ dependencies = [
  "cc",
  "dirs",
  "embed-resource",
- "pinyin",
  "roxmltree",
  "serde",
  "serde_json",
@@ -1169,6 +1168,7 @@ dependencies = [
  "zip",
  "zsdesk-core",
  "zsdesk-platform",
+ "zsdesk-search",
  "zsdesk-ui",
  "zsdesk-windows",
  "zsui",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "zsdesk-core"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -1184,14 +1184,22 @@ dependencies = [
 
 [[package]]
 name = "zsdesk-platform"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "zsdesk-core",
 ]
 
 [[package]]
+name = "zsdesk-search"
+version = "0.5.8"
+dependencies = [
+ "anyhow",
+ "pinyin",
+]
+
+[[package]]
 name = "zsdesk-ui"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "zsdesk-core",
  "zsdesk-windows",
@@ -1200,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "zsdesk-windows"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "cc",

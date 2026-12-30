@@ -45,7 +45,8 @@ impl WindowState {
     pub(super) unsafe fn action(&mut self, id: usize, _value: isize) {
         match id {
             ACTION_AFTER_SHOW => {
-                if self.picker.is_some() && self.session.ui.show_tree && self.tree.is_none(){
+                let deferred=std::mem::take(&mut self.tree_after_show);
+                if (deferred||self.picker.is_some()) && self.session.ui.show_tree && self.tree.is_none(){
                     self.tree=unsafe{NamespaceTreeHost::create_with_options(self.hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())}.ok();
                     if let Some(tree)=&self.tree{super::navigation_menu::attach(self.hwnd,tree,&self.config_path);}
                     self.relayout();self.theme_children();self.position_children();self.invalidate();
@@ -989,7 +990,7 @@ impl WindowState {
         self.launch_default_terminal();
     }
 
-    fn app_menu_spec(&self)->MenuSpec{
+    fn app_menu_spec(&self,saved:Option<&zsdesk_core::model::explorer::ExplorerUi>)->MenuSpec{
         use zsdesk_windows::integration::{self, Integration};
         let state = menus::AppMenuState {
             forward_unhandled_windows:self.session.ui.forward_unhandled_windows,
@@ -999,12 +1000,13 @@ impl WindowState {
         };
         // The menu shows the effective navigation expansion (system default included).
         let mut menu_ui=self.session.ui.clone();
-        if let Ok(saved)=storage::load(&self.config_path){menu_ui.language=saved.ui.language;menu_ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
-            menu_ui.save_dialog_takeover=saved.ui.save_dialog_takeover;
-            menu_ui.exit_on_last_window=saved.ui.exit_on_last_window;
-            menu_ui.explorer_tray=saved.ui.explorer_tray;
-            menu_ui.filee_enabled=saved.ui.filee_enabled;
-            menu_ui.filee_executable=saved.ui.filee_executable;}
+        if let Some(saved)=saved{menu_ui.language=saved.language;menu_ui.file_dialog_takeover=saved.file_dialog_takeover;
+            menu_ui.save_dialog_takeover=saved.save_dialog_takeover;
+            menu_ui.exit_on_last_window=saved.exit_on_last_window;
+            menu_ui.exit_desktop_on_last_window=saved.exit_desktop_on_last_window;
+            menu_ui.explorer_tray=saved.explorer_tray;
+            menu_ui.filee_enabled=saved.filee_enabled;
+            menu_ui.filee_executable=saved.filee_executable.clone();}
         menu_ui.navigation_auto_expand=Some(self.navigation_auto_expand());
         let mut spec=menus::app_menu_with_capabilities(state, &menu_ui, crate::edition::themed());
         if self.picker.is_none() && storage::portable::active(&self.config_path) {
@@ -1057,18 +1059,31 @@ impl WindowState {
     }
 
     unsafe fn app_menu(&mut self) {
-        self.sync_search_preferences();
-        if let Ok(saved)=storage::load(&self.config_path){self.session.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;self.session.ui.tab_style=saved.ui.tab_style;self.session.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;self.session.ui.right_click_close_tab=saved.ui.right_click_close_tab;self.session.ui.set_tab_sources(saved.ui.tab_sources());self.session.ui.startup_location=saved.ui.startup_location;
-            self.session.ui.right_click_empty_strip_close_tab=saved.ui.right_click_empty_strip_close_tab;
-            self.session.ui.confirm_close_tab=saved.ui.confirm_close_tab;
-            self.session.ui.confirm_close_window=saved.ui.confirm_close_window;
-            self.session.ui.single_click_blank_up=saved.ui.single_click_blank_up;
-            self.session.ui.double_click_blank_up=saved.ui.double_click_blank_up;
-            self.session.ui.context_menu=saved.ui.context_menu;crate::context_preferences::publish(&self.config_path,&self.session.ui.context_menu);}
+        // One preferences snapshot per opening. Do not deserialize every
+        // window's tabs, bookmarks and selection history for each submenu.
+        let saved=storage::load_ui(&self.config_path).ok();
+        if let Some(saved)=&saved{
+            self.sync_search_preferences_from(saved);
+            let ui=&mut self.session.ui;
+            ui.tab_selection_emphasis=saved.tab_selection_emphasis;
+            ui.tab_style=saved.tab_style;
+            ui.navigation_show_libraries=saved.navigation_show_libraries;
+            ui.right_click_close_tab=saved.right_click_close_tab;
+            ui.set_tab_sources(saved.tab_sources());
+            ui.startup_location=saved.startup_location.clone();
+            ui.right_click_empty_strip_close_tab=saved.right_click_empty_strip_close_tab;
+            ui.confirm_close_tab=saved.confirm_close_tab;
+            ui.confirm_close_window=saved.confirm_close_window;
+            ui.single_click_blank_up=saved.single_click_blank_up;
+            ui.double_click_blank_up=saved.double_click_blank_up;
+            ui.context_menu=saved.context_menu.clone();
+            crate::context_preferences::publish(&self.config_path,&ui.context_menu);
+        }
         let anchor = Some(self.layout.app_menu);
-        let spec=self.app_menu_spec();let hwnd=self.hwnd;
+        let spec=self.app_menu_spec(saved.as_ref());let hwnd=self.hwnd;
         // Toggles are applied inside; only an action closes the menu and reaches the match.
-        let choice = popup_persistent(hwnd, &spec, anchor, &mut |id| self.apply_menu_toggle(id).then(||self.app_menu_spec()));
+        let choice = popup_persistent(hwnd, &spec, anchor, &mut |id| self.apply_menu_toggle(id)
+            .then(||self.app_menu_spec(storage::load_ui(&self.config_path).ok().as_ref())));
         match choice.as_deref() {
             Some("new-tab") => unsafe { self.new_default_tab() },
             Some("new-window")=>self.new_window(),
@@ -1199,9 +1214,7 @@ impl WindowState {
                 let text = shortcut_help_text();
                 if let Err(error)=crate::utility_panel::shortcuts(self.hwnd,&self.config_path,text){self.show_message(zsdesk_core::tr_format!("无法打开快捷键窗口：{error:#}", error=error));}
             }
-            Some("about") => {
-                if let Err(error)=crate::utility_panel::about(self.hwnd,&self.config_path){self.show_message(zsdesk_core::tr_format!("无法打开关于窗口：{error:#}", error=error));}
-            }
+            Some("about") => post(self.hwnd,WM_SHOW_ABOUT,0,0),
             _ => {}
         }
     }
@@ -1282,6 +1295,7 @@ impl WindowState {
         old.navigation_style = ui.navigation_style;
         old.close_window_on_last_tab = ui.close_window_on_last_tab;
         old.exit_on_last_window = ui.exit_on_last_window;
+        old.exit_desktop_on_last_window = ui.exit_desktop_on_last_window;
         if refresh {self.native_theme_dark=None;self.other_pane.native_theme_dark=None;self.rebuild_color_scheme_views();}
         if density_changed { self.sync_file_spacing(); }
         if margin_changed && !changed { self.relayout();self.position_children(); }
@@ -1299,7 +1313,7 @@ impl WindowState {
 
     pub(super) fn apply_interface_choice(&mut self, id: &str) {
         if matches!(id,"navigation-recycle-bin"|"navigation-network"|"navigation-auto-expand"|
-            "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab"|"exit-on-last-window"|
+            "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab"|"exit-on-last-window"|"exit-desktop-on-last-window"|
             "reuse-folder-tabs"|"limit-folder-tabs"|"auto-name-width"|"fast-copy"|"fast-move"|"fast-delete"|
             "quick-sort-bar"|"media-resolution"|"folder-pin-bar"|"folder-color-marks"|"thumbnail-folder-sizes"|"ctrl-click-folder-tab"|
             "hover-preview"|"hover-info")
@@ -1320,6 +1334,9 @@ impl WindowState {
                     if id=="auto-name-width" && ui.auto_name_width { self.schedule_name_fit(); }
                     if id == "exit-on-last-window" && ui.exit_on_last_window {
                         self.show_message(zsdesk_core::i18n::text("关闭最后一个文件窗口后将停止托盘、全局搜索快捷键和后台接管。桌面格子运行时除外。").into());
+                    }
+                    if id == "exit-desktop-on-last-window" && ui.exit_desktop_on_last_window {
+                        self.show_message(zsdesk_core::i18n::text("关闭最后一个文件窗口后将退出桌面格子、托盘和后台接管，恢复系统桌面图标。").into());
                     }
                     if id=="fast-copy" {
                         self.show_message(zsdesk_core::i18n::text(if ui.fast_copy {

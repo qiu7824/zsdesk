@@ -328,10 +328,7 @@ fn execute_inner(core:&Core,options:&SearchOptions,roots:Option<&[PathBuf]>,shar
         let parts={
             let shared_volumes:&[VolumeIndex]=volumes;
             let index=&shared_volumes[which].index;let root=&shared_volumes[which].root;
-            // Unique-name catalogs do not benefit from a second atomic table.
-            let memo:Vec<std::sync::atomic::AtomicU8>=if index.names.len()<index.len().saturating_mul(7)/8 {
-                (0..index.names.len().div_ceil(2)).map(|_|std::sync::atomic::AtomicU8::new(0)).collect()
-            }else{Vec::new()};
+            let memo=zsdesk_search::probes::NameProbes::new(&query,index.names.len(),index.len());
             let ranges=super::parallel::ranges(1..index.len(),131_072);
             super::parallel::map(&ranges,|rows|->Result<MatchPart>{
                 let mut part=MatchPart::default();let mut last_parent=None;
@@ -339,17 +336,9 @@ fn execute_inner(core:&Core,options:&SearchOptions,roots:Option<&[PathBuf]>,shar
                     if row%1024==0{ensure!(shared.current(request.generation)&&!shared.cancelled(),"搜索已取消");}
                     if !index.searchable_with_parent(row,&mut last_parent){continue;}
                     part.scanned+=1;
-                    let id=index.name[row as usize];
-                    let dir=index.is_dir(row);
-                    let slot=memo.get(id as usize/2);
-                    let shift=(id%2)*4+u32::from(dir)*2;
-                    let mut probe=slot.map_or(0,|cell|(cell.load(Ordering::Relaxed)>>shift)&3);
-                    if probe==0{
-                        probe=match query.probe(index.names.folded(id),dir){Probe::No=>1,Probe::Yes=>2,Probe::Path=>3};
-                        if let Some(cell)=slot{cell.fetch_or(probe<<shift,Ordering::Relaxed);}
-                    }
-                    if probe==1 || (probe==3&&!index.path(root,row).is_some_and(|path|
-                        query.matches(index.names.folded(id),dir,&path.to_string_lossy().to_lowercase()))){continue;}
+                    let probe=memo.indexed(index,row);
+                    if probe==Probe::No || (probe==Probe::Path&&!index.path(root,row).is_some_and(|path|
+                        query.matches(index.names.folded(index.name[row as usize]),index.is_dir(row),&path.to_string_lossy().to_lowercase()))){continue;}
                     part.total+=1;
                     #[cfg(test)]part.seen.push(row as usize);
                     part.rows.try_reserve(1)?;

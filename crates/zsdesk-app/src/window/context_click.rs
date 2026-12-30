@@ -17,6 +17,7 @@ struct Click {
     expires: Instant,
     drag: (i32, i32),
     select_on_fallback: bool,
+    waiting_for_list: Option<HWND>,
 }
 
 fn packed(point: POINT) -> LPARAM {
@@ -31,6 +32,7 @@ impl Click {
             identity,
             point,
             select_on_fallback: false,
+            waiting_for_list: None,
             generation: generation(owner),
             input: InputWatch::new()?,
             expires: Instant::now() + MAX_WAIT,
@@ -136,24 +138,33 @@ impl RowClick {
 thread_local! { static PENDING: RefCell<HashMap<isize, Click>> = RefCell::new(HashMap::new()); }
 
 pub(super) fn clear(owner: HWND) {
-    PENDING.with(|pending| {
-        pending.borrow_mut().remove(&(owner.0 as isize));
-    });
     let _ = unsafe { KillTimer(Some(owner), TIMER) };
+    let old = PENDING.with(|pending| pending.borrow_mut().remove(&(owner.0 as isize)));
+    drop(old);
+}
+
+pub(super) fn pending(owner: HWND) -> bool {
+    PENDING.with(|pending| pending.borrow().contains_key(&(owner.0 as isize)))
 }
 
 fn schedule(owner: HWND, click: Click) -> bool {
     if unsafe { SetTimer(Some(owner), TIMER, 24, None) } == 0 {
         return false;
     }
-    PENDING.with(|pending| {
-        pending.borrow_mut().insert(owner.0 as isize, click);
-    });
+    let old = PENDING.with(|pending| pending.borrow_mut().insert(owner.0 as isize, click));
+    drop(old);
     true
 }
 
 pub(super) fn retry(owner: HWND, window: HWND, identity: Identity, point: POINT) -> bool {
     Click::capture(owner, window, identity, point).is_some_and(|click| schedule(owner, click))
+}
+
+pub(super) fn wait_for_background(owner: HWND, window: HWND, identity: Identity, point: POINT) -> bool {
+    let Some(mut click) = Click::capture(owner, window, identity, point) else { return false; };
+    click.waiting_for_list = Some(unsafe { GetForegroundWindow() });
+    click.expires = Instant::now() + Duration::from_millis(500);
+    schedule(owner, click)
 }
 
 pub(in crate::window) fn poll(owner: HWND) {
@@ -166,18 +177,35 @@ pub(in crate::window) fn poll_for(owner: HWND, foreground: HWND) {
     else {
         return;
     };
-    if !click.valid(owner) || foreground != owner || Instant::now() >= click.expires {
+    if !click.valid(owner) || (foreground != owner && click.waiting_for_list != Some(foreground)) {
+        return;
+    }
+    if Instant::now() >= click.expires {
+        if click.waiting_for_list.is_some() {
+            menu::report_failure(click.window, menu::SELECTION_PENDING);
+        }
         return;
     }
     let Ok(view) = menu::attached_menu_view(click.window) else {
         return;
     };
-    if std::mem::take(&mut click.select_on_fallback)
+    if click.waiting_for_list.is_some() {
+        // A drive can be selected automatically while This PC loads. Never
+        // reuse that selection, or select an item that appeared under the click.
+        match menu::classify_view_menu_point(click.window, click.window, packed(click.point)) {
+            menu::ViewMenuTarget::Background => {}
+            menu::ViewMenuTarget::Unresolved => {
+                if click.valid(owner) { schedule(owner, click); }
+                return;
+            }
+            _ => return,
+        }
+    } else if std::mem::take(&mut click.select_on_fallback)
         && !matches!(menu::prepare_pointer_menu(click.window, packed(click.point)),
             Ok((_, menu::ViewMenuTarget::Selection))) {
         return;
     }
-    if !menu::selected_view_item_at(click.window, packed(click.point)) {
+    if click.waiting_for_list.is_none() && !menu::selected_view_item_at(click.window, packed(click.point)) {
         if click.valid(owner) && Instant::now() < click.expires {
             schedule(owner, click);
         }
@@ -195,7 +223,7 @@ pub(in crate::window) fn poll_for(owner: HWND, foreground: HWND) {
         false,
         false,
         false,
-        false,
+        click.waiting_for_list.is_some(),
         None,
     ) {
         if error.code() == menu::SELECTION_PENDING

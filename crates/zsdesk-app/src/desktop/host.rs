@@ -26,6 +26,7 @@ use zsdesk_windows::{desktop::{self, ShellEntry}, gfx::{Gfx, TextStyle}, shell::
 use super::fence::{FenceHit, FenceWin, Interaction, RenameTarget, SelectionChange, TabMeta};
 #[cfg(test)]#[path="layer_regression.rs"]mod layer_regression;
 #[cfg(test)]#[path="lifecycle_regression.rs"]mod lifecycle_regression;
+#[path="loose_layout.rs"]mod loose_layout;
 
 /// Hovering a dragged file over another tab switches to it after this delay.
 const TAB_HOVER_SWITCH: Duration = Duration::from_millis(600);
@@ -745,7 +746,12 @@ impl DesktopHost {
             super::schedule_view_check(self.hwnd);
             return;
         };
-        let ids: HashSet<u64> = self.config.fences.iter().chain(self.config.released_items.iter().filter(|_| self.config.settings.organize)).map(|f| f.id).collect();
+        let mut ids: HashSet<u64> = self.config.fences.iter().map(|f| f.id).collect();
+        // Missing items retain their saved position, but need no HWND, drop
+        // target, backing bitmap or icon worker until the file returns.
+        if self.config.settings.organize {
+            ids.extend(loose_layout::live_indices(&self.config.released_items, &self.desktop_entries).into_keys());
+        }
         self.fences.retain_mut(|w| {
             let owned = owns_fence(w.hwnd, w.id);
             let keep = owned && ids.contains(&w.id) && unsafe { GetParent(w.hwnd) }.ok() == Some(view);
@@ -1053,12 +1059,14 @@ impl DesktopHost {
 
     pub fn place_all(&mut self) {
         for i in 0..self.fences.len() {
+            if self.fences[i].standalone { continue; }
             let id = self.fences[i].id;
             let Some(fence) = self.config.fence(id) else { continue };
             let (r,up)=screen_frame(&fence.placement,self.fences[i].collapsed(fence),self.fences[i].standalone);self.fences[i].title_bottom=up;
             let _ = super::layer::move_child(self.fences[i].hwnd, r);
             self.fences[i].dpi = fence_dpi(self.fences[i].hwnd);
         }
+        self.position_loose_icons();
         self.render_all();
     }
 
@@ -1066,7 +1074,14 @@ impl DesktopHost {
 
     pub fn render_all(&mut self) {
         let ids: Vec<u64> = self.fences.iter().map(|w| w.id).collect();
-        for id in ids { self.render(id); }
+        self.render_batch(ids);
+    }
+
+    fn render_batch(&mut self,ids:Vec<u64>) {
+        // Each cache pass visits every visible icon and rebuilds request sets.
+        // A desktop full of loose windows needs one such pass per batch.
+        for id in ids { self.render_frame(id); }
+        self.prune_icon_cache();
     }
 
     pub(super) fn set_cut_paths(&mut self,paths:&[PathBuf]){
@@ -1075,6 +1090,12 @@ impl DesktopHost {
     }
 
     pub fn render(&mut self, id: u64) -> bool {
+        let presented=self.render_frame(id);
+        self.prune_icon_cache();
+        presented
+    }
+
+    fn render_frame(&mut self, id: u64) -> bool {
         if self.shutting_down { return false; }
         if self.config.settings.hidden && !self.config.is_released(id) { return true; }
         let Some(index) = self.win_index(id) else { return false };
@@ -1115,7 +1136,6 @@ impl DesktopHost {
             slot.bitmap.as_ref().map(|(_, b)| b.clone())
         });
         self.fences[index] = win;
-        self.prune_icon_cache();
         if presented {unsafe {SetTimer(Some(self.hwnd),super::protocol::HostTimer::PaintIdle as usize,zsdesk_windows::gfx::PAINT_IDLE_MS,None);}}
         presented
     }
@@ -1166,7 +1186,7 @@ impl DesktopHost {
                 }).then_some(win.id)
             }).collect::<Vec<_>>();
             self.icon_repaint_requests=self.icon_repaint_requests.wrapping_add(repaint.len()as u64);
-            for id in repaint{self.render(id);}
+            for id in repaint{self.render_frame(id);}
         }
         self.prune_icon_cache();
     }
@@ -1342,21 +1362,21 @@ impl DesktopHost {
                 win.clamp_scroll(fence);
             }
         }
+        let live=loose_layout::live_indices(&self.config.released_items,&self.desktop_entries);
+        if self.config.settings.organize && (self.fences.iter().any(|w|w.standalone&&!live.contains_key(&w.id))
+            || live.keys().any(|id|self.win_index(*id).is_none())) {
+            self.sync_windows();
+        }
         for item in &self.config.released_items {
             if let Some(win) = self.fences.iter_mut().find(|win| win.id == item.id) {
-                let entries: Vec<_> = item.members.iter().filter_map(|key|{
-                    self.desktop_entries.iter().find(|entry|&entry.key==key).or_else(||{
-                        let mut aliases=self.desktop_entries.iter().filter(|entry|entry.key.eq_ignore_ascii_case(key));
-                        let first=aliases.next();if aliases.next().is_none(){first}else{None}
-                    }).cloned()
-                }).collect();
-                win.entries = entries;
+                win.entries = live.get(&item.id).map(|&i|self.desktop_entries[i].clone()).into_iter().collect();
                 win.selection.retain(|key| win.entries.iter().any(|entry| entry.key == *key));
                 win.focus = win.focus.filter(|index| *index < win.entries.len());
             }
         }
-        let ids: Vec<u64> = self.config.fences.iter().chain(&self.config.released_items).filter(|f| f.is_desktop()).map(|f| f.id).collect();
-        for id in ids { self.render(id); }
+        self.position_loose_icons();
+        let ids: Vec<u64> = self.fences.iter().filter(|w|w.standalone||self.config.fence(w.id).is_some_and(Fence::is_desktop)).map(|w| w.id).collect();
+        self.render_batch(ids);
     }
 
     /// Publish only items that already exist. This changes visual membership,
@@ -2109,7 +2129,7 @@ impl DesktopHost {
             let ids:Vec<u64>=self.fences.iter_mut().filter(|window|window.standalone).map(|window|{
                 window.change_selection(if shift{SelectionChange::Invert}else{SelectionChange::All});window.id
             }).collect();
-            for id in ids { self.render(id); } return After::Nothing;
+            self.render_batch(ids); return After::Nothing;
         }
         let win = &mut self.fences[index];
         let count = win.entries.len();
@@ -3025,6 +3045,9 @@ fn expand_from_title(anchor:RECT,work:RECT,wanted:i32)->(RECT,bool){
 }
 fn screen_frame(p:&Placement,collapsed:bool,item:bool)->(RECT,bool){
     let list=monitors();let m=list.iter().find(|m|m.name==p.monitor).cloned().unwrap_or_else(primary_monitor);
+    screen_frame_on(p,collapsed,item,&m)
+}
+fn screen_frame_on(p:&Placement,collapsed:bool,item:bool,m:&Monitor)->(RECT,bool){
     let s=|v:i32|scale(v,m.dpi);
     let width=s(p.width.max(if item{72}else{MIN_FENCE_W})).min((m.work.right-m.work.left).max(1));
     let height=s(p.height.max(if item{84}else{MIN_FENCE_H})).min((m.work.bottom-m.work.top).max(1));
@@ -3392,6 +3415,27 @@ mod desktop_publish_tests {
             ensure!(placement.x.rem_euclid(96) == 0 && (placement.y-5).rem_euclid(104) == 0, "grid position mismatch");
             ensure!(host.fences[host.win_index(*id).unwrap()].window_rect() == item_screen_rect(placement), "grid position was applied in the wrong coordinate system");
         }
+        // A file restored from backup can have the same saved cell as
+        // another document. Check real child HWNDs as well as the plan.
+        let prior=host.config.fence(ids[1]).unwrap().placement.clone();
+        let duplicate=host.config.fence(ids[0]).unwrap().placement.clone();
+        host.config.fence_mut(ids[1]).unwrap().placement=duplicate.clone();
+        host.refresh_desktop();
+        let a=host.fences[host.win_index(ids[0]).unwrap()].window_rect();
+        let b=host.fences[host.win_index(ids[1]).unwrap()].window_rect();
+        ensure!(a.right<=b.left || b.right<=a.left || a.bottom<=b.top || b.bottom<=a.top,"restored document labels overlap");
+        ensure!(host.config.fence(ids[1]).unwrap().placement==duplicate,"temporary display repair rewrote the original layout");
+        host.config.fence_mut(ids[1]).unwrap().placement=prior;
+        let inventory=host.desktop_test_entries.clone().unwrap();
+        host.desktop_test_entries.as_mut().unwrap().retain(|e|e.key!=keys[1]);
+        // Feed the synthetic snapshot directly. A real inventory scan would
+        // intentionally recover the fixture file from the filesystem.
+        host.desktop_entries=host.desktop_test_entries.clone().unwrap();
+        host.redistribute_desktop_entries();
+        ensure!(host.win_index(ids[1]).is_none() && host.config.is_released(ids[1]),"absent item kept an HWND or lost its saved layout");
+        host.desktop_test_entries=Some(inventory);
+        host.refresh_desktop();
+        ensure!(host.win_index(ids[1]).is_some(),"returning icon did not regain its window");
         let before=host.config.clone();let windows=host.fences.len();let blocker=root.join("not-a-directory");fs::write(&blocker,b"blocker")?;
         host.config_path=blocker.join("desktop-fences.json");
         ensure!(host.release_desktop_keys(&keys[2..],POINT{x:700,y:300}).is_err(),"failed save was reported as successful release");

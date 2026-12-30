@@ -21,7 +21,7 @@ use windows::{
                 GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DOWN,
                 VK_ESCAPE, VK_UP,
             },
-            Shell::{FolderItem2, IShellDispatch, Shell},
+            Shell::{IShellDispatch, Shell, SIGDN_FILESYSPATH},
             WindowsAndMessaging::*,
         },
     },
@@ -35,6 +35,9 @@ pub(super) struct Pins {
     rows: RefCell<Vec<Row>>,
     drag: Cell<isize>,
     attempts: Cell<u8>,
+    tree: RefCell<Option<INameSpaceTreeControl>>,
+    refresh_pending: Cell<bool>,
+    retries: Cell<u8>,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Row {
@@ -55,13 +58,9 @@ fn pinned() -> Result<Vec<(String, String)>> {
     let folder = unsafe { shell.NameSpace(&VARIANT::from(BSTR::from(QUICK_ACCESS))) }?;
     let items = unsafe { folder.Items() }?;
     let mut out = vec![];
-    let mut duplicates = HashSet::new();
     let mut seen = HashSet::new();
-    let prop = BSTR::from("System.Home.IsPinned");
     for i in 0..unsafe { items.Count()? }.clamp(0, 512) {
-        let Ok(item) =
-            unsafe { items.Item(&VARIANT::from(i)) }.and_then(|v| v.cast::<FolderItem2>())
-        else {
+        let Ok(item) = (unsafe { items.Item(&VARIANT::from(i)) }) else {
             continue;
         };
         if !unsafe { item.IsFolder() }.is_ok_and(|v| v.as_bool()) {
@@ -70,25 +69,16 @@ fn pinned() -> Result<Vec<(String, String)>> {
         let Ok(name) = unsafe { item.Name() }.map(|v| v.to_string().to_lowercase()) else {
             continue;
         };
-        if !seen.insert(name.clone()) {
-            duplicates.insert(name);
-            continue;
-        }
-        if !unsafe { item.ExtendedProperty(&prop) }
-            .ok()
-            .and_then(|v| bool::try_from(&v).ok())
-            .unwrap_or(false)
-        {
+        if super::super::quick_access_pin_state(&item) != Some(true) {
             continue;
         }
         if let Ok(path) = unsafe { item.Path() } {
             let key = path.to_string().to_lowercase();
-            if !key.is_empty() {
+            if !key.is_empty() && seen.insert(key.clone()) {
                 out.push((name, key));
             }
         }
     }
-    out.retain(|(label, _)| !duplicates.contains(label));
     Ok(out)
 }
 fn get(window: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -104,14 +94,66 @@ fn rect(w: HWND, h: isize) -> Option<RECT> {
     }
     (get(w, TVM_GETITEMRECT, 0, &mut r as *mut _ as isize) != 0).then_some(r)
 }
-fn read_rows(w: HWND, records: &[(String, String)]) -> Option<(isize, Vec<Row>)> {
+// Match the physical Shell identity when Windows localizes a label or
+// several paths have the same display name. Never infer a pin from the
+// row's position, and never display it on the drive tree below Quick access.
+fn node_path(w: HWND, node: isize, tree: &INameSpaceTreeControl) -> Option<String> {
+    let mut label = RECT::default();
+    unsafe {
+        std::ptr::write_unaligned((&mut label as *mut RECT).cast::<isize>(), node);
+        if get(w, TVM_GETITEMRECT, 1, &mut label as *mut _ as isize) == 0 {
+            return None;
+        }
+        let pt = POINT {
+            x: label.left + 2,
+            y: (label.top + label.bottom) / 2,
+        };
+        let mut screen = pt;
+        if !ClientToScreen(w, &mut screen).as_bool() {
+            return None;
+        }
+        for probe in [screen, pt] {
+            let Ok(item) = tree.HitTest(&probe) else {
+                continue;
+            };
+            if !tree
+                .GetItemRect(&item)
+                .is_ok_and(|r| r.top <= screen.y && screen.y < r.bottom)
+            {
+                continue;
+            }
+            let Ok(raw) = item.GetDisplayName(SIGDN_FILESYSPATH) else {
+                continue;
+            };
+            let path = raw.to_string().ok();
+            CoTaskMemFree(Some(raw.0.cast()));
+            return path.map(|v| v.trim_end_matches('\\').to_lowercase());
+        }
+    }
+    None
+}
+fn match_key(records: &[(String, String)], label: &str, path: Option<&str>) -> Option<String> {
+    if let Some(path) = path {
+        return records
+            .iter()
+            .find(|(_, id)| id.trim_end_matches('\\') == path)
+            .map(|(_, id)| id.clone());
+    }
+    let mut alternatives = records.iter().filter(|(name, _)| name == label);
+    let first = alternatives.next()?;
+    alternatives.next().is_none().then(|| first.1.clone())
+}
+fn read_rows(
+    w: HWND,
+    records: &[(String, String)],
+    tree: Option<&INameSpaceTreeControl>,
+) -> Option<(isize, Vec<Row>)> {
     let root = next(w, TVGN_ROOT, 0);
     if root == 0 {
         return None;
     }
     let mut node = next(w, TVGN_CHILD, root);
     let mut rows = Vec::new();
-    let mut params = HashSet::new();
     while node != 0 {
         if rows.len() >= 512 {
             return None;
@@ -124,18 +166,14 @@ fn read_rows(w: HWND, records: &[(String, String)]) -> Option<(isize, Vec<Row>)>
             cchTextMax: buf.len() as i32,
             ..Default::default()
         };
-        if get(w, TVM_GETITEMW, 0, &mut info as *mut _ as isize) == 0
-            || !params.insert(info.lParam.0)
-        {
+        if get(w, TVM_GETITEMW, 0, &mut info as *mut _ as isize) == 0 {
             return None;
         }
         let label =
             String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
                 .to_lowercase();
-        let key = records
-            .iter()
-            .find(|(x, _)| *x == label)
-            .map(|(_, id)| id.clone());
+        let path = tree.and_then(|tree| node_path(w, node, tree));
+        let key = match_key(records, &label, path.as_deref());
         rows.push(Row {
             node,
             param: info.lParam.0,
@@ -202,6 +240,11 @@ fn sorted(w: HWND, root: isize, rows: &[Row]) -> bool {
         .enumerate()
         .map(|(i, row)| (row.param, i))
         .collect();
+    // Some tree providers reuse item data. Painting by node is still safe,
+    // but a sort callback can only distinguish unique lParam values.
+    if ranks.len() != rows.len() {
+        return false;
+    }
     let cmp = TVSORTCB {
         hParent: HTREEITEM(root),
         lpfnCompare: Some(compare),
@@ -210,11 +253,12 @@ fn sorted(w: HWND, root: isize, rows: &[Row]) -> bool {
     get(w, TVM_SORTCHILDRENCB, 0, &cmp as *const _ as isize) != 0
 }
 impl Pins {
-    pub(super) fn attach(&self, w: HWND, path: PathBuf) {
+    pub(super) fn attach(&self, w: HWND, path: PathBuf, tree: &INameSpaceTreeControl) {
         if w.is_invalid() {
             return;
         }
         *self.profile.borrow_mut() = Some(path);
+        *self.tree.borrow_mut() = Some(tree.clone());
         self.refresh(w);
     }
     pub(super) fn refresh(&self, w: HWND) {
@@ -223,6 +267,16 @@ impl Pins {
         }
         self.cancel(w);
         self.rows.borrow_mut().clear();
+        self.retries.set(0);
+        self.start_read(w);
+    }
+    fn start_read(&self, w: HWND) {
+        // A namespace notification burst must not create one worker per event.
+        if self.loading.borrow().is_some() {
+            self.refresh_pending.set(true);
+            self.schedule(w);
+            return;
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         if std::thread::Builder::new()
             .name("zsdesk-quick-pins".into())
@@ -261,18 +315,37 @@ impl Pins {
                 self.loading.borrow_mut().take();
                 *self.records.borrow_mut() = records;
             }
-            Some(Err(mpsc::TryRecvError::Empty)) => return retry(),
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                // A redirected folder may take longer than the initial 4 s.
+                // Keep the single in-flight read and back off while it is busy.
+                if left < 28 {
+                    return retry();
+                }
+                unsafe {
+                    SetTimer(Some(w), TIMER, 1500, None);
+                }
+                return;
+            }
             Some(Err(_)) => {
                 self.loading.borrow_mut().take();
                 return;
             }
             None => {}
         }
-        let records = self.records.borrow().clone();
-        if records.is_empty() {
+        if self.refresh_pending.replace(false) {
+            self.start_read(w);
             return;
         }
-        let Some((root, mut rows)) = read_rows(w, &records) else {
+        let records = self.records.borrow().clone();
+        if records.is_empty() {
+            if self.retries.get() < 2 && next(w, TVGN_CHILD, next(w, TVGN_ROOT, 0)) != 0 {
+                self.retries.set(self.retries.get() + 1);
+                self.start_read(w);
+            }
+            return;
+        }
+        let tree = self.tree.borrow().clone();
+        let Some((root, mut rows)) = read_rows(w, &records, tree.as_ref()) else {
             return retry();
         };
         let Some(path) = self.profile.borrow().clone() else {
@@ -286,15 +359,15 @@ impl Pins {
             .unwrap_or_default();
         let before = rows.iter().map(|x| x.node).collect::<Vec<_>>();
         order(&mut rows, &saved);
-        if before.iter().copied().ne(rows.iter().map(|x| x.node)) {
-            sorted(w, root, &rows);
+        if before.iter().copied().ne(rows.iter().map(|x| x.node)) && !sorted(w, root, &rows) {
+            rows.sort_by_key(|row| before.iter().position(|&id| row.node == id));
         }
         let pins: Vec<_> = rows.into_iter().filter(|r| r.key.is_some()).collect();
-        if pins.len() < records.len() && left < 5 {
+        if pins.len() < records.len() && left < 12 {
             retry();
         }
-        if *self.rows.borrow()!=pins {
-            *self.rows.borrow_mut()=pins;
+        if *self.rows.borrow() != pins {
+            *self.rows.borrow_mut() = pins;
             let _ = unsafe { InvalidateRect(Some(w), None, false) };
         }
     }
@@ -303,7 +376,8 @@ impl Pins {
             return;
         };
         let records = self.records.borrow().clone();
-        let Some((root, mut rows)) = read_rows(w, &records) else {
+        let tree = self.tree.borrow().clone();
+        let Some((root, mut rows)) = read_rows(w, &records, tree.as_ref()) else {
             return;
         };
         let actual: Vec<_> = rows.iter().filter(|r| r.key.is_some()).cloned().collect();
@@ -369,62 +443,59 @@ impl Pins {
             return;
         }
         let dpi = unsafe { GetDpiForWindow(w) };
-        let s = |x| scale(x, dpi);
+        let s = |x: i32| x.signum() * scale(x.abs(), dpi);
         unsafe {
             let prev = SaveDC(dc);
-            let pen = CreatePen(
-                PS_SOLID,
-                s(2),
-                if GetSysColor(COLOR_WINDOW) & 0xff < 128 {
-                    COLORREF(0xd4b18b)
-                } else {
-                    COLORREF(0xb77d40)
-                },
-            );
-            if !pen.is_invalid() {
-                SelectObject(dc, pen.into());
-                for row in rows {
-                    let Some(r) = rect(w, row.node) else {
-                        continue;
-                    };
-                    if r.bottom < 0 || r.top >= client.bottom {
-                        continue;
-                    }
-                    let x = client.right - s(15);
-                    let y = (r.top + r.bottom) / 2;
-                    let pts = [
-                        POINT {
-                            x: x - s(3),
-                            y: y - s(5),
-                        },
-                        POINT {
-                            x: x + s(3),
-                            y: y - s(5),
-                        },
-                        POINT { x: x + s(2), y },
-                        POINT {
-                            x: x + s(4),
-                            y: y + s(2),
-                        },
-                        POINT {
-                            x: x - s(4),
-                            y: y + s(2),
-                        },
-                        POINT { x: x - s(2), y },
-                        POINT {
-                            x: x - s(3),
-                            y: y - s(5),
-                        },
-                    ];
-                    let _ = Polyline(dc, &pts);
-                    let _ = MoveToEx(dc, x, y + s(2), None);
-                    let _ = LineTo(dc, x, y + s(7));
-                }
-                let _ = RestoreDC(dc, prev);
-                let _ = DeleteObject(pen.into());
-            } else {
-                let _ = RestoreDC(dc, prev);
+            if prev == 0 {
+                return;
             }
+            let mut background = get(w, TVM_GETBKCOLOR, 0, 0) as u32;
+            if background == u32::MAX {
+                background = GetSysColor(COLOR_WINDOW);
+            }
+            let dark = ((background & 255) * 3
+                + ((background >> 8) & 255) * 6
+                + ((background >> 16) & 255))
+                < 1280;
+            let ink = if dark {
+                COLORREF(0xbfbfbf)
+            } else {
+                COLORREF(0x858585)
+            };
+            SelectObject(dc, GetStockObject(DC_PEN));
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SetDCPenColor(dc, ink);
+            SetDCBrushColor(dc, ink);
+            for row in rows {
+                let Some(r) = rect(w, row.node) else {
+                    continue;
+                };
+                if r.bottom <= 0 || r.top >= client.bottom {
+                    continue;
+                }
+                let x = client.right - s(14);
+                let y = (r.top + r.bottom) / 2;
+                // A solid diagonal pushpin, using the tree's own light/dark
+                // background even when the app differs from the system theme.
+                let pts = [
+                    (0, -5),
+                    (5, 0),
+                    (4, 0),
+                    (1, 3),
+                    (1, 5),
+                    (-5, -1),
+                    (-3, -1),
+                    (0, -4),
+                ]
+                .map(|(dx, dy)| POINT {
+                    x: x + s(dx),
+                    y: y + s(dy),
+                });
+                let _ = Polygon(dc, &pts);
+                let _ = MoveToEx(dc, x - s(1), y + s(1), None);
+                let _ = LineTo(dc, x - s(6), y + s(6));
+            }
+            let _ = RestoreDC(dc, prev);
         }
     }
     pub(super) fn message(&self, w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -436,7 +507,7 @@ impl Pins {
                 self.tick(w);
                 return Some(LRESULT(0));
             }
-            TVM_INSERTITEMW | TVM_DELETEITEM => self.schedule(w),
+            TVM_INSERTITEMW | TVM_INSERTITEMA | TVM_DELETEITEM | TVM_EXPAND => self.schedule(w),
             WM_NCDESTROY => {
                 self.cancel(w);
                 let _ = unsafe { KillTimer(Some(w), TIMER) };
@@ -516,6 +587,23 @@ impl Pins {
 mod tests {
     use super::*;
     #[test]
+    fn real_paths_disambiguate_translated_and_duplicate_names() {
+        let pins = vec![
+            ("software".into(), r"c:\software".into()),
+            ("software".into(), r"d:\software".into()),
+        ];
+        assert_eq!(match_key(&pins, "software", None), None);
+        assert_eq!(
+            match_key(&pins, "软件", Some(r"d:\software")),
+            Some(r"d:\software".into())
+        );
+        assert_eq!(match_key(&pins, "software", Some(r"e:\software")), None);
+        assert_eq!(
+            match_key(&pins[..1], "software", None),
+            Some(r"c:\software".into())
+        );
+    }
+    #[test]
     fn pinned_rows_keep_frequent_entries_in_place() {
         let mut rows = vec![
             Row {
@@ -553,6 +641,7 @@ mod tests {
 #[test]
 #[ignore = "Read-only Shell pins, isolated local ordering on hidden namespace control; no changes to Quick access"]
 fn native_visible_pin_roles_and_local_order() -> anyhow::Result<()> {
+    use anyhow::Context;
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
     unsafe {
         OleInitialize(None)?;
@@ -631,9 +720,36 @@ fn native_visible_pin_roles_and_local_order() -> anyhow::Result<()> {
         "native pinned row count mismatch"
     );
     let before = rows[0].node;
+    // Verify the actual post-paint marker, not just its backing metadata.
+    let surface = crate::gfx::Surface::new(370, 930).context("pin canvas")?;
+    let mut client = RECT::default();
+    unsafe {
+        GetClientRect(view, &mut client)?;
+        get(
+            view,
+            WM_PRINTCLIENT,
+            surface.dc.0 as usize,
+            (PRF_CLIENT | PRF_ERASEBKGND) as isize,
+        );
+        let _ = GdiFlush();
+    }
+    let dpi = unsafe { GetDpiForWindow(view) };
+    let x = client.right - scale(14, dpi);
+    for row in &rows {
+        let r = rect(view, row.node).context("missing pin row")?;
+        if r.top < 0 || r.bottom > client.bottom {
+            continue;
+        }
+        let y = (r.top + r.bottom) / 2;
+        let ink = unsafe { GetPixel(surface.dc, x, y) }.0;
+        anyhow::ensure!(
+            matches!(ink, 0x858585 | 0xbfbfbf),
+            "pin did not paint at right edge: {ink:#x}"
+        );
+    }
     let moving = rows[1].node;
     pins.move_to(view, moving, before, false);
-    let (_, after) = read_rows(view, &pins.records.borrow()).unwrap();
+    let (_, after) = read_rows(view, &pins.records.borrow(), Some(&host.tree)).unwrap();
     anyhow::ensure!(
         after.iter().find(|r| r.key.is_some()).map(|r| r.node) == Some(moving),
         "sort was not applied"

@@ -10,6 +10,7 @@ description = "ZSDesk application entry: MVU state, commands and window host."
 [dependencies]
 zsdesk-core = { path = "../zsdesk-core" }
 zsdesk-platform = { path = "../zsdesk-platform" }
+zsdesk-search = { path = "../zsdesk-search" }
 zsdesk-ui = { path = "../zsdesk-ui" }
 zsdesk-windows = { path = "../zsdesk-windows" }
 anyhow.workspace = true
@@ -86,14 +87,9 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
-[build-dependencies]
-# Generates the compact initials table used by filename search.
-pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
-
 [dev-dependencies]
 # Tests link zsdesk-windows as a dependency, without cfg(test) in that crate.
 zsdesk-windows = { path = "../zsdesk-windows", features = ["native-test-fixtures"] }
-pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

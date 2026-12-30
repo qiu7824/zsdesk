@@ -18,6 +18,7 @@ ShowInstDetails nevershow
 Var SetupLog
 Var LogArg
 Var OldDir
+Var ResumeFences
 Var DesktopIcon
 Var MainLogin
 Var FenceLogin
@@ -286,8 +287,10 @@ Section
   File /r "${PAYLOAD}\*"
   File "/oname=ZSDesk.msi" "${MSI}"
   IfFileExists "$INSTDIR\ZSDesk.exe" 0 install
-    ExecWait '"$OUTDIR\ZSDesk.exe" --shutdown-for-update "$INSTDIR\ZSDesk.exe"' $0
-    ${If} $0 != 0
+    ExecWait '"$OUTDIR\ZSDesk.exe" --shutdown-for-update "$INSTDIR\ZSDesk.exe" --report-desktop' $0
+    ${If} $0 == 10
+      StrCpy $ResumeFences 1
+    ${ElseIf} $0 != 0
       MessageBox MB_ICONSTOP|MB_OK "$(Busy)" /SD IDOK
       SetErrorLevel 1618
       Abort
@@ -314,6 +317,11 @@ Section
     ${If} $0 != 0
       MessageBox MB_ICONEXCLAMATION|MB_OK "$(StartupFailed)" /SD IDOK
     ${EndIf}
+  ${EndIf}
+  ${If} $ResumeFences == 1
+  ${AndIf} $FencesChoice == 1
+  ${AndIfNot} ${RebootFlag}
+    Exec '"$INSTDIR\ZSDesk.exe" --desktop --resume'
   ${EndIf}
   Goto done
   occupied:

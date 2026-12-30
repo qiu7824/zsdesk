@@ -52,6 +52,7 @@ mod mouse_navigation;
 mod dual_pane;
 mod column_browser;
 mod pane_input;
+mod selection_scroll;
 mod mouse_gestures;
 mod wheel_input;
 mod side_tabs;
@@ -144,6 +145,7 @@ const WM_FAST_SEARCH:u32=WM_APP+43;
 const WM_DIAGNOSTIC:u32=WM_APP+44;
 pub(super) const WM_INPUT_PREFERENCES_CHANGED:u32=WM_APP+182;
 const WM_STRIP_SYSTEM_MENU:u32=WM_APP+183;
+const WM_SHOW_ABOUT:u32=WM_APP+184;
 type Slot = RefCell<Option<WindowState>>;
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum BrowserRole{Fresh,Ordinary,Results,RecycleBin}
@@ -233,10 +235,10 @@ pub(crate) fn shortcut_help_text()->&'static str{
     anyhow::ensure!(count>0,"built-in preview contained no text");preview.close();anyhow::ensure!(!preview.is_open(),"preview remained open");Ok(())
 }
 
-pub fn run(session: ExplorerSession, config_path: PathBuf, selection: Option<std::ffi::OsString>, modern: bool, secondary_window: bool,focus_search:Option<bool>) -> Result<()> {
+pub fn run(session: ExplorerSession, config_path: PathBuf, selection: Option<std::ffi::OsString>, modern: bool, secondary_window: bool,focus_search:Option<bool>,win_e:bool) -> Result<()> {
     crate::runtime::trace("window-ole-init");
     unsafe { OleInitialize(None).context("OleInitialize failed")?; }
-    let result = unsafe { run_inner(session, config_path, selection, modern, secondary_window,focus_search) };
+    let result = unsafe { run_window(session,config_path,selection,modern,secondary_window,focus_search,None,win_e) };
     if result.is_ok() { crate::runtime::file_window_closed(); }
     crate::runtime::trace("window-loop-return");
     let clipboard=zsdesk_windows::shell::file_transfer::persist_thread_clipboard();
@@ -245,10 +247,7 @@ pub fn run(session: ExplorerSession, config_path: PathBuf, selection: Option<std
     result.and(clipboard.map(|_|()).map_err(Into::into))
 }
 
-unsafe fn run_inner(session: ExplorerSession, config_path: PathBuf, selection: Option<std::ffi::OsString>, modern: bool, secondary_window: bool,focus_search:Option<bool>) -> Result<()> {
-    unsafe{run_window(session,config_path,selection,modern,secondary_window,focus_search,None)}
-}
-unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: Option<std::ffi::OsString>, modern: bool, secondary_window: bool,focus_search:Option<bool>,picker:Option<picker::State>) -> Result<()> {
+unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: Option<std::ffi::OsString>, modern: bool, secondary_window: bool,focus_search:Option<bool>,picker:Option<picker::State>,win_e:bool) -> Result<()> {
     unsafe { InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES }) }.ok()?;
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
     let class = wide("ZSDesk.Native.Explorer");
@@ -271,6 +270,7 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
         (pid==expected && pid!=0).then_some(window)
     });
     state.picker=picker;
+    state.tree_after_show=win_e && state.session.ui.show_tree;
     state.secondary_window = secondary_window;
     let slot = Box::new(RefCell::new(Some(state)));
     let (x, y, w, h) = initial_rect(placement);
@@ -287,18 +287,16 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
     }
     flush_deferred(hwnd,true);
     // Before the first show, so the taskbar button is created in the pin's group.
-    if file_window && !cfg!(test){
-        static REPAIR:std::sync::Once=std::sync::Once::new();
-        REPAIR.call_once(||{if let Ok(exe)=std::env::current_exe(){
-            let _=zsdesk_windows::taskbar::repair_taskbar_shortcuts(&exe,crate::edition::application_id());
-        }});
-    }
     if let Some((command,icon))=&relaunch{
-        let _=zsdesk_windows::taskbar::set_identity(hwnd,&zsdesk_windows::taskbar::Identity{app_id:crate::edition::application_id(),
-            relaunch_command:command,display_name:"ZSDesk",icon});
+        let identity=zsdesk_windows::taskbar::Identity{app_id:crate::edition::application_id(),
+            relaunch_command:command,display_name:"ZSDesk",icon};
+        if let Err(e)=zsdesk_windows::taskbar::set_identity(hwnd,&identity){
+            diagnostics::record("taskbar","window-id-failed",Some(e.code().0));
+        }
     }
     let accelerators = unsafe { CreateAcceleratorTableW(&accelerator_table())? };
     let _ = unsafe { ShowWindow(hwnd, if placement.is_some_and(|p| p.maximized) { SW_SHOWMAXIMIZED } else { SW_SHOW }) };
+    if win_e {let _=unsafe{windows::Win32::Graphics::Gdi::UpdateWindow(hwnd)};}
     if let Some(picker)=slot.borrow().as_ref().and_then(|state|state.picker.as_ref()){
         let _=picker.options.events.send(picker::Event::Ready{token:picker.options.token,window:hwnd.0 as isize});
     }
@@ -313,6 +311,7 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
     let mut gestures=mouse_gestures::MouseGestures::default();
     let mut row_click = context_menu::click::RowClick::default();
     let mut blank_clicks=pane_input::BlankClicks::default();
+    let mut selection_scroll=selection_scroll::Click::default();
     let mut rename_pause:Option<preview_process::RenamePause>=None;
     let mut last_space_preview=slot.borrow().as_ref().is_none_or(|state|state.session.ui.space_preview);
     loop {
@@ -365,6 +364,7 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
         if msg.message==WM_KEYDOWN && slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|w|w.columns.owns(msg.hwnd)))
             && (matches!(msg.wParam.0 as u16,0x2e|0x71) || (unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0 && matches!(msg.wParam.0 as u16,0x41|0x43|0x56|0x58))) {continue;}
         dual_pane::activate_for_message(&slot,&msg);
+        selection_scroll.before(&slot,&msg);
         if matches!(msg.message,WM_LBUTTONDOWN|WM_LBUTTONDBLCLK){
             if let Ok(mut guard)=slot.try_borrow_mut(){if let Some(state)=guard.as_mut(){state.name_column_press(&msg);}}
         }
@@ -496,6 +496,7 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
         }
         unsafe { let _ = TranslateMessage(&msg); }
         blank_clicks.dispatch(&slot,&msg);
+        selection_scroll.after(&slot,&msg);
         if msg.message==WM_LBUTTONUP{
             if let Ok(mut guard)=slot.try_borrow_mut(){if let Some(state)=guard.as_mut(){
                 state.finish_name_width();
@@ -601,6 +602,7 @@ struct WindowState {
     routing_pane_message: bool,
     pane_splitter_drag: Option<(i32,u16)>,
     tree: Option<NamespaceTreeHost>,
+    tree_after_show: bool,
     name_drag:Option<name_width::Drag>,
     quick_refresh:crate::quick_access::Refresh,
     address_edit: HWND,
@@ -700,7 +702,7 @@ impl WindowState {
         Self {
             picker:None,
             search_panel:search_panel::SearchPanel::default(),
-            hwnd: HWND::default(), dpi: 96, search_saved_preferences:session.ui.search_preferences(),bookmarks_saved:session.bookmarks.clone(),session_ending:false,session, config_path, modern, browser: None, tree: None,name_drag:None,quick_refresh:Default::default(),
+            hwnd: HWND::default(), dpi: 96, search_saved_preferences:session.ui.search_preferences(),bookmarks_saved:session.bookmarks.clone(),session_ending:false,session, config_path, modern, browser: None, tree: None,tree_after_show:false,name_drag:None,quick_refresh:Default::default(),
             browser_source:0,destroyed:false,folder_sizes:Default::default(),view_hwnd:HWND::default(),navigation_epoch:0,
             other_pane:Default::default(),columns:Default::default(),active_pane_right:false,background_pane:false,routing_pane_message:false,pane_splitter_drag:None,
             address_edit: HWND::default(), search_edit: HWND::default(), rename_hwnd: HWND::default(), rename_id: None,
@@ -735,7 +737,7 @@ impl WindowState {
         self.hwnd = hwnd;
         self.dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         listary::initialize(hwnd)?;
-        context_menu::install();
+        context_menu::install(hwnd);
         zsdesk_windows::shell::set_folder_open_capture(Some(pane_input::capture_folder_open));
         let key = crate::instance::property(&self.config_path);
         if self.picker.is_none(){ self.open_inbox.register(hwnd,&self.config_path)?; }
@@ -768,7 +770,7 @@ impl WindowState {
         let mut first = NavigationRequest::new(self.session.active_tab().clone());
         first.selection = self.launch_selection.take().into_iter().collect();
         unsafe { self.request_navigation(first); }
-        if self.session.ui.show_tree && self.picker.is_none() {
+        if self.session.ui.show_tree && self.picker.is_none() && !self.tree_after_show {
             self.tree=unsafe{NamespaceTreeHost::create_with_options(hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())}.ok();
             if let Some(tree)=&self.tree{navigation_menu::attach(self.hwnd,tree,&self.config_path);}
             self.relayout();
@@ -875,7 +877,9 @@ impl WindowState {
             caption_button: self.caption_buttons().map(|r|r[0]), command_bar: &self.session.ui.command_bar,
             tab_count: self.session.tabs.len(), active_tab: self.session.active_tab,
             show_tab_list:self.session.ui.tab_count_button_visible(),
-            show_tree: self.session.ui.show_tree && self.tree.is_some() && (!self.session.ui.show_preview || width>=self.s(if self.session.ui.tab_placement==zsdesk_core::model::explorer::TabPlacement::Top{900}else{1110})), tree_width: self.s(self.session.ui.tree_width),
+            // Reserve the final sidebar width for the first Win+E frame.
+            // Populating Quick access must not shift the file list afterwards.
+            show_tree: self.session.ui.show_tree && (self.tree.is_some()||self.tree_after_show) && (!self.session.ui.show_preview || width>=self.s(if self.session.ui.tab_placement==zsdesk_core::model::explorer::TabPlacement::Top{900}else{1110})), tree_width: self.s(self.session.ui.tree_width),
             show_bookmarks: self.session.ui.show_bookmarks,bookmarks_on_right:self.session.ui.bookmarks_on_right,bookmark_dropdown:false,bookmarks_width:self.s(self.session.ui.bookmarks_width),
             status_bar: true, bookmark_widths: &self.bookmark_widths, custom_command_widths: &self.custom_command_widths,
         };
@@ -1603,6 +1607,38 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
+    if matches!(msg,WM_SHOW_ABOUT | crate::update_check::NOTICE) {
+        // Creating/activating an owned panel can synchronously re-enter the
+        // Explorer window. Finish the menu and release its model borrow first.
+        let (profile,ui)={
+            let Ok(slot)=unsafe{&*pointer}.try_borrow() else{
+                defer_message(hwnd,msg,wp,lp);
+                return LRESULT(0);
+            };
+            let Some(state)=slot.as_ref().filter(|s|s.hwnd==hwnd && !s.destroyed && !s.session_ending)
+                else{return LRESULT(0);};
+            (state.config_path.clone(),state.session.ui.clone())
+        };
+        let release=if msg==crate::update_check::NOTICE {
+            let Some(release)=crate::update_check::take_notice(&profile) else{return LRESULT(0);};
+            Some(release)
+        }else{None};
+        diagnostics::record("about","open",None);
+        match crate::utility_panel::about(hwnd,&profile,&ui,release) {
+            Ok(_)=>diagnostics::record("about","shown",None),
+            Err(error)=>{
+                diagnostics::record("about","open-failed",None);
+                if unsafe{GetWindowLongPtrW(hwnd,GWLP_USERDATA)}==pointer as isize {
+                    if let Ok(mut slot)=unsafe{&*pointer}.try_borrow_mut(){
+                        if let Some(state)=slot.as_mut(){
+                            state.show_message(zsdesk_core::tr_format!("无法打开关于窗口：{error:#}",error=error));
+                        }
+                    }
+                }
+            }
+        }
+        return LRESULT(0);
+    }
     // DefWindowProc must run outside the state borrow for system commands.
     // It enters modal move/size loops and dispatches WM_DESTROY synchronously.
     if msg==WM_SYSCOMMAND&&window_actions::fullscreen(hwnd)&&matches!((wp.0 as u32)&0xfff0,SC_RESTORE|SC_MAXIMIZE){
@@ -2079,9 +2115,6 @@ impl WindowState {
                     self.session.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;self.invalidate();
                 }
             },
-            crate::update_check::NOTICE=>if let Some(release)=crate::update_check::take_notice(&self.config_path){
-                if let Err(error)=crate::utility_panel::offer_update(self.hwnd,&self.config_path,release){self.show_message(zsdesk_core::tr_format!("无法显示更新信息：{error:#}", error=error));}
-            },
             crate::routing_control::WM_RESULT => if lp.0!=0{self.show_message(unsafe{*Box::from_raw(lp.0 as *mut String)});},
             message if message>=0xC000&&message==zsdesk_windows::shell::file_transfer::result_message()=>{
                 let code=wp.0 as u32;
@@ -2091,7 +2124,11 @@ impl WindowState {
                 else if code!=0{self.show_message(zsdesk_core::tr_format!("文件操作未完成：{}", zsdesk_windows::shell::file_transfer::error_message(&windows::core::Error::from_hresult(windows::core::HRESULT(code as i32)))));}
             },
             message if message >= 0xC000 && message == zsdesk_windows::shell::menu::failure_message() => {
-                self.show_message(zsdesk_core::tr_format!("系统右键操作未完成（0x{:08X}），请查看诊断日志。", wp.0 as u32));
+                if wp.0 as i32==zsdesk_windows::shell::menu::SELECTION_PENDING.0{
+                    self.show_message(zsdesk_core::i18n::text("未能确认右键目标，请重新右键单击。").into());
+                }else{
+                    self.show_message(zsdesk_core::tr_format!("系统右键操作未完成（0x{:08X}），请查看诊断日志。", wp.0 as u32));
+                }
             }
             WM_DESTROY => { crate::runtime::trace("window-destroy");zsdesk_windows::taskbar::clear_identity(self.hwnd);unsafe { self.destroy(); PostQuitMessage(0); }crate::runtime::trace("window-quit-posted"); }
             _ => return None,

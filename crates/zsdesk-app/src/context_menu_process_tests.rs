@@ -364,7 +364,7 @@ pub(super) fn private_drawn_window() -> Option<HWND> {
 
 // Exercise hit testing inside the private test desktop using the actual
 // command ID. No physical input or menu position assumptions.
-pub(super) fn click_drawn_copy(command: u32) -> Option<()> {
+pub(super) fn click_drawn_command(command: u32) -> Option<()> {
     use zsdesk_windows::shell::menu;
     let root = private_drawn_window()?;
     let snapshot = menu::drawn_menu_snapshot();

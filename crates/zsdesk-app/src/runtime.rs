@@ -118,7 +118,7 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
         if message==WM_QUERYENDSESSION{return LRESULT(1);}
         let recreated=message==unsafe{RegisterWindowMessageW(w!("TaskbarCreated"))};
         if message==REFRESH_TRAY||recreated{
-            let enabled=!crate::edition::desktop_only()&&!state.quit.get()&&crate::storage::load(&state.profile).is_ok_and(|session|session.ui.explorer_tray);
+            let enabled=!crate::edition::desktop_only()&&!state.quit.get()&&crate::storage::load_ui(&state.profile).is_ok_and(|ui|ui.explorer_tray);
             let mut tray=state.tray.borrow_mut();if recreated{tray.recreated();}tray.update(hwnd,enabled);return LRESULT(0);
         }
         if message==crate::explorer_tray::MESSAGE{
@@ -278,6 +278,9 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
         if Instant::now()>=deadline{bail!("ZSDesk 正在完成窗口切换，请稍后重试");}
         thread::sleep(Duration::from_millis(25));
     };
+    // Only the primary host owns these reports. A short-lived forwarding
+    // process or Shell helper must not replace the host's crash information.
+    crate::window::diagnostics::install_host_reports();
     // A secondary launcher (including Listary) forwards before reading a
     // potentially large session. The actual profile owner initializes it once.
     crate::storage::portable::apply_pending(&profile);
@@ -309,6 +312,7 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
     let mut queued:VecDeque<WindowJob>=VecDeque::new();let mut last_error=None;let mut serial=0u64;let mut shutting_down=false;let mut previous_status=RuntimeStatus::default();let mut accepted_request=None;let mut quit_started=false;
     let mut explicit_resident=false;
     let mut exit_after_close=false;
+    let mut exit_desktop_pending=false;
     loop{
         if ingress.quit.get()&&!quit_started{
             quit_started=true;EXIT_REQUESTED.store(true,std::sync::atomic::Ordering::Release);ingress.accepting.set(false);
@@ -322,10 +326,14 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
             // profile permanently rejecting new file windows. Retiring workers
             // remain retired; the new request gets a live/fresh worker.
             shutting_down=false;
-            if request.args.iter().any(|a|a=="--background"){explicit_resident=true;exit_after_close=false;}
+            if request.args.iter().any(|a|a=="--background"){explicit_resident=true;exit_after_close=false;exit_desktop_pending=false;}
             let kind=if request.args.iter().any(|a|a=="--desktop"){"desktop"}else if request.args.iter().any(|a|a=="--background"||a=="--window-background"||a=="--quick-search"||a=="--quick-search-settings"){"background"}else{"window"};
             let destination=hwnd.0 as isize;let finished=finished_tx.clone();serial+=1;let id=serial;
             if kind=="window"{
+                // No second STA, shortcut scan or session load for a hot
+                // Win+E. Cold starts and independent windows keep their path.
+                if queued.is_empty() && crate::app::direct_activation(&request.args)
+                    && crate::instance::post_local_activation(&profile) {continue;}
                 // Dispatch consecutive /select requests from one owner in
                 // order. No file probing or synchronous Shell calls here.
                 if queued.is_empty() && crate::app::direct_selection(&request.args)
@@ -361,7 +369,9 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
             Notice::WindowReturned(id,job,error,closed)=>{
                 if error.is_some(){last_error=error;}
                 if closed {
-                    exit_after_close=crate::storage::load(&profile).is_ok_and(|session| session.ui.exit_on_last_window);
+                    let ui=crate::storage::load_ui(&profile).ok();
+                    exit_after_close=ui.as_ref().is_some_and(|ui|ui.exit_on_last_window);
+                    exit_desktop_pending=exit_after_close && ui.is_some_and(|ui|ui.exit_desktop_on_last_window);
                 }
                 if let Some(worker)=pool.iter_mut().find(|worker|worker.id==id&&worker.job==Some(job)){worker.job=None;worker.idle_since=Some(Instant::now());}
             }
@@ -408,9 +418,17 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
                 }
             }else{break;}
         }
+        let file_work=!queued.is_empty() || pool.iter().any(|w|w.job.is_some()&&!w.ending);
+        let desktop=workers.iter().any(|w|w.kind=="desktop"&&!w.ending);
+        if !desktop {exit_desktop_pending=false;}
+        if exit_desktop_pending && !file_work && !quit_started && crate::desktop::request_local_quit(&profile){
+            exit_desktop_pending=false;
+        }
+        // A newly started desktop worker may still be registering its HWND.
+        unsafe{if exit_desktop_pending&&!file_work&&!quit_started{SetTimer(Some(hwnd),3,250,None);}else{let _=KillTimer(Some(hwnd),3);}}
         let background=background_state(
-            !queued.is_empty() || pool.iter().any(|w|w.job.is_some()&&!w.ending),
-            workers.iter().any(|w|w.kind=="desktop"&&!w.ending),
+            file_work,
+            desktop,
             explicit_resident || ingress.tray.borrow().enabled(), exit_after_close,
         );
         WINDOW_BACKGROUND.store(background as u8,std::sync::atomic::Ordering::Release);

@@ -263,7 +263,8 @@ try {
         $readme=@("ZSDesk $version $($definition.Name) — Windows x64",'',
             '运行 ZSDesk.exe 打开文件管理器；--classic-menu 使用原版菜单。',
             '左侧“网络”还在加载时，可直接点击本地盘符或文件夹切换。隐藏“网络”入口后仍可在地址栏输入 \\NAS\共享名。Windows 返回错误码时会在状态栏显示。',
-            '系统集成中的默认文件夹接管与多标签文件选择分别设置。启用多标签文件选择后，Excel 可通过“文件 → 打开 → 浏览”或 Ctrl+F12 选择工作簿。只读、修复等操作请点“返回 Excel 打开窗口”。',
+            '文件选择和另存为接管默认关闭，可在“≡ → 系统集成”中分别开启。升级保留已保存的设置。默认文件夹关联单独设置。',
+            '启用多标签文件选择后，Excel 可通过“文件 → 打开 → 浏览”或 Ctrl+F12 选择工作簿。只读、修复等操作请点“返回 Excel 打开窗口”。',
             'Alt+Shift+P 打开详细信息，Alt+P 打开文件预览。两栏可拖动左侧分隔条调宽，宽度分别保存。需要原生属性编辑时，在“查看”中选择“使用系统详细信息窗格”。',
             '右键单击顶部或两侧标签栏的空白处，默认打开 Windows 窗口菜单。要改为关页，请勾选“≡ → 标签页 → 右键标签栏空白处关闭当前标签”。',
             '点击搜索结果的名称、修改日期或大小列可切换升降序。重新排序会从全部匹配项的第一页开始显示。',
@@ -278,6 +279,7 @@ try {
             '≡ → 标签页，可开启 Ctrl + 左键单击文件夹新建标签页。缩略图大小和 Ctrl 单击默认关闭。',
             '书签栏默认下拉。点分类或收藏文件夹的图标，再滑过相邻书签即可切换。点文件夹名称可直接打开。',
             '≡ → 布局 → 导航窗格选项，开启图钉后拖动固定项的图钉或按 Ctrl+↑ / ↓ 调整顺序。',
+            '≡ → 布局 → 关闭最后一个文件窗口时退出后台。完全退出后，系统文件夹关联仍可按需唤起程序，捕获新系统窗口和对话框需要后台监听。',
             '关于 ZSDesk 可查看反馈 QQ 群 1081902270。',
             'Ctrl+F 在主窗口搜索文件；Alt+P 切换预览窗格；空格打开快速预览。',
             'Ctrl+Shift+A 反向选择；地址栏支持 pwsh、powershell、nu 和 nushell。',
@@ -287,7 +289,7 @@ try {
             '≡ → 系统集成：文件夹默认打开方式。')
         if ($definition.DesktopOnly) {$readme=@("ZSDesk $version 桌面盒子独立版 — Windows x64",'','运行 ZSDesk.exe 启动桌面格子。','支持文件夹映射、格子标签页、拖放整理、预览、主题与独立登录启动。','安装版配置目录：%APPDATA%\ZSDesk-DesktopBox；与文件管理版和主题版分别保存。','外部文件夹使用系统资源管理器打开。','此版本不包含文件管理主窗口、全盘搜索和文件夹接管。')}
         if ($RoutingDir -and -not $definition.DesktopOnly) { $readme += '≡ → 系统集成 → 文件位置转发：选择应用并接入文件定位。' }
-        if ($definition.Desktop -and -not $definition.DesktopOnly) { $readme += @('','桌面格子：ZSDesk.exe --desktop，或从主菜单启动。','支持文件夹映射、腾讯布局导入、悬停展开、分组和屏幕布局。') }
+        if ($definition.Desktop -and -not $definition.DesktopOnly) { $readme += @('','桌面格子：ZSDesk.exe --desktop，或从主菜单启动。','支持文件夹映射、腾讯布局导入、悬停展开、分组和屏幕布局。','在“桌面格子”中可开启“关闭最后一个文件窗口时退出格子和后台”。更新后自动恢复升级前正在运行的格子。') }
         if ($definition.Network) { $readme += @('','支持 SMB/UNC、系统 FTP；SFTP/SSH 地址需要 SSHFS-Win/WinFsp。') }
         if($definition.Themed){$readme+=@('','主题版支持亚克力、Mica 和纯色深浅主题；安装版配置独立存放在 AppData\Roaming\ZSDesk-Theme。')}
         elseif(-not $definition.DesktopOnly){$readme+=@('','安装版配置默认保存在用户 AppData\Roaming\ZSDesk。')}
@@ -305,7 +307,8 @@ try {
             'File manager: menu → Language. Application text switches immediately.',
             'File names and Windows Shell labels retain their original language.',
             'Run ZSDesk.exe. Ctrl+F searches files; Alt+P toggles the preview pane; Space opens quick preview.',
-            'System integration: Open folders, drives and This PC by default works independently of Use tabbed file selection dialogs. In Excel, use File > Open > Browse or Ctrl+F12. Use Back to Excel Open for read-only and repair options.',
+            'Tabbed Open and Save As dialogs are off by default. Enable them separately under System integration. Updates preserve saved settings. Default folder associations are independent.',
+            'With tabbed file selection enabled in Excel, use File > Open > Browse or Ctrl+F12. Use Back to Excel Open for read-only and repair options.',
             'Run ZSDesk.exe --cleanup. Additional app caches and logs are opt-in and require manual selection.',
             'Fast copy is enabled by default for files and folders, including large files and NAS shares. Longer transfers show progress and can be cancelled. Windows handles name conflicts. Fast copy does not add a system undo entry. Turn it off under File operations to use Windows copy.',
             'Recently closed tabs persist across restarts. Under Tabs, choose a limit from 1 to 100 entries. The default is 10.',
@@ -393,6 +396,8 @@ try {
             [IO.File]::WriteAllLines((Join-Path $OutputDir 'SHA256SUMS.txt'),[string[]]$sums,$encoding)
             $feed=[ordered]@{format='zsdesk-update-v1';version=$version;files=$assets}
             [IO.File]::WriteAllText((Join-Path $OutputDir 'zsdesk-update.json'),($feed|ConvertTo-Json -Depth 5),$encoding)
+            $notes=& (Join-Path $PSScriptRoot 'release-notes.ps1') -Directory $OutputDir
+            [IO.File]::WriteAllText((Join-Path $OutputDir "CHANGELOG-$version.md"),$notes+"`n",$encoding)
         }
     }
 } finally { $lock.Dispose() }

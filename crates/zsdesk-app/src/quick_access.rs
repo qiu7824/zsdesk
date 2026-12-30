@@ -13,7 +13,7 @@ use windows::{
             Com::{CoCreateInstance, CLSCTX_ALL},
             Variant::VARIANT,
         },
-        UI::Shell::{Folder2, FolderItem, FolderItem2, IShellDispatch, Shell},
+        UI::Shell::{Folder2, FolderItem, IShellDispatch, Shell},
     },
 };
 use zsdesk_core::i18n::text as tr;
@@ -44,47 +44,11 @@ fn find(api: &IShellDispatch, path: &Path) -> Result<Option<Member>> {
         if !crate::explorer_forwarder::same_path(path, Path::new(&name.to_string())) {
             continue;
         }
-        let prop = unsafe {
-            item.cast::<FolderItem2>()?
-                .ExtendedProperty(&BSTR::from("System.Home.IsPinned"))
-        }
-        .ok();
-        let pinned = prop
-            .and_then(|v| bool::try_from(&v).ok())
-            .or_else(|| {
-                let verbs = unsafe { item.Verbs() }.ok()?;
-                for offset in 0..unsafe { verbs.Count() }.ok()?.clamp(0, 256) {
-                    let Ok(label) =
-                        (unsafe { verbs.Item(&VARIANT::from(offset)).and_then(|v| v.Name()) })
-                    else {
-                        continue;
-                    };
-                    if let Some(b) = label_state(&label.to_string()) {
-                        return Some(b);
-                    }
-                }
-                None
-            })
+        let pinned = zsdesk_windows::shell::quick_access_pin_state(&item)
             .context(tr("无法确认该文件夹的固定状态"))?;
         return Ok(Some(Member { item, pinned }));
     }
     Ok(None)
-}
-fn label_state(text: &str) -> Option<bool> {
-    let text = text
-        .split('\t')
-        .next()?
-        .split('(')
-        .next()?
-        .replace(['&', '“', '”', '"', ' ', '「', '」'], "")
-        .to_lowercase();
-    match text.as_str() {
-        "从快速访问取消固定" | "从快速访问中取消固定" | "unpinfromquickaccess" => {
-            Some(true)
-        }
-        "固定到快速访问" | "pintoquickaccess" => Some(false),
-        _ => None,
-    }
 }
 
 pub(crate) fn target(pidls: &[Vec<u8>]) -> Option<PathBuf> {
@@ -175,7 +139,6 @@ fn fingerprint() -> Result<u64> {
     use std::hash::{Hash, Hasher};
     let api = shell()?;
     let items = unsafe { api.NameSpace(&VARIANT::from(BSTR::from(ROOT)))?.Items() }?;
-    let key = BSTR::from("System.Home.IsPinned");
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     let count = unsafe { items.Count() }?;
     ensure!((0..=8192).contains(&count), "{}", tr("快速访问项目过多"));
@@ -188,13 +151,7 @@ fn fingerprint() -> Result<u64> {
         if let Ok(name) = unsafe { item.Name() } {
             name.to_string().hash(&mut hash);
         }
-        unsafe {
-            item.cast::<FolderItem2>()
-                .and_then(|i| i.ExtendedProperty(&key))
-        }
-        .ok()
-        .and_then(|v| bool::try_from(&v).ok())
-        .hash(&mut hash);
+        zsdesk_windows::shell::quick_access_pin_state(&item).hash(&mut hash);
     }
     Ok(hash.finish())
 }
@@ -295,20 +252,6 @@ mod tests {
         assert!(gate.accept(None));
         assert!(!gate.accept(None));
         assert!(!gate.accept(Some(26)));
-    }
-    #[test]
-    fn pin_labels_never_choose_delete_or_unrelated_targets() {
-        assert_eq!(label_state("从“快速访问”取消固定(&Q)"), Some(true));
-        assert_eq!(label_state("Pin to Quick access"), Some(false));
-        for label in [
-            "从快速访问中删除",
-            "删除",
-            "固定到开始",
-            "Pin to taskbar",
-            "remove from recent",
-        ] {
-            assert_eq!(label_state(label), None);
-        }
     }
     #[test]
     #[ignore = "Explicitly authorized round trip on a new, empty test directory only."]

@@ -6,6 +6,7 @@ use crate::context_menu_process::isolation_tests::{Environment,sparse};
 
 #[link(name="user32")]unsafe extern "system"{
     fn CreateDesktopW(name:*const u16,device:*const u16,mode:*const c_void,flags:u32,access:u32,attributes:*const c_void)->*mut c_void;
+    fn OpenDesktopW(name:*const u16,flags:u32,inherit:i32,access:u32)->*mut c_void;
     fn SetThreadDesktop(desktop:*mut c_void)->i32;
     fn CloseDesktop(desktop:*mut c_void)->i32;
 }
@@ -1075,9 +1076,16 @@ fn exercise(root:&Path,desktop_name:&str)->Result<serde_json::Value>{
             if probe=="menu-dismiss"{ensure!(current["timing"]["menu_open_observation"].is_string(),"filesystem popup not presented");}
             if probe=="background-details"{ensure!(runner.slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().view_mode().is_some_and(|(mode,_)|mode==4),"filesystem view command lost");}
             if probe.starts_with("new-")||probe=="modern-owner-new-folder"{
-                let added:Vec<_>=fs::read_dir(&folder)?.map(|entry|entry.unwrap().path()).filter(|path|!before.contains(path)).collect();
-                ensure!(added.len()==1,"expected one newly created item: {added:?}");
                 let deadline=Instant::now()+Duration::from_secs(10);
+                // Host-routed commands complete via the pane's asynchronous
+                // creation notification after the menu has already closed.
+                let added=loop{
+                    let added:Vec<_>=fs::read_dir(&folder)?.map(|entry|entry.unwrap().path()).filter(|path|!before.contains(path)).collect();
+                    if !added.is_empty(){break added;}
+                    ensure!(Instant::now()<deadline,"no item created ({probe}): {current}");
+                    pump(20);
+                };
+                ensure!(added.len()==1,"expected one newly created item: {added:?}");
                 loop {pump(25);let slot=runner.slot.borrow();let state=slot.as_ref().unwrap();
                     let selected=state.browser.as_ref().unwrap().selection_paths();
                     if selected.iter().any(|path|PathBuf::from(path)==added[0])&&text_input_window(unsafe{GetFocus()}){break;}
@@ -1122,11 +1130,13 @@ fn exercise(root:&Path,desktop_name:&str)->Result<serde_json::Value>{
             let mut bounds=RECT::default();unsafe{GetWindowRect(view,&mut bounds)?;}
             let position=LPARAM((((bounds.left+80)as u16 as u32)|(((bounds.bottom-60)as u16 as u32)<<16))as isize);
             unsafe{SendMessageW(view,WM_CONTEXTMENU,Some(WPARAM(view.0 as usize)),Some(position));}
-            ensure!(super::context_menu::request_active(runner.hwnd),"This PC background did not reach its worker");
+            ensure!(super::context_menu::request_active(runner.hwnd),
+                "This PC background did not reach its worker: modern={modern}, cycle={cycle}, hit={:?}, bounds={bounds:?}",
+                zsdesk_windows::shell::menu::classify_view_menu_point(view,view,position));
             let deadline=Instant::now()+Duration::from_secs(15);
             while super::context_menu::request_active(runner.hwnd){pump(10);ensure!(Instant::now()<deadline,"This PC menu did not dismiss");}
             let diagnostic=crate::context_menu_process::read_recent_diagnostics();let current=&diagnostic["current"];
-            ensure!(current["error"].is_null(),"This PC background menu failed (modern={modern}, cycle={cycle}): {current}");
+            ensure!(current["mode"]=="Background" && current["error"].is_null(),"This PC background menu failed (modern={modern}, cycle={cycle}): {current}");
             if command{ensure!(runner.slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().view_mode().is_some_and(|(mode,_)|mode==4),"background view command did not reach the main view: {current}");}
             else{ensure!(current["timing"]["menu_open_observation"].is_string(),"This PC background never displayed a menu (modern={modern}, cycle={cycle}): {current}");}
             rows.push(serde_json::json!({"modern_preference":modern,"target":"this-pc-background","cycle":cycle,"diagnostic":current}));
@@ -1146,17 +1156,50 @@ fn exercise(root:&Path,desktop_name:&str)->Result<serde_json::Value>{
 }
 
 #[test]
+#[ignore="Owned Shell host for the private desktop context menu regression"]
+fn main_context_menu_worker_entry()->Result<()>{
+    let name=std::env::var("ZSDESK_MAIN_MENU_TEST_DESKTOP")?;
+    ensure!(name.strip_prefix("ZSDesk.MainContextMenu.").is_some_and(|id|id.parse::<u32>().is_ok()));
+    let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?).join("main-context-menu");
+    ensure!(root.is_absolute() && root.is_dir());
+    let desktop=unsafe{OpenDesktopW(wide(&name).as_ptr(),0,0,0x000f00ff)};
+    ensure!(!desktop.is_null(),"OpenDesktop failed");
+    ensure!(unsafe{SetThreadDesktop(desktop)}!=0,"SetThreadDesktop failed");
+    let checks=exercise(&root,&name)?;
+    let mut pid=0;
+    unsafe{GetWindowThreadProcessId(GetForegroundWindow(),Some(&mut pid));}
+    ensure!(pid!=std::process::id(),"private window reached the input desktop");
+    fs::write(root.join("checks.json"),serde_json::to_vec(&checks)?)?;
+    Ok(())
+}
+
+#[test]
 #[ignore="Main view classic/modern selection/background isolation; requires ZSDESK_NATIVE_TEST_OUTPUT"]
 fn native_main_window_background_and_selection_menu_isolation()->Result<()>{
-    let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?).join("main-context-menu");ensure!(root.is_absolute(),"absolute output required");fs::create_dir_all(&root)?;
-    let before=unsafe{GetForegroundWindow()};let name=format!("ZSDesk.MainContextMenu.{}",std::process::id());let desktop=unsafe{CreateDesktopW(wide(&name).as_ptr(),std::ptr::null(),std::ptr::null(),0,0x000f00ff,std::ptr::null())};ensure!(!desktop.is_null(),"CreateDesktop failed");let raw=desktop as usize;let destination=root.clone();
-    let result=thread::spawn(move||->Result<serde_json::Value>{ensure!(unsafe{SetThreadDesktop(raw as*mut c_void)}!=0,"SetThreadDesktop failed");exercise(&destination,&name)}).join().map_err(|_|anyhow::anyhow!("main quick menu test panicked")).and_then(|value|value);
-    // Shell releases auxiliary STA windows after the owning UI thread exits.
-    let deadline=Instant::now()+Duration::from_secs(3);
-    let closed=loop{if unsafe{CloseDesktop(desktop)}!=0{break true;}if Instant::now()>=deadline{break false;}thread::sleep(Duration::from_millis(20));};
+    use std::{os::windows::process::CommandExt,process::{Command,Stdio}};
+    let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?).join("main-context-menu");
+    ensure!(root.is_absolute(),"absolute output required");
+    fs::create_dir_all(&root)?;
+    let before=unsafe{GetForegroundWindow()};
+    let name=format!("ZSDesk.MainContextMenu.{}",std::process::id());
+    let desktop=unsafe{CreateDesktopW(wide(&name).as_ptr(),std::ptr::null(),std::ptr::null(),0,0x000f00ff,std::ptr::null())};
+    ensure!(!desktop.is_null(),"CreateDesktop failed");
+    // Shell extensions can keep auxiliary threads attached to their desktop
+    // until their process exits. Keep the desktop owner outside that process.
+    let result=(||->Result<serde_json::Value>{
+        let output=Command::new(std::env::current_exe()?)
+            .args(["window::context_menu_regression::main_context_menu_worker_entry","--exact","--ignored","--nocapture","--test-threads=1"])
+            .env("ZSDESK_MAIN_MENU_TEST_DESKTOP",&name).creation_flags(0x08000000)
+            .stdin(Stdio::null()).output()?;
+        ensure!(output.status.success(),"menu host failed: {} {}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        Ok(serde_json::from_slice(&fs::read(root.join("checks.json"))?)?)
+    })();
+    let closed=unsafe{CloseDesktop(desktop)}!=0;
     let current=unsafe{GetForegroundWindow()};let mut process=0;unsafe{GetWindowThreadProcessId(current,Some(&mut process));}
-    let isolated=process!=std::process::id();let report=serde_json::json!({"state":if result.is_ok()&&closed&&isolated{"passed"}else{"failed"},"checks":result.as_ref().map_err(|error|format!("{error:#}")),"desktop_closed":closed,"foreground_unchanged":before==current,"test_did_not_activate":isolated});
-    fs::write(root.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;println!("{report}");result?;ensure!(closed&&isolated,"desktop cleanup/focus failed");Ok(())
+    let isolated=process!=std::process::id();
+    let report=serde_json::json!({"state":if result.is_ok()&&closed&&isolated{"passed"}else{"failed"},"checks":result.as_ref().map_err(|error|format!("{error:#}")),"desktop_closed":closed,"foreground_unchanged":before==current,"test_did_not_activate":isolated});
+    fs::write(root.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;
+    result?;ensure!(closed&&isolated,"desktop cleanup/focus failed");Ok(())
 }
 
 #[test]

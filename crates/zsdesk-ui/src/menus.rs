@@ -466,7 +466,14 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "language-zh"=>ui.language=zsdesk_core::i18n::LanguagePreference::Chinese,
         "language-en"=>ui.language=zsdesk_core::i18n::LanguagePreference::English,
         "explorer-tray" => ui.explorer_tray=!ui.explorer_tray,
-        "exit-on-last-window" => ui.exit_on_last_window = !ui.exit_on_last_window,
+        "exit-on-last-window" => {
+            ui.exit_on_last_window = !ui.exit_on_last_window;
+            if !ui.exit_on_last_window { ui.exit_desktop_on_last_window = false; }
+        },
+        "exit-desktop-on-last-window" => {
+            ui.exit_desktop_on_last_window = !ui.exit_desktop_on_last_window;
+            if ui.exit_desktop_on_last_window { ui.exit_on_last_window = true; }
+        },
         "interface-bookmarks" => ui.show_bookmarks = !ui.show_bookmarks,
         "interface-text-100"=>ui.interface_text_percent=100,
         "interface-text-115"=>ui.interface_text_percent=115,
@@ -682,6 +689,7 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
             item(zsdesk_core::i18n::text("将当前文件夹映射为格子"), "desktop-map"),
             MenuItemSpec::Separator,
             entry(zsdesk_core::i18n::text("显示托盘图标"), "desktop-tray", running, false),
+            entry(zsdesk_core::i18n::text("关闭最后一个文件窗口时退出格子和后台"), "exit-desktop-on-last-window", true, ui.exit_desktop_on_last_window),
             entry(zsdesk_core::i18n::text("退出桌面格子"), "desktop-quit", running, false),
         ]));
     }
@@ -1096,6 +1104,14 @@ mod tests {
         assert!(ui.exit_on_last_window && ui.explorer_tray && ui.file_dialog_takeover);
         assert!(apply_interface_setting(&mut ui, id));
         assert_eq!(ui, original);
+        let all = "exit-desktop-on-last-window";
+        assert!(!nested_ids(&app_menu_with_capabilities(AppMenuState::default(),&ui,false)).iter().any(|x|x==all));
+        let desktop=AppMenuState{desktop_running:Some(false),..Default::default()};
+        assert!(nested_ids(&app_menu_with_capabilities(desktop,&ui,false)).iter().any(|x|x==all));
+        assert!(apply_interface_setting(&mut ui,all));
+        assert!(ui.exit_on_last_window && ui.exit_desktop_on_last_window);
+        assert!(apply_interface_setting(&mut ui,id));
+        assert_eq!(ui,original);
     }
 
     #[test]

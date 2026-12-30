@@ -29,12 +29,12 @@
 #include "LazySubmenuTests.h"
 #include "CommandEnumerationTests.h"
 
-// Installed only by an isolated menu worker. Record a last-chance fault without
-// attempting to continue in a process whose native extension state is corrupt.
+// Each process owns a pre-opened report. The main application and isolated
+// menu workers use different paths. Never try to resume a faulting thread.
 static HANDLE gFaultReport=INVALID_HANDLE_VALUE;
 static LPTOP_LEVEL_EXCEPTION_FILTER gPreviousFaultFilter=nullptr;
 static volatile LONG gFaultReporting=0;
-static LONG WINAPI ReportMenuFault(EXCEPTION_POINTERS* pointers) noexcept {
+static LONG WINAPI ReportProcessFault(EXCEPTION_POINTERS* pointers) noexcept {
     if(InterlockedCompareExchange(&gFaultReporting,1,0)!=0)return EXCEPTION_CONTINUE_SEARCH;
     if(gFaultReport!=INVALID_HANDLE_VALUE&&pointers&&pointers->ExceptionRecord){
         const auto record=pointers->ExceptionRecord;
@@ -58,23 +58,34 @@ static LONG WINAPI ReportMenuFault(EXCEPTION_POINTERS* pointers) noexcept {
         char json[2048]{};
         const auto address=reinterpret_cast<ULONG_PTR>(record->ExceptionAddress);
         const auto offset=known?address-reinterpret_cast<ULONG_PTR>(module):0;
+        FILETIME now{};
+        GetSystemTimeAsFileTime(&now);
+        const auto timestamp=(((static_cast<ULONGLONG>(now.dwHighDateTime)<<32)|now.dwLowDateTime)-116444736000000000ULL)/10000;
         if(SUCCEEDED(StringCchPrintfA(json,std::size(json),
-                "{\"exception_code\":\"0x%08lX\",\"address\":\"0x%llX\",\"module\":\"%s\",\"module_known\":%s,\"module_offset\":\"0x%llX\"}\n",
-                record->ExceptionCode,static_cast<unsigned long long>(address),escaped,known?"true":"false",static_cast<unsigned long long>(offset)))){
-            DWORD written=0;WriteFile(gFaultReport,json,static_cast<DWORD>(strlen(json)),&written,nullptr);FlushFileBuffers(gFaultReport);
+                "{\"time_unix_ms\":%llu,\"pid\":%lu,\"tid\":%lu,\"exception_code\":\"0x%08lX\",\"address\":\"0x%llX\",\"module\":\"%s\",\"module_known\":%s,\"module_offset\":\"0x%llX\"}\n",
+                timestamp,GetCurrentProcessId(),GetCurrentThreadId(),record->ExceptionCode,
+                static_cast<unsigned long long>(address),escaped,known?"true":"false",static_cast<unsigned long long>(offset)))){
+            DWORD written=0;
+            if(WriteFile(gFaultReport,json,static_cast<DWORD>(strlen(json)),&written,nullptr)){
+                SetEndOfFile(gFaultReport);
+                FlushFileBuffers(gFaultReport);
+            }
         }
     }
     const auto previous=gPreviousFaultFilter;
-    if(previous&&previous!=ReportMenuFault)previous(pointers);
+    if(previous&&previous!=ReportProcessFault)return previous(pointers);
     return EXCEPTION_CONTINUE_SEARCH;
 }
-extern "C" HRESULT zs_menu_install_fault_report(PCWSTR path) noexcept {
+extern "C" HRESULT zs_menu_install_fault_report(PCWSTR path,BOOL preserve) noexcept {
     if(!path||!*path)return E_INVALIDARG;
     if(gFaultReport!=INVALID_HANDLE_VALUE)return S_OK;
-    HANDLE file=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,CREATE_ALWAYS,
+    // OPEN_ALWAYS starts at offset zero and keeps the previous crash across
+    // clean restarts. Separate profiles can have concurrent main processes.
+    HANDLE file=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_DELETE|(preserve?FILE_SHARE_WRITE:0),
+        nullptr,preserve?OPEN_ALWAYS:CREATE_ALWAYS,
         FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,nullptr);
     if(file==INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(GetLastError());
-    gFaultReport=file;gPreviousFaultFilter=SetUnhandledExceptionFilter(ReportMenuFault);return S_OK;
+    gFaultReport=file;gPreviousFaultFilter=SetUnhandledExceptionFilter(ReportProcessFault);return S_OK;
 }
 
 extern "C" HRESULT zs_menu_for_mixed_items(HWND owner,UINT count,PCIDLIST_ABSOLUTE const* pidls,IContextMenu** out) noexcept {

@@ -670,11 +670,7 @@ pub(super) fn search(
     let mut total = 0;
     let mut scanned = 0;
     for (v, vol) in vols.iter().enumerate() {
-        // Two bits per (name, file-or-directory) pair; shared so a name probed
-        // by one worker is not probed again by another.
-        let memo: Vec<std::sync::atomic::AtomicU8> = (0..(vol.starts.len() / 4 - 1).div_ceil(2))
-            .map(|_| std::sync::atomic::AtomicU8::new(0))
-            .collect();
+        let memo = zsdesk_search::probes::NameProbes::new(&query,vol.starts.len()/4-1,vol.flags.len());
         let parts = super::parallel::ranges(1..vol.flags.len(), 131_072);
         let results = super::parallel::map(&parts, |rows| -> Result<Part> {
             let mut part = Part::default();
@@ -690,19 +686,9 @@ pub(super) fn search(
                 *scanned += 1;
                 let id = number(vol.names, row);
                 let dir = vol.flags[row] & DIRECTORY != 0;
-                let shift = (id % 2) * 4 + usize::from(dir) * 2;
-                let slot = &memo[id / 2];
-                let mut probe = (slot.load(Ordering::Relaxed) >> shift) & 3;
-                if probe == 0 {
-                    probe = match query.probe(vol.text(id), dir) {
-                        query::Probe::No => 1,
-                        query::Probe::Yes => 2,
-                        query::Probe::Path => 3,
-                    };
-                    slot.fetch_or(probe << shift, Ordering::Relaxed);
-                }
-                if probe == 1
-                    || (probe == 3
+                let probe=memo.get(id,dir,||vol.text(id));
+                if probe == query::Probe::No
+                    || (probe == query::Probe::Path
                         && !query.matches(
                             vol.text(id),
                             dir,

@@ -106,6 +106,7 @@ fn parse(args: impl IntoIterator<Item=OsString>) -> Result<Options> {
             if let Mode::Guard(_,slot)=&mut opts.mode{*slot=Some(thread);}else{bail!("守护线程参数只能用于恢复进程");}continue;
         }
         if let Mode::Desktop(command) = &mut opts.mode {
+            if arg == "--resume" { *command = DesktopCommand::Resume; continue; }
             if arg == "--organize" { *command = DesktopCommand::Organize; continue; }
             if arg == "--restore" { *command = DesktopCommand::Restore; continue; }
             if arg == "--new-fence" { *command = DesktopCommand::NewFence; continue; }
@@ -243,6 +244,11 @@ pub(crate) fn runtime_profile(args:&[OsString])->Result<Option<PathBuf>>{
     if !managed(&options){return Ok(None);}
     Ok(Some(std::path::absolute(options.profile.map(|p|p.join("explorer-session.json")).unwrap_or_else(storage::config_path))?))
 }
+/// A plain Win+E only needs to activate the profile's existing window.
+pub(crate) fn direct_activation(args:&[OsString])->bool {
+    args.iter().any(|arg|arg=="--win-e") && parse(args.iter().cloned()).is_ok_and(|opts|
+        opts.win_e && !opts.new_window && !opts.focus_search && managed(&opts))
+}
 /// The host has already checked the target profile. Only explicit absolute
 /// file selections are unambiguous without a filesystem lookup.
 pub(crate) fn direct_selection(args:&[OsString])->Option<crate::instance::OpenRequest> {
@@ -369,6 +375,11 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
         Mode::ImportTencent => return desktop::migration::run(
             opts.import_source.as_deref().context("缺少腾讯布局路径")?, &desktop_config,
             opts.import_report.as_deref().context("缺少导入报告路径")?, opts.apply_import),
+        // Desktop Box never accepts file windows or search. Keeping this
+        // invariant visible to the linker drops their otherwise reachable UI.
+        Mode::QuickSearch(_) | Mode::Explorer if cfg!(feature="desktop-box") => {
+            bail!("桌面盒子独立版仅提供桌面格子；文件管理与搜索请使用 ZSDesk 文件管理版本");
+        }
         Mode::QuickSearch(action) => return crate::quick_search::run(config, action),
         Mode::Explorer => {}
     }
@@ -390,6 +401,18 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
         requested = Some(location);
     }
     if opts.focus_search&&crate::instance::focus_search(&config,opts.search_settings)?{return Ok(());}
+    // The host's window STA has initialized OLE. A launch can activate an
+    // existing window and return from enter() without creating a new HWND.
+    // Check for pins added since the last launch before either path.
+    if in_host && !cfg!(test) {
+        if let Ok(exe)=std::env::current_exe(){
+            match zsdesk_windows::taskbar::repair_taskbar_shortcuts(&exe,crate::edition::application_id()) {
+                Ok(0)=>{}
+                Ok(n)=>window::diagnostics::record("taskbar",&format!("pins-repaired count={n}"),None),
+                Err(e)=>window::diagnostics::record("taskbar","pin-repair-failed",Some(e.code().0)),
+            }
+        }
+    }
     // An explicit window is still independent, but when it is the first
     // window, reserve the profile during startup until its HWND is published.
     let instance = if opts.new_window { crate::instance::try_own_session(&config)? } else {
@@ -400,7 +423,7 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     }
     let loaded = if config.try_exists()? { Some(storage::load(&config)?) } else { None };
     let session=prepare_window_session(loaded,requested,opts.new_window);
-    window::run(session, config, selection, !opts.classic,instance.is_none(),opts.focus_search.then_some(opts.search_settings))
+    window::run(session, config, selection, !opts.classic,instance.is_none(),opts.focus_search.then_some(opts.search_settings),opts.win_e)
 }
 
 fn prepare_window_session(saved:Option<ExplorerSession>,requested:Option<ShellLocation>,independent:bool)->ExplorerSession{
@@ -509,6 +532,10 @@ mod tests {
     #[test] fn win_e_starts_the_manager_without_a_synthetic_folder() {
         let options=parse(["--win-e"].map(OsString::from)).unwrap();
         assert!(options.win_e && options.target.is_none() && options.mode==Mode::Explorer);
+        assert!(direct_activation(&["--win-e".into(),"--profile-dir".into(),r"C:\test".into()]));
+        for args in [vec!["--new-window","--win-e"],vec!["--win-e",r"C:\test"],vec!["--desktop"],vec!["--shell-open",r"C:\test"]] {
+            assert!(!direct_activation(&args.into_iter().map(OsString::from).collect::<Vec<_>>()));
+        }
         for args in [["--win-e","--desktop"],["--win-e","--background"],["--win-e","--integration-refresh"]] {assert!(parse(args.map(OsString::from)).is_err());}
     }
     #[test]
@@ -573,6 +600,7 @@ mod tests {
     #[test]
     fn desktop_modes_parse() {
         assert_eq!(parse(["--desktop"].map(OsString::from)).unwrap().mode, Mode::Desktop(DesktopCommand::Show));
+        assert_eq!(parse(["--desktop", "--resume"].map(OsString::from)).unwrap().mode, Mode::Desktop(DesktopCommand::Resume));
         assert_eq!(parse(["--desktop", "--organize"].map(OsString::from)).unwrap().mode, Mode::Desktop(DesktopCommand::Organize));
         assert_eq!(parse(["--desktop-guard", "42"].map(OsString::from)).unwrap().mode, Mode::Guard(42,None));
         // Without --desktop, desktop switches are treated as paths.

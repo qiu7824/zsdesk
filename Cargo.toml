@@ -3,13 +3,14 @@ resolver = "2"
 members = [
     "crates/zsdesk-core",
     "crates/zsdesk-platform",
+    "crates/zsdesk-search",
     "crates/zsdesk-app",
     "crates/zsdesk-ui",
     "crates/zsdesk-windows",
 ]
 
 [workspace.package]
-version = "0.5.7"
+version = "0.5.8"
 edition = "2021"
 license = "MIT"
 rust-version = "1.89"
@@ -29,9 +30,8 @@ lto = "fat"
 codegen-units = 1
 
 # Size-oriented code generation for the Windows release. Win32/Shell glue and
-# drawing code are not throughput-bound; "z" keeps its per-function attribute
-# through LTO. Search scanning lives in zsdesk-app, which stays at "s"
-# ("z" there made a 1M-row name scan about 35% slower).
+# drawing code are not throughput-bound. Keep the filename matching and
+# index columns in a separate speed-optimized crate, including under LTO.
 [profile.release.package.zsdesk-windows]
 opt-level = "z"
 
@@ -70,5 +70,8 @@ opt-level = "z"
 
 # Share code across the application and optimize for offline distribution.
 [profile.release.package.zsdesk-app]
-opt-level = "s"
+opt-level = "z"
 codegen-units = 1
+
+[profile.release.package.zsdesk-search]
+opt-level = 3

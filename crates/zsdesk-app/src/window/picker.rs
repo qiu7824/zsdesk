@@ -79,7 +79,7 @@ pub(crate) fn run(session:ExplorerSession,profile:PathBuf,options:Options)->Resu
     let result=Rc::new(RefCell::new(Outcome::Cancelled));
     unsafe{OleInitialize(None)}?;
     struct Apartment;impl Drop for Apartment{fn drop(&mut self){zsdesk_windows::flyout::release_thread_resources();unsafe{OleUninitialize();}}}let _apartment=Apartment;
-    unsafe{run_window(session,profile,None,true,true,None,Some(State::new(options,result.clone())))}?;
+    unsafe{run_window(session,profile,None,true,true,None,Some(State::new(options,result.clone())),false)}?;
     let outcome=result.borrow().clone();Ok(outcome)
 }
 impl WindowState{

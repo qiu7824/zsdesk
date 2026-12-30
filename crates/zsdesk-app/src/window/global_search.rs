@@ -178,9 +178,12 @@ impl WindowState{
     }
     pub(super) fn sync_search_preferences(&mut self){
         if self.session.ui.search_preferences()!=self.search_saved_preferences{return;}
-        if let Ok(saved)=crate::storage::load(&self.config_path){let preferences=saved.ui.search_preferences();
-            if preferences!=self.search_saved_preferences{self.cancel_all_search_backends();self.session.ui.apply_search_preferences(&preferences);self.search_saved_preferences=preferences;}
-        }
+        if let Ok(saved)=crate::storage::load_ui(&self.config_path){self.sync_search_preferences_from(&saved);}
+    }
+    pub(super) fn sync_search_preferences_from(&mut self,saved:&zsdesk_core::model::explorer::ExplorerUi){
+        if self.session.ui.search_preferences()!=self.search_saved_preferences{return;}
+        let preferences=saved.search_preferences();
+        if preferences!=self.search_saved_preferences{self.cancel_all_search_backends();self.session.ui.apply_search_preferences(&preferences);self.search_saved_preferences=preferences;}
     }
     pub(super) fn persist_search_preferences(&mut self)->bool{
         match crate::storage::save_window_with_search(&self.config_path,&self.canonical_session(),self.secondary_window,&self.search_saved_preferences){

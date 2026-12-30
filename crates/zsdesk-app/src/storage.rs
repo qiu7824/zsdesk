@@ -337,6 +337,7 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.double_click_close_tab=saved.ui.double_click_close_tab;
         next.ui.close_window_on_last_tab=saved.ui.close_window_on_last_tab;
         next.ui.exit_on_last_window=saved.ui.exit_on_last_window;
+        next.ui.exit_desktop_on_last_window=saved.ui.exit_desktop_on_last_window;
         next.ui.confirm_close_tab=saved.ui.confirm_close_tab;
         next.ui.confirm_close_window=saved.ui.confirm_close_window;
         next.ui.local_shortcuts.clone_from(&saved.ui.local_shortcuts);
@@ -441,10 +442,11 @@ mod tests {
             ui.fast_copy=false;
             ui.closed_tab_limit=37;
             ui.hover_info=true;
-            ui.file_dialog_takeover=false;
+            ui.file_dialog_takeover=true;
             ui.double_click_close_tab=false;
             ui.close_window_on_last_tab=false;
             ui.exit_on_last_window=true;
+            ui.exit_desktop_on_last_window=true;
         })?;
         for secondary in [true,false] {
             save_window_with_shared_preferences(&path,&stale,secondary,&stale.ui.search_preferences(),&stale.bookmarks)?;
@@ -458,8 +460,8 @@ mod tests {
             assert_eq!((ui.file_list_spacing, ui.file_area_margin),(zsdesk_core::model::explorer::FileListSpacing::Compact,8));
             assert_eq!(ui.navigation_style,zsdesk_core::model::explorer::NavigationStyle::Classic);
             assert!(ui.tab_sources().bookmarks && ui.tab_sources().tree && !ui.tab_sources().files);
-            assert!(!ui.file_dialog_takeover && !ui.double_click_close_tab && !ui.close_window_on_last_tab);
-            assert!(ui.exit_on_last_window);
+            assert!(ui.file_dialog_takeover && !ui.double_click_close_tab && !ui.close_window_on_last_tab);
+            assert!(ui.exit_on_last_window && ui.exit_desktop_on_last_window);
         }
         fs::remove_file(path)?;
         Ok(())

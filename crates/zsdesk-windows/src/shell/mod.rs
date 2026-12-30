@@ -21,6 +21,8 @@ pub use packaged_state_worker::maybe_handle_packaged_state_worker;
 pub use packaged_state_worker::{packaged_state_worker_test_entry,run_packaged_state_test_worker,pending_packaged_state_workers,packaged_state_cleanup_errors};
 pub mod new_menu;
 mod namespace_tree;
+mod quick_access_state;
+pub use quick_access_state::quick_access_pin_state;
 pub mod notify;
 pub mod pidl;
 mod search;

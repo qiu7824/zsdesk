@@ -144,9 +144,12 @@ Name: "{autodesktop}\{#ProductName}"; Filename: "{app}\ZSDesk.exe"; AppUserModel
 Name: "{group}\{cm:Cleanup}"; Filename: "{app}\ZSDesk.exe"; Parameters: "--cleanup"; IconFilename: "{app}\ZSDesk.exe"; IconIndex: 1; Check: (not WizardNoIcons) and InstallCleanupShortcut
 Name: "{group}\{cm:Fences}"; Filename: "{app}\ZSDesk.exe"; Parameters: "--desktop"; Check: InstallFenceShortcut
 #endif
+#endif
 
 [Run]
-Filename: "{app}\ZSDesk.exe"; Description: "{cm:LaunchProgram,ZSDesk}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\ZSDesk.exe"; Parameters: "--desktop --resume"; Flags: nowait; Check: ResumeFences
+#ifndef ModuleSmokeTest
+Filename: "{app}\ZSDesk.exe"; Description: "{cm:LaunchProgram,ZSDesk}"; Flags: nowait postinstall skipifsilent; Check: OfferLaunch
 
 #endif
 
@@ -242,6 +245,7 @@ var
   LoginFolder: String;
   OriginalLogin: Integer;
   HelperReady: Boolean;
+  ResumeFolder: String;
   CoreModule, DesktopModule, NetworkModule, ThemeModule, BoxModule: TNewCheckBox;
   ModuleNote: TNewStaticText;
   ModuleFolder: String;
@@ -270,6 +274,17 @@ end;
 function InstallCleanupShortcut: Boolean;
 begin
   Result := (ModuleBits and 1) <> 0;
+end;
+
+function ResumeFences: Boolean;
+begin
+  Result := ((ModuleBits and 2) <> 0) and (ResumeFolder <> '') and
+    (CompareText(ResumeFolder, ExpandConstant('{app}')) = 0);
+end;
+
+function OfferLaunch: Boolean;
+begin
+  Result := (ModuleBits <> 2) or (not ResumeFences);
 end;
 
 function InstallFenceShortcut: Boolean;
@@ -433,8 +448,9 @@ begin
   if FileExists(ExpandConstant('{app}\ZSDesk.exe')) then
   begin
     ExtractUpdateHelper;
-    if not Exec(ExpandConstant('{tmp}\ZSDesk-update-helper.exe'), '--shutdown-for-update "' + ExpandConstant('{app}\ZSDesk.exe') + '"', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    if not Exec(ExpandConstant('{tmp}\ZSDesk-update-helper.exe'), '--shutdown-for-update "' + ExpandConstant('{app}\ZSDesk.exe') + '" --report-desktop', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
       Result := CustomMessage('CloseFailed')
+    else if ExitCode = 10 then ResumeFolder := ExpandConstant('{app}')
     else if ExitCode <> 0 then Result := CustomMessage('CloseFailed');
   end;
 end;

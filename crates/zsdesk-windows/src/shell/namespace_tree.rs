@@ -326,7 +326,7 @@ impl NamespaceTreeHost {
     }
     pub fn enable_quick_order(&self,profile:&std::path::Path){
         if self.quick_access.is_some(){
-            self.pending_sync.pins.attach(self.pending_sync.native_tree.get(),profile.with_file_name("quick-access-order.json"));
+            self.pending_sync.pins.attach(self.pending_sync.native_tree.get(),profile.with_file_name("quick-access-order.json"),&self.tree);
         }
     }
 

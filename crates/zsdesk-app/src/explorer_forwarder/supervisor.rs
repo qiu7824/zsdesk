@@ -2,7 +2,7 @@
 //! even when the forwarding STA itself is blocked in a foreign Shell call.
 use super::{
     run_forwarder, same_path,
-    visibility_guard::{now, HEARTBEAT_TIMEOUT_MS},
+    visibility_guard::{awake_ms as now, HEARTBEAT_TIMEOUT_MS},
 };
 use anyhow::Result;
 use std::{

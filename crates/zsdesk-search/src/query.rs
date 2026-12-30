@@ -1,4 +1,4 @@
-//! Filename query grammar shared by scope/type filters and native search.
+//! Filename query grammar shared by scope and type filters and native search.
 use anyhow::{Result,ensure,bail};
 #[derive(Debug)]enum Expr{Name(Pattern),Path(Pattern),Ext(Vec<String>),Kind(bool),And(Vec<Expr>),Or(Vec<Expr>),Not(Box<Expr>)}
 #[derive(Clone,Debug,PartialEq)]enum Token{Word(String),Open,Close,Or,Not}

@@ -192,13 +192,27 @@ fn pointer_hit(view:HWND,source:HWND,position:LPARAM)->Hit{
     let window=unsafe{WindowFromPoint(point)};
     if (window==view || unsafe{IsChild(view,window)}.as_bool()) && class(window)=="DirectUIHWND" {
         if let Ok(ui)=unsafe{CoCreateInstance::<_,IUIAutomation>(&CUIAutomation,None,CLSCTX_INPROC_SERVER)}{
-            if let Some(resolved)=automation_point_hit(&ui,point).filter(|h|h.target!=ViewMenuTarget::Background){return resolved;}
+            // On grouped virtual folders such as This PC, MSAA may have no
+            // hit even on the visible list surface. A direct UIA list hit
+            // (depth zero) identifies that surface, never an ancestor of a row.
+            if let Some(resolved)=automation_point_hit(&ui,point){return resolved;}
         }
     }
     hit
 }
 
 pub(super) fn classify(view:HWND,source:HWND,position:LPARAM)->ViewMenuTarget{pointer_hit(view,source,position).target}
+
+// During navigation DefView can be visible before it creates its list.
+// Only the bare client area qualifies for a delayed background hit test.
+pub(super) fn waiting_for_list(view:HWND,position:LPARAM)->bool{
+    if position.0 == -1 || class(view)!="SHELLDLL_DefView"{return false;}
+    let mut point=POINT{x:position.0 as i16 as i32,y:(position.0>>16)as i16 as i32};
+    unsafe{
+        WindowFromPoint(point)==view && ScreenToClient(view,&mut point).as_bool()
+            && ChildWindowFromPointEx(view,point,CWP_SKIPINVISIBLE)==view
+    }
+}
 
 /// Capturing a press prevents the native control from starting an OLE drag.
 /// A container-only MSAA answer or a failed point query is not sufficient.

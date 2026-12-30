@@ -66,7 +66,12 @@ fn main() {
         }
     }
     language::initialize_environment();
-    if let Some(result)=update_shutdown::run_if_requested(){if let Err(error)=result{eprintln!("{error:#}");std::process::exit(1);}return;}
+    if let Some(result)=update_shutdown::run_if_requested(){
+        match result {
+            Ok(code)=>std::process::exit(code),
+            Err(error)=>{eprintln!("{error:#}");std::process::exit(1);}
+        }
+    }
     if let Some(result)=zsdesk_windows::shell::icons::maybe_handle_icon_worker(&std::env::args_os().skip(1).collect::<Vec<_>>()){
         if let Err(error)=result{eprintln!("{error}");std::process::exit(1);}return;
     }

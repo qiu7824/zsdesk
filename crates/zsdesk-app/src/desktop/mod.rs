@@ -159,7 +159,7 @@ struct DesktopClick { root: isize, time: u32, x: i32, y: i32 }
 
 /// Request handed to the desktop host (also forwarded between processes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DesktopCommand { Show, Organize, Restore, NewFence, Map(PathBuf), Tray, Quit, Diagnostics(PathBuf) }
+pub enum DesktopCommand { Show, Resume, Organize, Restore, NewFence, Map(PathBuf), Tray, Quit, Diagnostics(PathBuf) }
 
 thread_local! {
     static HOST: RefCell<Option<DesktopHost>> = const { RefCell::new(None) };
@@ -225,6 +225,30 @@ fn instance_key(config: &std::path::Path) -> Vec<u16> {
     let mut h = DefaultHasher::new();
     config.to_string_lossy().to_lowercase().hash(&mut h);
     format!("Local\\ZSDesk.Desktop.{:016x}", h.finish()).encode_utf16().chain(Some(0)).collect()
+}
+
+/// Check the same per-profile property used to forward desktop commands.
+/// A different session launched with --profile-dir must not enable this one.
+pub(crate) fn owns_host(hwnd: HWND, config: &std::path::Path) -> bool {
+    let key = instance_key(config);
+    unsafe { GetPropW(hwnd, PCWSTR(key.as_ptr())) }.0 as usize == 1
+}
+
+/// A close preference applies only to this host and profile. Use the normal
+/// desktop shutdown path so a pending transfer can finish and icons return.
+pub(crate) fn request_local_quit(profile: &std::path::Path) -> bool {
+    let config = profile.with_file_name("desktop-fences.json");
+    let mut previous = None;
+    while let Ok(hwnd) = unsafe { FindWindowExW(None, previous, PCWSTR(wide(HOST_CLASS).as_ptr()), None) } {
+        previous = Some(hwnd);
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+        if pid == std::process::id() && owns_host(hwnd, &config) {
+            let msg = crate::update_shutdown::message();
+            return msg != 0 && unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) }.is_ok();
+        }
+    }
+    false
 }
 
 pub fn run(config_path: PathBuf, explorer_config: PathBuf, command: DesktopCommand) -> Result<()> {
@@ -319,6 +343,9 @@ fn execute(command: DesktopCommand) {
     }
     let after = with_host(|h| match command {
         DesktopCommand::Show => { h.show_all(); After::Nothing }
+        // Startup has already bound the saved layout. Do not unhide fences
+        // that the user had hidden before installing the update.
+        DesktopCommand::Resume => After::Nothing,
         DesktopCommand::Organize => { h.organize(); After::Nothing }
         DesktopCommand::Restore => { h.restore_desktop(); After::Nothing }
         DesktopCommand::NewFence => { h.new_desktop_fence(None); After::Nothing }
