@@ -17,7 +17,13 @@ const FIELDS: [Column; 5] = [
     Column::Size,
     Column::Created,
 ];
-const LABELS: [&str; 6] = ["名称", "修改日期", "类型", "文件大小", "创建日期", "分辨率"];
+const LABELS: [&str; 5] = ["名称", "修改日期", "类型", "文件大小", "创建日期"];
+fn media_field(index: usize) -> Option<media_sort::Field> {
+    media_sort::Field::ALL.get(index.checked_sub(FIELDS.len())?).copied()
+}
+fn sort_label(index: usize) -> &'static str {
+    tr(media_field(index).map_or_else(|| LABELS[index], |field| field.label()))
+}
 const MORE: usize = usize::MAX;
 #[derive(Default)]
 pub(super) struct Organizer {
@@ -73,7 +79,7 @@ impl Organizer {
             .find(|(i, _)| *i == index)
             .map(|(_, r)| {
                 (
-                    format!("{} · {}", tr(LABELS[index]), tr("再次点击反转顺序")),
+                    format!("{} · {}", sort_label(index), tr("再次点击反转顺序")),
                     *r,
                 )
             })
@@ -123,11 +129,11 @@ impl WindowState {
                 - self.s(8);
             let mut order = if searching { vec![0, 1, 3] } else { vec![0, 1, 2, 3, 4] };
             if ui.media_resolution && !searching {
-                order.insert(2, 5);
+                order.splice(2..2, FIELDS.len()..FIELDS.len()+media_sort::Field::ALL.len());
             }
             if row.height <= self.s(50) {
                 for i in order {
-                    let label = tr(LABELS[i]);
+                    let label = sort_label(i);
                     let width = self.s(if label.is_ascii() {
                         (label.len() as i32 * 8 + 29).max(60)
                     } else {
@@ -385,7 +391,7 @@ impl WindowState {
                     }),
                 );
             }
-            let mut title = tr(LABELS[i]).to_owned();
+            let mut title = sort_label(i).to_owned();
             if let Some((_, ascending)) = selected {
                 title.push_str(if ascending { " ↑" } else { " ↓" });
             }
@@ -402,7 +408,7 @@ impl WindowState {
         if !self.session.ui.quick_sort_bar {
             return;
         }
-        let order = self.media.ascending().map(|asc| (5, asc)).or_else(|| {
+        let order = self.media.order().map(|(field, asc)| (FIELDS.len() + field as usize, asc)).or_else(|| {
             self.browser
                 .as_ref()?
                 .sort()
@@ -427,8 +433,8 @@ impl WindowState {
             .order
             .filter(|(i, _)| *i == index)
             .map_or(!matches!(index, 1 | 3 | 4), |(_, a)| !a);
-        if index == 5 {
-            self.sort_media(asc);
+        if let Some(field) = media_field(index) {
+            self.sort_media(field, asc);
         } else if let Some(&column) = FIELDS.get(index) {
             self.media.cancel();
             self.shell_result(self.browser.as_ref().map(|b| b.set_sort(column, asc)));

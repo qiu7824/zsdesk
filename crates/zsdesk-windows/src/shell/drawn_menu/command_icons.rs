@@ -302,6 +302,28 @@ impl Icon<'_, '_> {
     pub fn body(&self, verb: &str) -> bool {
         let (ink, blue) = (self.ink, self.accent);
         match verb {
+            "new-folder" => self.command(zsdesk_core::model::explorer::CommandBarItem::NewFolder),
+            "opennewtab" => {
+                self.outline(1.,3.,14.,11.,1.5,ink);
+                self.line(&[(1.,6.5),(15.,6.5)],ink);
+                self.line(&[(4.5,3.),(4.5,6.5)],ink);
+                self.line(&[(8.,8.),(8.,12.)],blue);
+                self.line(&[(6.,10.),(10.,10.)],blue);
+            }
+            "opennewwindow" => {
+                self.outline(1.,3.,14.,11.,1.5,ink);
+                self.line(&[(1.,6.),(14.5,6.)],ink);
+                self.line(&[(7.,12.),(11.,8.),(8.,8.)],blue);
+                self.line(&[(11.,8.),(11.,11.)],blue);
+            }
+            "paste" => self.command(zsdesk_core::model::explorer::CommandBarItem::Paste),
+            "view" => self.command(zsdesk_core::model::explorer::CommandBarItem::View),
+            "rotate270" => self.cv.glyph("\u{E7AD}", self.rect, self.rect.w, ink),
+            "setdesktopwallpaper" => self.cv.glyph("\u{E91B}", self.rect, self.rect.w, ink),
+            "reveal-result" => self.cv.glyph("\u{E838}", self.rect, self.rect.w, ink),
+            "zsdesk-filee" => self.cv.glyph("\u{E8AB}", self.rect, self.rect.w, ink),
+            "taskbarpin" | "pintohome" => self.cv.glyph("\u{E840}",self.rect,self.rect.w,ink),
+            "@extensions" => self.cv.glyph("\u{ECAA}",self.rect,self.rect.w,ink),
             "newfolder" => {
                 self.outline(0., 0., 15., 15., 7.5, ink);
                 self.line(&[(4., 7.5), (11., 7.5)], blue);

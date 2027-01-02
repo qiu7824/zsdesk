@@ -10,8 +10,8 @@ static BLANK_CONTEXTS:OnceLock<Mutex<HashMap<isize,usize>>>=OnceLock::new();
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct Identity {pub source:usize,pub tab:u64,pub epoch:u64}
-pub(super) enum Intent {MarkFolder(PathBuf,bool),Action(usize),Wheel(i32),FreshFolder(PathBuf),OpenFolder(PathBuf),OpenFolders(Vec<PathBuf>),RevealResult(PathBuf),RevealStorage(PathBuf),OpenExplicit{path:PathBuf,new_window:bool},NavigateFolder(ShellLocation),SubmitAddress(String),CreatedItem(zsdesk_windows::shell::new_menu::CreatedItem),ContextCatalog(Vec<zsdesk_windows::shell::menu::MenuCatalogItem>),NativeApps(Vec<(String,String)>),ContextMenu(POINT),RenameChild(PathBuf),TransferMessage(String),
-    QuickCommand { command:zsdesk_core::model::explorer::CustomCommand, dir:PathBuf, paths:Vec<PathBuf> },
+pub(super) enum Intent {MarkFolder(PathBuf,bool),Action(usize),Wheel(i32),FreshFolder(PathBuf),OpenFolder(PathBuf),OpenFolders(Vec<PathBuf>),RevealResult(PathBuf),RevealStorage(PathBuf),OpenExplicit{path:PathBuf,new_window:bool},NavigateFolder(ShellLocation),SubmitAddress(String),CreatedItem(zsdesk_windows::shell::new_menu::CreatedItem),ContextCatalog(Vec<zsdesk_windows::shell::menu::MenuCatalogItem>,super::context_layout::Group),NativeApps(Vec<(String,String)>),ContextMenu(POINT),RenameChild(PathBuf),TransferMessage(String),
+    QuickCommand { command:zsdesk_core::model::explorer::QuickMenuAction, dir:PathBuf, paths:Vec<PathBuf> },
     Filee(Vec<PathBuf>),
 }
 struct Envelope {owner:isize,identity:Identity,intent:Intent}
@@ -303,8 +303,21 @@ impl WindowState {
                 if envelope.identity.source!=self.browser_source { self.activate_pane(!self.active_pane_right); }
                 if self.browser_source!=envelope.identity.source || self.session.active_tab().id!=envelope.identity.tab
                     || self.pending.is_some() || self.picker.is_some() { return; }
-                let selected = paths.iter().map(|path|path.to_string_lossy().into_owned()).collect();
-                self.run_command_at(command,dir,selected);
+                use zsdesk_core::model::explorer::QuickMenuAction;
+                match command {
+                    QuickMenuAction::Custom(cmd) => {
+                        let selected = paths.iter().map(|path|path.to_string_lossy().into_owned()).collect();
+                        self.run_command_at(cmd,dir,selected);
+                    }
+                    QuickMenuAction::OpenWith(exe) if paths.len()==1 && paths[0].is_absolute()
+                        && exe.is_absolute() && exe.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe")) => {
+                        // The selected path is a single argument, never a shell expression.
+                        if let Err(error)=std::process::Command::new(&exe).arg(&paths[0]).current_dir(&dir).spawn(){
+                            self.show_message(error.to_string());
+                        }
+                    }
+                    _=>{}
+                }
             }
             Intent::MarkFolder(path,pin)=>{
                 if envelope.identity.source!=self.browser_source{self.activate_pane(!self.active_pane_right);}
@@ -347,7 +360,7 @@ impl WindowState {
                 if !shell_registration::same_location(self.current_location(),&location){return;}
                 self.defer_selection(vec![name.to_os_string()],true);
             },
-            Intent::ContextCatalog(catalog)=>self.manage_context_catalog(catalog),
+            Intent::ContextCatalog(catalog,group)=>self.manage_context_catalog(catalog,group),
             Intent::NativeApps(apps)=>self.manage_native_apps(apps),
             Intent::ContextMenu(_)=>{}, // Dispatched before the WindowState borrow.
             Intent::Action(action)=>self.pane_action(envelope.identity.source,action),

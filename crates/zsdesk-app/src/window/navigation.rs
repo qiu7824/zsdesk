@@ -486,6 +486,7 @@ impl WindowState {
             // Coalesce rapid navigation and only revisit the final layout.
             unsafe{SetTimer(Some(self.hwnd),TIMER_SHELL_HEADER,160,None);}
             self.schedule_name_fit();
+            self.restore_media_columns();
             self.sync_organizer();
             if self.session.ui.thumbnail_folder_sizes {unsafe{SetTimer(Some(self.hwnd),TIMER_FOLDER_SIZES,100,None);}}
         }
@@ -715,7 +716,7 @@ impl WindowState {
             self.end_address_edit();
             let _=unsafe {SetWindowTextW(self.address_edit,PCWSTR(wide(&target.address()).as_ptr()))};
         }
-        let title=if let Some(picker)=&self.picker{format!("{} — {} - ZSDesk",picker.options.title,target.title())}else{format!("{} - ZSDesk",target.title())};
+        let title = self.window_title(&target);
         let _=unsafe {SetWindowTextW(self.hwnd,PCWSTR(wide(&title).as_ptr()))};
         self.invalidate();
     }

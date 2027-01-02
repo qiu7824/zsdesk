@@ -4,6 +4,8 @@ use std::time::Duration;
 mod catalog_tests;
 #[path = "retention_tests.rs"]
 mod retention_tests;
+#[path = "build_residue_tests.rs"]
+mod build_residue_tests;
 #[test]
 fn added_web_cache_rules_are_scoped_and_keep_live_apps_and_documents() {
     let f=Fixture::new();

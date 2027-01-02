@@ -1,6 +1,11 @@
 use super::*;
 type Root = (PathBuf, Option<Kind>, bool);
-pub(super) fn roots(scope: &Path, rules: &Rules, example: bool) -> (Vec<PathBuf>, Vec<Root>) {
+pub(super) fn roots(
+    scope: &Path,
+    rules: &Rules,
+    example: bool,
+    stop: &AtomicBool,
+) -> (Vec<PathBuf>, Vec<Root>) {
     if example {
         return (vec![scope.to_path_buf()], Vec::new());
     }
@@ -63,6 +68,68 @@ pub(super) fn roots(scope: &Path, rules: &Rules, example: bool) -> (Vec<PathBuf>
     }
     for root in &rules.roots {
         add(root.clone(), None, false);
+    }
+    // Probe specific build paths and fixture markers only. Never make the
+    // entire workspace a source of deletion or duplicate-file candidates.
+    let work = scope.join("codex操作目录");
+    for parent in [work.clone(), work.join("tasks")] {
+        if !eligible_root(scope, &parent, rules) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&parent) else {
+            continue;
+        };
+        for entry in entries.take(2048).flatten() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if !entry.metadata().is_ok_and(|m| m.is_dir() && regular(&m)) {
+                continue;
+            }
+            let task = entry.path();
+            if rules.blocked(&task) || blocked(&task, rules) || held(&task) || chat_storage(&task) {
+                continue;
+            }
+            for suffix in ["target", "native-target", "source/target"] {
+                if suffix.starts_with("source/") && !plain_dir(&task.join("source")) {
+                    continue;
+                }
+                let path = task.join(suffix);
+                if plain_dir(&path)
+                    && eligible_root(scope, &path, rules)
+                    && file(&path, ".rustc_info.json")
+                {
+                    add(path, None, false);
+                }
+            }
+            if file(&task, "memory-fixture.py") {
+                add(
+                    task.join("temp/memory-library"),
+                    Some(Kind("合成音频测试样本", "仅统计，核对生成脚本")),
+                    false,
+                );
+            }
+            if file(&task, "render.cjs") && file(&task, "Stage.jsx") && file(&task, "edit.json") {
+                for sub in ["plates", "stage-bundle"] {
+                    add(
+                        task.join(sub),
+                        Some(Kind("视频渲染中间文件", "仅统计，核对成片")),
+                        false,
+                    );
+                }
+            }
+            if file(&task, "native_acl_benchmark.py")
+                || file(&task, "native_acl_benchmark_optimized.py")
+            {
+                for sub in ["native-acl-benchmark-75000", "native-acl-benchmark"] {
+                    add(
+                        task.join(sub),
+                        Some(Kind("压力测试样本", "仅统计，核对测试结果")),
+                        false,
+                    );
+                }
+            }
+        }
     }
     for name in [
         "codex操作目录/cache",
@@ -433,7 +500,14 @@ pub(super) fn development(
             if !eligible_root(scope, &candidate.path, rules) || !seen.insert(key(&candidate.path)) {
                 continue;
             }
-            let Some(mut row) = measure(&candidate, rules, stop, &mut budget) else {
+            let custom = candidate.marker.is_some();
+            let mut bytecode = residue::Bytecode::new(&candidate, rules, live.as_ref());
+            let measured = measure_with(&candidate, rules, stop, &mut budget, |p, m| {
+                if let Some(batch) = &mut bytecode {
+                    batch.visit(p, m, disk, rules);
+                }
+            });
+            let Some(mut row) = measured else {
                 stats.skipped += 1;
                 continue;
             };
@@ -446,6 +520,8 @@ pub(super) fn development(
             }
             let note = if row.kind == tr(CARGO.0) {
                 "保留独有程序、库和正在使用的构建。不要零散删除依赖或指纹。"
+            } else if residue::sample_kind(&row.kind) {
+                "仅统计。需对照生成脚本、测试结果或最终成片，无法仅凭名称核实可重建性。"
             } else {
                 "仅统计空间，不自动删除开发环境或共享依赖。"
             };
@@ -458,6 +534,19 @@ pub(super) fn development(
                 ),
                 ..Default::default()
             });
+            if let Some(batch) = bytecode {
+                for extra in batch.finish(&mut row, scope, disk, stats) {
+                    if !emit(Event::Hit(extra)) {
+                        return Ok(());
+                    }
+                }
+            }
+            if custom {
+                if !emit(Event::Hit(row)) {
+                    return Ok(());
+                }
+                continue;
+            }
             for extra in recoverable::collect(&mut row, scope, disk, rules, stop, live.as_ref()) {
                 if !emit(Event::Hit(extra)) {
                     return Ok(());
@@ -494,7 +583,10 @@ pub(super) fn development(
                     }
                 }
             }
-            if row.bytes > 0 && candidate.path.starts_with(&disk.root) && !emit(Event::Hit(row)) {
+            if (row.bytes > 0 || row.count > 0 && residue::sample_kind(&row.kind))
+                && candidate.path.starts_with(&disk.root)
+                && !emit(Event::Hit(row))
+            {
                 return Ok(());
             }
         }

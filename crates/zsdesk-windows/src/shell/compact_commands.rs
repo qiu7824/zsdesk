@@ -492,7 +492,47 @@ impl Compact {
             }
             idx += 1;
         }
+        // Only explicitly pinned verbs require the complete context.
+        if let Some(layout)=options.quick_layout.as_ref().filter(|_|!options.quick_first) {
+            let requested=layout.iter().filter_map(|entry| match entry {
+                super::menu::QuickMenuCommand::Builtin(key)=>key.strip_prefix("@shell:"),
+                _=>None,
+            }).filter(|key|!key.is_empty() && key.len()<=120).take(64).collect::<Vec<_>>();
+            if !requested.is_empty() {let _=self.pin_commands(menu,idx.saturating_sub(1),&requested);}
+        }
         Ok(last - first + 1)
+    }
+    fn pin_commands(&self,menu:HMENU,mut at:u32,requested:&[&str])->Result<()> {
+        let context=self.full_context()?;
+        let full=self.full.get();
+        let base=self.first.get()+FULL_OFFSET;
+        let count=unsafe{GetMenuItemCount(Some(full))};
+        if !(1..=512).contains(&count) {return Ok(());}
+        let mut hits=HashMap::<String,Option<u32>>::new();
+        for pos in 0..count as u32 {
+            let (i,_)=info(full,pos)?;
+            if !(base..=self.full_last.get()).contains(&i.wID) || !i.hSubMenu.is_invalid()
+                || i.fType.0 & (MFT_SEPARATOR.0|MFT_OWNERDRAW.0)!=0 {continue;}
+            let Some(verb)=super::menu::canonical_verb_at_offset(context,i.wID-base) else{continue;};
+            let key=verb.to_ascii_lowercase();
+            if requested.contains(&key.as_str()) && !COMMANDS.iter().any(|r|r.verb.eq_ignore_ascii_case(&key)) {
+                hits.entry(key).and_modify(|v|*v=None).or_insert(Some(pos));
+            }
+        }
+        for key in requested {
+            let Some(Some(pos))=hits.remove(*key) else{continue;};
+            let (mut row,mut text)=info(full,pos)?;
+            if row.cch==0 || row.cch>256 || !row.hSubMenu.is_invalid() || !(base..=self.full_last.get()).contains(&row.wID)
+                || row.fType.0 & (MFT_SEPARATOR.0|MFT_OWNERDRAW.0)!=0
+                || !super::menu::canonical_verb_at_offset(context,row.wID-base).is_some_and(|v|v.eq_ignore_ascii_case(key)) {continue;}
+            // Keep the current provider ID and state. Never copy callback
+            // payloads, owner-draw data or handles to borrowed submenus.
+            row.fMask=MIIM_ID|MIIM_STRING|MIIM_STATE;
+            row.dwTypeData=PWSTR(text.as_mut_ptr());
+            unsafe{InsertMenuItemW(menu,at,true,&row)}?;
+            at+=1;
+        }
+        Ok(())
     }
     fn full_context(&self) -> Result<&IContextMenu> {
         if self.context.get().is_none() {

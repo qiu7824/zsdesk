@@ -2,8 +2,8 @@
 101 ICON "resources\\zsdesk.ico"
 102 ICON "resources\\cleanup.ico"
 1 VERSIONINFO
-FILEVERSION 0,5,8,0
-PRODUCTVERSION 0,5,8,0
+FILEVERSION 0,5,9,0
+PRODUCTVERSION 0,5,9,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -13,8 +13,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "ZSdesk\0"
       VALUE "ProductName", "ZSdesk\0"
-      VALUE "FileVersion", "0.5.8\0"
-      VALUE "ProductVersion", "0.5.8\0"
+      VALUE "FileVersion", "0.5.9\0"
+      VALUE "ProductVersion", "0.5.9\0"
       VALUE "OriginalFilename", "ZSDesk.exe\0"
     END
   END
@@ -139,22 +139,27 @@ BEGIN
     PUSHBUTTON "Close", 2, 251, 231, 73, 20
 END
 
-330 DIALOGEX 0, 0, 342, 278
+330 DIALOGEX 0, 0, 504, 310
 STYLE 0x80C808C8
 EXSTYLE 0x00000001
 CAPTION "Customize common commands"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT "Menu for", 331, 12, 13, 68, 12
-    COMBOBOX 332, 84, 10, 150, 96, 0x50210003
-    CONTROL "", 333, "SysListView32", 0x5081480D, 12, 33, 222, 184
-    PUSHBUTTON "Move up", 334, 242, 33, 88, 18
-    PUSHBUTTON "Move down", 335, 242, 56, 88, 18
-    PUSHBUTTON "Add command...", 336, 242, 92, 88, 18
-    PUSHBUTTON "Edit command...", 337, 242, 115, 88, 18
-    PUSHBUTTON "Remove", 338, 242, 138, 88, 18
-    PUSHBUTTON "Reset group", 339, 242, 199, 88, 18
-    LTEXT "", 340, 12, 223, 318, 24
-    DEFPUSHBUTTON "Save and enable", 1, 150, 250, 98, 18
-    PUSHBUTTON "Cancel", 2, 254, 250, 76, 18
+    LTEXT "Menu for", 331, 12, 14, 54, 12
+    COMBOBOX 332, 66, 10, 128, 96, 0x50210003
+    CONTROL "", 333, "SysListView32", 0x5081480D, 12, 35, 182, 217
+    PUSHBUTTON "Move up", 334, 202, 35, 88, 18
+    PUSHBUTTON "Move down", 335, 202, 57, 88, 18
+    PUSHBUTTON "Move to icon row", 342, 202, 79, 88, 18
+    PUSHBUTTON "Add separator", 341, 202, 109, 88, 18
+    PUSHBUTTON "Add command...", 336, 202, 131, 88, 18
+    PUSHBUTTON "Edit command...", 337, 202, 153, 88, 18
+    PUSHBUTTON "Remove", 338, 202, 175, 88, 18
+    PUSHBUTTON "Add to Open with", 345, 202, 197, 88, 18
+    PUSHBUTTON "Reset group", 339, 202, 234, 88, 18
+    LTEXT "Menu preview", 343, 305, 14, 187, 12
+    CONTROL "", 344, "Static", 0x5000010D, 300, 29, 193, 226
+    LTEXT "", 340, 12, 258, 480, 20
+    DEFPUSHBUTTON "Save and enable", 1, 310, 281, 98, 19
+    PUSHBUTTON "Cancel", 2, 416, 281, 76, 19
 END

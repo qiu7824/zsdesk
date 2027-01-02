@@ -77,6 +77,7 @@ pub use menu_catalog::{MenuCatalogItem,catalog_item_hidden};
 #[path="drawn_menu.rs"]
 mod drawn_menu;
 pub use drawn_menu::{paint_command_icon,paint_custom_command_icon};
+pub use drawn_menu::paint_menu_preview;
 pub use drawn_menu::{popup_times,reset_popup_times};
 #[path="menu_target.rs"]
 mod menu_target;
@@ -291,6 +292,8 @@ pub(crate) fn public_menu_timings()->(u64,u64){(PUBLIC_BIND_MICROS.with(Cell::ge
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum QuickMenuCommand {
     Builtin(String),
+    Hidden(String),
+    OpenWith { slot: u32, label: String },
     Custom { slot: u32, label: String },
 }
 
@@ -303,6 +306,8 @@ pub struct ContextMenuOptions {
     pub color_scheme: zsdesk_core::model::explorer::ColorScheme,
     #[serde(default)]
     pub quick_first:bool,
+    #[serde(default)]
+    pub hide_shortcuts:bool,
     #[serde(default)]
     pub quick_layout: Option<Vec<QuickMenuCommand>>,
     #[serde(default)]
@@ -321,7 +326,7 @@ pub struct ContextMenuOptions {
     pub show_wps: bool,
 }
 impl Default for ContextMenuOptions {
-    fn default() -> Self { Self { color_scheme: Default::default(),quick_first:false,quick_layout:None,filee:false,pin_folder:None,mark_color:false,native_first_page_apps:None,modern:true,drawn:true,hidden_verbs:Vec::new(),shown_verbs:Vec::new(),show_seven_zip:true,show_wps:true } }
+    fn default() -> Self { Self { color_scheme: Default::default(),quick_first:false,hide_shortcuts:false,quick_layout:None,filee:false,pin_folder:None,mark_color:false,native_first_page_apps:None,modern:true,drawn:true,hidden_verbs:Vec::new(),shown_verbs:Vec::new(),show_seven_zip:true,show_wps:true } }
 }
 /// SHA-256 of the only `Windows.UI.FileExplorer.dll` build whose private
 /// presenter ABI `native/shell_menu.cpp` supports (`kExpectedMenuSha256`).
@@ -556,7 +561,48 @@ pub fn forward_menu_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>
             if let Some(path)=menu_catalog::popup_path(HMENU(active.root as*mut _),popup,&menu){filter_native_menu_at(popup,&menu,&options,&path,false);}
         }
     }
+    if msg==WM_INITMENUPOPUP {
+        let options=context_menu_options();
+        if !options.drawn && options.hide_shortcuts {hide_classic_shortcuts(HMENU(wp.0 as *mut _));}
+    }
     handled
+}
+
+// Touch only the tab-delimited hint on this transient popup. Leave mnemonic
+// markers, native IDs, selection state and third-party owner drawing intact.
+fn hide_classic_shortcuts(menu:HMENU) {
+    use windows::Win32::UI::WindowsAndMessaging::{MENUITEMINFOW,GetMenuItemInfoW,SetMenuItemInfoW,MIIM_FTYPE,MIIM_STRING,MFT_OWNERDRAW,MFT_SEPARATOR};
+    for pos in 0..unsafe{GetMenuItemCount(Some(menu))}.clamp(0,16_384) as u32 {
+        let mut text=[0u16;1024];
+        let mut info=MENUITEMINFOW{cbSize:std::mem::size_of::<MENUITEMINFOW>()as u32,fMask:MIIM_FTYPE|MIIM_STRING,
+            dwTypeData:windows::core::PWSTR(text.as_mut_ptr()),cch:text.len() as u32,..Default::default()};
+        if unsafe{GetMenuItemInfoW(menu,pos,true,&mut info)}.is_err()
+            || info.fType.0&(MFT_OWNERDRAW.0|MFT_SEPARATOR.0)!=0 || info.cch as usize>=text.len()-1 {continue;}
+        if let Some(at)=text[..info.cch as usize].iter().position(|&ch|ch==9).filter(|&i|i>0){
+            text[at]=0;
+            info.dwTypeData=windows::core::PWSTR(text.as_mut_ptr());
+            info.fMask=MIIM_STRING;
+            info.cch=at as u32;
+            let _=unsafe{SetMenuItemInfoW(menu,pos,true,&info)};
+        }
+    }
+}
+
+#[test]
+fn classic_shortcut_visibility_keeps_mnemonics_ids_and_disabled_entries() -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW,MF_STRING};
+    let menu=unsafe{CreatePopupMenu()}?;
+    struct TestMenu(HMENU);
+    impl Drop for TestMenu {fn drop(&mut self){let _=unsafe{DestroyMenu(self.0)};}}
+    let _owner=TestMenu(menu);
+    unsafe {AppendMenuW(menu,MF_STRING|MF_GRAYED,91,windows::core::w!("复制(&C)\tCtrl+C"))?;}
+    hide_classic_shortcuts(menu);
+    let mut text=[0u16;64];
+    let n=unsafe{GetMenuStringW(menu,0,Some(&mut text),MF_BYPOSITION)};
+    assert_eq!(String::from_utf16_lossy(&text[..n as usize]),"复制(&C)");
+    assert_eq!(unsafe{GetMenuItemID(menu,0)},91);
+    assert_ne!(unsafe{GetMenuState(menu,0,MF_BYPOSITION)} & MF_GRAYED.0,0);
+    Ok(())
 }
 
 #[path="host_commands.rs"]mod host_commands;
@@ -853,6 +899,9 @@ impl ShellMenu {
         // Drawn and classic styles return IDs through one guarded dispatch path.
         self.ensure_classic()?;
         let Some(command) = self.track_result(owner,self.hmenu,point,true,false)? else { return Ok(MenuOutcome::Dismissed) };
+        if let Some(slot) = drawn_menu::custom_slot(command, &options) {
+            return Ok(MenuOutcome::QuickCommand(slot));
+        }
         if applications.contains(&command) { return Ok(MenuOutcome::Application(command)); }
         let shift=unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0;let control=unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0;
         self.dispatch_shell_command(owner,command,Some(point),intercept,shift,control,before)
@@ -921,6 +970,7 @@ impl ShellMenu {
         if options.drawn{
             return drawn_menu::track_initialized(owner,menu,point,&self.menu,&options,filter,initialized);
         }
+        if options.hide_shortcuts {hide_classic_shortcuts(menu);}
         let flags = TRACK_POPUP_MENU_FLAGS(TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0 | TPM_LEFTALIGN.0 | TPM_TOPALIGN.0);
         let trace=std::env::var_os("ZSDESK_MENU_TEST_PROBE").is_some();
         if trace{

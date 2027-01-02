@@ -50,6 +50,7 @@ pub(super) fn diagnostic_log(root: &Path, path: &Path) -> bool {
 pub(super) enum Reason {
     Young(u64),
     CurrentLog,
+    RecentLogs,
     ChatDump,
     Disabled,
     CacheIndex,
@@ -60,6 +61,7 @@ impl Reason {
         match self {
             Self::Young(days) => format!("未满 {days} 天，保留"),
             Self::CurrentLog => "当前日志，保留".into(),
+            Self::RecentLogs => "保留最近两份日志".into(),
             Self::ChatDump => "聊天应用转储，仅统计".into(),
             Self::Disabled => "扩展应用规则未开启".into(),
             Self::CacheIndex => "近期缓存仍需使用索引和数据块".into(),
@@ -72,6 +74,7 @@ pub(super) fn tracked(kind: Filter) -> bool {
     matches!(
         kind,
         Filter::Temporary
+            | Filter::WeSing
             | Filter::Web
             | Filter::Log
             | Filter::ChatLog

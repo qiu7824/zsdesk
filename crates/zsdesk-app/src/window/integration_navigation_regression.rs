@@ -8,6 +8,8 @@ mod list_spacing_regression;
 mod folder_rename_regression;
 #[path="dark_folder_regression.rs"]
 mod dark_folder_regression;
+#[path="caption_pixels.rs"]
+mod caption_pixels;
 use anyhow::ensure;
 use std::{ffi::c_void, fs, path::Path, ptr, thread, time::{Duration, Instant}};
 use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};
@@ -46,10 +48,14 @@ fn settled(runner:&Runner)->Result<()> {
     }
 }
 fn create(output:&Path)->Result<Runner> {
+    create_with_scheme(output, None)
+}
+fn create_with_scheme(output:&Path, scheme:Option<zsdesk_core::model::explorer::ColorScheme>)->Result<Runner> {
     unsafe { InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize:size_of::<INITCOMMONCONTROLSEX>()as u32,dwICC:ICC_STANDARD_CLASSES|ICC_BAR_CLASSES }) }.ok()?;
     let folder=output.join("第一层 中文");fs::create_dir_all(&folder)?;
     let mut session=storage::default_session();session.tabs=vec![ExplorerTab::new(1,ShellLocation::Path(folder))];session.active_tab=0;session.next_id=2;
     session.ui.show_preview=false;
+    if let Some(scheme) = scheme { session.ui.appearance.color_scheme=scheme; }
     let slot=Box::new(RefCell::new(Some(WindowState::new(session,output.join("profile/explorer-session.json"),None,false))));
     let instance=HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
     let class=windows::core::w!("ZSDesk.Native.Explorer");
@@ -57,7 +63,15 @@ fn create(output:&Path)->Result<Runner> {
     let hwnd=unsafe { CreateWindowExW(WS_EX_NOACTIVATE,class,windows::core::w!("Navigation integration regression"),
         WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,100,100,1040,720,None,None,Some(instance),Some((&*slot as *const Slot).cast()))? };
     let runner=Runner { hwnd,slot };
+    let dark = runner.slot.borrow().as_ref().unwrap().dark;
     unsafe { runner.slot.borrow_mut().as_mut().unwrap().create(hwnd)?;let _=ShowWindow(hwnd,SW_SHOWNOACTIVATE); }
+    present_first_frame(hwnd, dark, false);
+    if scheme == Some(zsdesk_core::model::explorer::ColorScheme::Dark) {
+        let slot=runner.slot.borrow();
+        let state=slot.as_ref().unwrap();
+        ensure!(dark && state.dark && state.palette.content.r < 96, "wrong initial palette");
+        ensure!(state.surface.is_some(), "first dark frame deferred until message loop");
+    }
     settled(&runner)?;Ok(runner)
 }
 fn path(runner:&Runner)->ShellLocation { runner.slot.borrow().as_ref().unwrap().current_location().clone() }
@@ -634,6 +648,87 @@ fn native_about_reopens_after_menu_and_uses_live_preferences()->Result<()>{
 }
 
 #[test]
+#[ignore="Cold dark window with an isolated profile and no input on a private desktop"]
+fn native_dark_first_show() -> Result<()> {
+    isolated_navigation("dark-start", |root| {
+        unsafe { OleInitialize(None)?; }
+        let _apt = Apartment;
+        let runner = create_with_scheme(root, Some(zsdesk_core::model::explorer::ColorScheme::Dark))?;
+        let slot = runner.slot.borrow();
+        let state = slot.as_ref().unwrap();
+        ensure!(state.dark && state.native_theme_dark == Some(true));
+        ensure!(navigation::window_text(runner.hwnd) == "第一层 中文");
+        Ok(serde_json::json!({"dark_before_first_pump":true, "folder_title":true}))
+    })
+}
+
+#[test]
+#[ignore="Local ZIP navigation and a native drop between generated folders on a private desktop"]
+fn native_local_archive_and_view_drop() -> Result<()> {
+    use windows::Win32::{
+        Foundation::POINTL,
+        System::{Com::IDataObject, Ole::DROPEFFECT_MOVE, SystemServices::{MK_LBUTTON, MK_SHIFT}},
+        UI::Shell::SVGIO_SELECTION,
+    };
+    isolated_navigation("archive-drop", |root| {
+        unsafe { OleInitialize(None)?; }
+        let _apt = Apartment;
+        let case = root.join(format!("local-{}", std::process::id()));
+        fs::create_dir(&case)?;
+        let source = case.join("测试 来源");
+        let destination = source.join("测试 目标");
+        fs::create_dir(&source)?;
+        fs::create_dir(&destination)?;
+        let file = source.join("普通文件.txt");
+        fs::write(&file, b"ZSDesk local drop fixture")?;
+        let archive = zsdesk_windows::archive::compress_zip(std::slice::from_ref(&file))?;
+        let runner = create(&case)?;
+        go(&runner, &source)?;
+        go(&runner, &archive)?;
+        pump(runner.hwnd, 300);
+        {
+            let slot = runner.slot.borrow();
+            let browser = slot.as_ref().unwrap().browser.as_ref().unwrap();
+            ensure!(browser.settled_item_count() == Some(1), "local ZIP contents did not load");
+        }
+        go(&runner, &source)?;
+        pump(runner.hwnd, 300);
+        let data: IDataObject = {
+            let slot = runner.slot.borrow();
+            let browser = slot.as_ref().unwrap().browser.as_ref().unwrap();
+            browser.select_child(file.file_name().unwrap())?;
+            unsafe { browser.current_view()?.GetItemObject(SVGIO_SELECTION)? }
+        };
+        // Drop on the folder item in the source view. Navigating this same
+        // tab before DragEnter destroys the source of the delayed IDataObject.
+        let target = zsdesk_windows::desktop::folder_drop_target(runner.hwnd, &destination)?;
+        let mut point = POINT { x: 100, y: 100 };
+        unsafe { ClientToScreen(view(&runner)?, &mut point) }.ok()?;
+        let point = POINTL { x: point.x, y: point.y };
+        let mut effect = DROPEFFECT_MOVE;
+        unsafe {
+            target.DragEnter(&data, MK_LBUTTON | MK_SHIFT, point, &mut effect)?;
+            effect = DROPEFFECT_MOVE;
+            target.DragOver(MK_LBUTTON | MK_SHIFT, point, &mut effect)?;
+            if !effect.contains(DROPEFFECT_MOVE) {
+                target.DragLeave()?;
+                anyhow::bail!("native folder declined the local move: {effect:?}");
+            }
+            effect = DROPEFFECT_MOVE;
+            target.Drop(&data, MK_SHIFT, point, &mut effect)?;
+        }
+        let end = Instant::now() + Duration::from_secs(8);
+        let moved = destination.join(file.file_name().unwrap());
+        while file.exists() || !moved.exists() {
+            ensure!(Instant::now() < end, "local drop did not complete");
+            pump(runner.hwnd, 25);
+        }
+        ensure!(fs::read(moved)? == b"ZSDesk local drop fixture");
+        Ok(serde_json::json!({"local_zip":true, "native_view_move":true}))
+    })
+}
+
+#[test]
 #[ignore="Private desktop with generated images and video, no user folders or input"]
 fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
     isolated_navigation("organizer",|root|{
@@ -672,7 +767,8 @@ fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
         pump(runner.hwnd,300);
         {
             let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
-            for index in 0..6{
+            ensure!(navigation::window_text(runner.hwnd) == "media", "folder title includes extra text");
+            for index in 0..9{
                 let (_,rect)=state.organizer.sort_hint(index);
                 ensure!(!rect.is_empty() && state.chrome_hit(rect.x+rect.width/2,rect.y+rect.height/2)==Hit::QuickSort(index),
                     "missing button {index}, row={:?}",state.layout.command_row);
@@ -682,7 +778,7 @@ fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
             let saved=storage::load(&state.config_path)?;
             ensure!(saved.ui.pinned_folders.contains(&pin)&&saved.ui.folder_color_marks&&saved.ui.media_resolution,"settings not persisted");
             ensure!(size_units::find_list(state.view_hwnd).is_some(),"no renderer for label colors");
-            state.sort_media(true);
+            state.sort_media(media_sort::Field::Resolution, true);
         }
         let ordered=|expected:[&str;3]|->Result<()>{
             let end=Instant::now()+Duration::from_secs(12);
@@ -691,10 +787,10 @@ fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
                 let slot=runner.slot.borrow();let state=slot.as_ref().unwrap();
                 let names=state.browser.as_ref().unwrap().item_paths_limit(110).into_iter().filter_map(|s|{
                     let leaf=Path::new(&s).file_name()?.to_str()?.to_string();
-                    (["A.png","B.mp4","C.png"].contains(&leaf.as_str())).then_some(leaf)
+                    expected.contains(&leaf.as_str()).then_some(leaf)
                 }).collect::<Vec<_>>();
                 if names==expected{return Ok(());}
-                ensure!(Instant::now()<end,"resolution mismatch, got {names:?} expected {expected:?}, status {}",state.status);
+                ensure!(Instant::now()<end,"media order mismatch, got {names:?} expected {expected:?}, status {}",state.status);
             }
         };
         ordered(["C.png","B.mp4","A.png"])?;
@@ -707,7 +803,9 @@ fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
             let cm:IColumnManager=shell.cast()?;
             let mut columns=vec![windows::Win32::Foundation::PROPERTYKEY::default();unsafe{cm.GetColumnCount(CM_ENUM_VISIBLE)}? as usize];
             unsafe{cm.GetColumns(CM_ENUM_VISIBLE,&mut columns)}?;
-            ensure!(columns.contains(&media_sort::DIMENSIONS),"dimensions column missing");
+            for key in media_sort::COLUMNS {
+                ensure!(columns.iter().filter(|&&k| k == key).count() == 1, "missing or repeated media column {key:?}");
+            }
             ensure!(unsafe{view.GetSortColumnCount()}? >= 2,"numeric width/height sort missing");
         }
         {
@@ -715,17 +813,38 @@ fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
             state.quick_sort(5);
         }
         ordered(["A.png","B.mp4","C.png"])?;
+        // The extended fixture contains 9, 23.976 and 30 fps clips and
+        // dimensions whose width and height orders run in opposite directions.
+        let extended = media.join("D.mp4").is_file() && media.join("E.mp4").is_file();
+        for (index,field) in media_sort::Field::ALL.into_iter().enumerate().skip(1) {
+            for asc in [true, false] {
+                {
+                    let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+                    state.quick_sort(5 + index);
+                    ensure!(state.media.order() == Some((field,asc)), "incorrect {field:?} order, status {}",state.status);
+                }
+                if extended {
+                    let mut names = match field {
+                        media_sort::Field::FrameRate => ["E.mp4","B.mp4","D.mp4"],
+                        media_sort::Field::Height => ["A.png","B.mp4","C.png"],
+                        _ => ["C.png","B.mp4","A.png"],
+                    };
+                    if !asc { names.reverse(); }
+                    ordered(names)?;
+                }
+            }
+        }
         {
             let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
             state.mark_folder(pin,true);
             ensure!(state.organizer.bar.is_empty(),"unpin left an empty band");
             state.browser.as_ref().unwrap().set_sort(zsdesk_windows::shell::commands::Column::Name,true)?;
             state.refresh_sort_buttons();
-            ensure!(!state.media.enabled(),"native header change left media sorting active");
+            ensure!(state.media.order().is_none(),"native header change left media sorting active");
             state.quick_sort(0);
             ensure!(state.browser.as_ref().unwrap().sort()==Some((zsdesk_windows::shell::commands::Column::Name,false)),"name shortcut did not reverse order");
         }
-        Ok(serde_json::json!({"mixed_media":true,"ascending_and_descending":true,"pin_restore":true,"color_list":true}))
+        Ok(serde_json::json!({"mixed_media":true,"ascending_and_descending":true,"frame_rate_order":extended,"pin_restore":true,"color_list":true}))
     })
 }
 #[test]

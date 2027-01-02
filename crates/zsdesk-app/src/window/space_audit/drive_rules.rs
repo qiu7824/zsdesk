@@ -269,6 +269,8 @@ pub(super) fn definitions(scope: &Path, rules: &Rules, example: bool) -> Vec<Rul
     ] {
         push(&mut out, scope, scope, path, title, Filter::Log, owners, 0);
     }
+    push(&mut out, scope, scope, "WeSingCache/Log/WeSing", "全民 K 歌历史日志",
+         Filter::WeSing, &["wesing", "qmkge", "qqmusic", "kge"], 0);
     // Always isolate the current user and the selected fixed volume.
     if let Some(local) = dirs::data_local_dir().filter(|x| inside(scope, x)) {
         for (rel, label, kind, owners, depth) in [

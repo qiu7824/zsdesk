@@ -12,6 +12,8 @@ use windows::Win32::{
 };
 #[path = "drive_rules.rs"]
 mod catalog;
+#[path = "build_residue.rs"]
+pub(super) mod residue;
 #[path = "chat.rs"]
 pub(super) mod chat;
 #[path = "drive_discovery.rs"]
@@ -105,6 +107,8 @@ struct Rule {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Filter {
+    Bytecode,
+    WeSing,
     Temporary,
     Log,
     ChatLog,
@@ -132,6 +136,8 @@ impl Filter {
             || matches!(
                 self,
                 Self::Setup
+                    | Self::Bytecode
+                    | Self::WeSing
                     | Self::ChatLog
                     | Self::Shaders
                     | Self::VsPackage
@@ -206,6 +212,8 @@ impl Plan {
             Filter::NugetHttp => "下次还原 NuGet 包可能需要重新联网下载。",
             Filter::DotNet => "下次构建可能需要重新生成 .NET 中间缓存。",
             Filter::CMake => "请确认不再需要旧的 CMake 配置诊断日志。",
+            Filter::Bytecode => "仅回收有对应源码的旧字节码。下次运行 Python 时会重新编译。",
+            Filter::WeSing => "保留最近两份全民 K 歌日志。请确认无需排查更早的故障。",
             _=>"旧网页缓存会在下次访问时重新下载。",
         })
     }
@@ -334,6 +342,8 @@ fn shader(dir: &Path, p: &Path) -> bool {
 }
 fn within_rule(rule: &Rule, p: &Path) -> bool {
     match rule.kind {
+        Filter::Bytecode => residue::python_source(p).is_some(),
+        Filter::WeSing => residue::wesing_log(&name(p)) && p.parent() == Some(&rule.root),
         Filter::DotNet => {
             name(&rule.root) == "obj"
                 && file(&rule.root, "project.assets.json")
@@ -355,6 +365,9 @@ fn within_rule(rule: &Rule, p: &Path) -> bool {
     }
 }
 fn payload_header(p: &Path, file: &fs::File, kind: Filter) -> bool {
+    if kind == Filter::Bytecode {
+        return residue::bytecode_header(file);
+    }
     if kind == Filter::ObsCrash && name(p).ends_with(".dmp") {
         return payload_header(p, file, Filter::Dump);
     }
@@ -405,7 +418,8 @@ fn match_file(kind: Filter, p: &Path, m: &fs::Metadata, rules: &Rules) -> Option
     let recent = u64::from(rules.recent_days).max(14);
     let minimum = match kind {
         Filter::Temporary | Filter::Shaders => 7,
-        Filter::Log | Filter::ChatLog | Filter::Web | Filter::ObsLog | Filter::GradleLog => recent,
+        Filter::Log | Filter::ChatLog | Filter::Web | Filter::ObsLog | Filter::GradleLog | Filter::WeSing => recent,
+        Filter::Bytecode => recent.max(30),
         Filter::Dump
         | Filter::AdobeMedia
         | Filter::ObsCrash
@@ -417,6 +431,8 @@ fn match_file(kind: Filter, p: &Path, m: &fs::Metadata, rules: &Rules) -> Option
         Filter::Icon | Filter::CadRecovery | Filter::View | Filter::Packages => 0,
     };
     let recognized = match kind {
+        Filter::Bytecode => n.ends_with(".pyc"),
+        Filter::WeSing => residue::wesing_log(&n),
         Filter::Log => rotated_log(&n) && !n.contains("crash"),
         Filter::ChatLog => true, // checked against the exact directory and name by within_rule
         Filter::Temporary => {
@@ -573,6 +589,9 @@ fn inventory(
     let mut sample = None;
     let mut largest = 0;
     let active = rule.kind.actionable() && busy(rule, live);
+    let keep_logs = if rule.kind == Filter::WeSing {
+        Some(residue::recent_logs(root, stop)?)
+    } else { None };
     while let Some((dir, depth)) = todo.pop() {
         if stop.load(Ordering::Relaxed) {
             return None;
@@ -654,6 +673,10 @@ fn inventory(
                 }
                 continue;
             };
+            if keep_logs.as_ref().is_some_and(|keep| keep.contains(&p)) {
+                retained.record(Reason::RecentLogs, &p, m.len(), days);
+                continue;
+            }
             if let Some(why) = hold {
                 recent |= rule.kind == Filter::Web;
                 if retention::tracked(rule.kind) {
@@ -772,6 +795,8 @@ fn inventory(
             Filter::NugetHttp => "还原依赖时可能需联网",
             Filter::DotNet => "下次构建需重新生成",
             Filter::CMake => "请确认无需旧配置日志",
+            Filter::WeSing => "保留最近两份日志",
+            Filter::Bytecode => "下次运行时重新编译",
             _ => "仅旧网页缓存，保留近期文件",
         }
     } else {
@@ -893,6 +918,18 @@ pub(super) fn apply_plan(
                 "目录受保护或磁盘已变化"
             );
             let (file, current) = open_file(path, true)?;
+            // Keep the source open without sharing writes or deletion until
+            // the associated cache entry has actually reached the bin.
+            let _source = if spec.kind == Filter::Bytecode {
+                let source = residue::python_source(path).context("缺少对应的 Python 源码")?;
+                ensure!(residue::source_allowed(&source, rules) && residue::python_root(&spec.root, rules),
+                    "源码或环境已变化");
+                Some(open_file(&source, false)?.0)
+            } else { None };
+            if spec.kind == Filter::WeSing {
+                ensure!(residue::recent_logs(&spec.root, stop)
+                    .is_some_and(|keep| !keep.contains(path)), "保留最近两份日志");
+            }
             ensure!(
                 &current == stamp
                     && within_rule(spec, path)
@@ -1110,7 +1147,7 @@ fn execute(
         }
     }
     if !publish(Event::Progress(stats.scanned)) { return Ok(()); }
-    let (file_roots, dev_roots) = discovery::roots(scope, rules, example);
+    let (file_roots, dev_roots) = discovery::roots(scope, rules, example, stop);
     // A size-only hint must not mask a verified duplicate/ZIP action.
     let mut large_hints = Vec::new();
     if !example {

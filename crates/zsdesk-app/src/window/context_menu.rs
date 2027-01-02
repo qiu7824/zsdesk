@@ -44,7 +44,6 @@ struct OwnerPreferences {
     profile: PathBuf,
     normal: bool,
     results: Option<bool>,
-    pinned: Option<Vec<PathBuf>>,
 }
 impl WindowState{
     pub(super) fn menu_source_preferences(&self,source:usize)->windows::core::Result<SourcePreferences>{
@@ -53,7 +52,7 @@ impl WindowState{
     }
 }
 struct Session{generation:u64,identity:super::pane_input::Identity,view_window:HWND,foreground:HWND,view:IShellView,pidls:Vec<Vec<u8>>,folder:Option<PathBuf>,background:Option<Vec<u8>>,client:Client,catalog:bool,input:Option<super::global_search::InputWatch>,visual:Option<VisualSelection>,invocation_authorized:bool,point:POINT,started:std::time::Instant,loading_notified:bool,mode:WorkerMode,extended:bool,
-    quick_commands:Vec<zsdesk_core::model::explorer::CustomCommand>,filee:bool}
+    quick_commands:Vec<zsdesk_core::model::explorer::QuickMenuAction>,filee:bool}
 thread_local!{static ACTIVE:RefCell<HashMap<isize,Session>>=RefCell::new(HashMap::new());}
 thread_local!{static GENERATIONS:RefCell<HashMap<isize,u64>>=RefCell::new(HashMap::new());static NEXT:Cell<u64>=const{Cell::new(1)};}
 fn generation(owner:HWND)->Option<u64>{GENERATIONS.with(|generations|generations.borrow().get(&(owner.0 as isize)).copied())}
@@ -281,14 +280,10 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
         let pointer=unsafe{GetWindowLongPtrW(owner,GWLP_USERDATA)}as*const Slot;
         if pointer.is_null(){return Ok(());}
         unsafe{&*pointer}.try_borrow().ok().and_then(|slot|slot.as_ref().map(|state|{
-            let ui=&state.session.ui;
-            let normal=state.picker.is_none();
-            let pin=normal && !new && !catalog && pidls.len()==1;
             OwnerPreferences {
                 profile:state.config_path.clone(),
-                normal,
+                normal:state.picker.is_none(),
                 results:state.menu_source_is_results(identity.source),
-                pinned:pin.then(||ui.pinned_folders.clone()),
             }
         }))
     };
@@ -303,20 +298,12 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
         && snapshot.as_ref().is_some_and(|s|super::filee::menu_enabled(&s.profile));
     options.filee=filee;
     let mut quick_commands=Vec::new();
-    if options.quick_first && !new && !catalog && !extended {
+    if (options.quick_first || options.drawn) && !new && !catalog && !extended {
         if let Some(layouts)=settings.map(|s|s.quick_layouts) {
             if !layouts.files.is_empty() || !layouts.folder.is_empty() || !layouts.background.is_empty() {
                 let selected_folder=selected_paste_destination(&pidls).is_some();
                 let can_run=normal && folder.as_ref().is_some_and(|path|path.is_absolute());
                 quick_commands=super::context_layout::prepare(&mut options,layouts,pidls.is_empty(),selected_folder,can_run);
-            }
-        }
-    }
-    if !new && !catalog && pidls.len()==1 {
-        if let Some(prefs)=snapshot.filter(|s|s.normal) {
-            if let (Some(pinned),Some(path))=(prefs.pinned,selected_paste_destination(&pidls).filter(|p|p.file_name().is_some())) {
-                options.mark_color=true;
-                options.pin_folder=Some(pinned.iter().any(|p|crate::explorer_forwarder::same_path(p,&path)));
             }
         }
     }
@@ -394,7 +381,7 @@ pub(super) fn poll(owner:HWND){
     let created=session.client.take_created();
     let catalog=session.client.take_catalog();
     let created_any=!created.is_empty();
-    let valid=if layout.is_some()||matches!(&result,Some(Ok(MenuOutcome::QuickCommand(_)|MenuOutcome::Filee|MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::Rename|MenuOutcome::Open|MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::PinInExplorer|MenuOutcome::PinTaskbar|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::ChooseApplication|MenuOutcome::Share|MenuOutcome::Delete{..}))){
+    let valid=if layout.is_some()||matches!(&result,Some(Ok(MenuOutcome::QuickCommand(_)|MenuOutcome::Filee|MenuOutcome::Rename|MenuOutcome::Open|MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::PinInExplorer|MenuOutcome::PinTaskbar|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::ChooseApplication|MenuOutcome::Share|MenuOutcome::Delete{..}))){
         same_selection(&session.view,&session.pidls,&session.folder,&session.background,session.input.as_ref())
             &&current(owner,generation)&&live_source(owner,window,identity)
     }else{true};
@@ -413,7 +400,10 @@ pub(super) fn poll(owner:HWND){
         }
     }
     match result{
-        Some(Ok(_)) if session.catalog=>{super::pane_input::post(owner,identity,super::pane_input::Intent::ContextCatalog(catalog));},
+        Some(Ok(_)) if session.catalog=>{
+            let group=super::context_layout::Group::for_selection(pidls.is_empty(),selected_paste_destination(pidls).is_some());
+            super::pane_input::post(owner,identity,super::pane_input::Intent::ContextCatalog(catalog,group));
+        },
         None=>{
             if !session.loading_notified&&session.client.preparing()&&session.started.elapsed()>=std::time::Duration::from_millis(250){
                 session.loading_notified=true;super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(zsdesk_core::i18n::text("正在加载右键菜单…").into()));
@@ -457,11 +447,6 @@ pub(super) fn poll(owner:HWND){
             // The owning view receives IFileOperation's exact destination and
             // can select it even after the isolated menu process has exited.
             super::pane_input::post(owner, identity, super::pane_input::Intent::Action(Command::NewFolder.id() as usize));
-        }
-        Some(Ok(action @ (MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor))) if valid=>{
-            if let Some(path)=selected_paste_destination(&session.pidls){
-                super::pane_input::post(owner,identity,super::pane_input::Intent::MarkFolder(path,action==MenuOutcome::ToggleFolderPin));
-            }
         }
         Some(Ok(action @ (MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere))) if valid&&session.pidls.len()==1=>{
             if let Some(path)=selected_paste_destination(&session.pidls){

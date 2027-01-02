@@ -792,7 +792,7 @@ impl WindowState {
         let group = browser.group().map(to_key);
         let anchor = self.layout.command_rect(CommandId::Sort);
         let mut spec=menus::sort_menu(current.map(|(c, a)| (to_key(c), a)), group);
-        if let Some(asc)=self.media.ascending() {
+        if let Some((_, asc))=self.media.order() {
             for item in &mut spec.items {
                 if let MenuItemSpec::Command{checked,command:menus::UiCommand::Custom{id,..},..}=item {
                     *checked=if asc{id=="sort-asc"}else{id=="sort-desc"};
@@ -808,13 +808,21 @@ impl WindowState {
         spec.items.push(menus::entry(zsdesk_core::i18n::text("计算并按总大小排序"),"folder-size-sort",ordinary,false));
         spec.items.push(menus::entry(zsdesk_core::i18n::text("文件夹大小概览…"),"folder-size-ranking",ordinary,false));
         if self.session.ui.media_resolution && ordinary {
-            spec.items.insert(5,menus::entry(zsdesk_core::i18n::text("分辨率"),"sort-resolution",true,self.media.enabled()));
+            let at = menus::SORT_KEYS.len();
+            spec.items.splice(at..at, media_sort::Field::ALL.map(|field| {
+                menus::entry(zsdesk_core::i18n::text(field.label()), field.command(), true,
+                    self.media.order().is_some_and(|(current, _)| current == field))
+            }));
         }
         let choice = popup(self.hwnd, &spec, anchor);
-        if matches!(choice.as_deref(),Some("sort-resolution")) ||
-            (self.media.enabled() && matches!(choice.as_deref(),Some("sort-asc"|"sort-desc"))) {
-            let asc=match choice.as_deref(){Some("sort-asc")=>true,Some("sort-desc")=>false,_=>!self.media.ascending().unwrap_or(false)};
-            self.sort_media(asc);return;
+        if let Some(field) = media_sort::Field::ALL.into_iter().find(|f| Some(f.command()) == choice.as_deref()) {
+            let asc = !self.media.order().is_some_and(|order| order == (field, true));
+            self.sort_media(field, asc);
+            return;
+        }
+        if let (Some((field, _)), Some(id @ ("sort-asc" | "sort-desc"))) = (self.media.order(), choice.as_deref()) {
+            self.sort_media(field, id == "sort-asc");
+            return;
         }
         if choice.as_deref().is_some_and(|id|id.starts_with("sort-")||matches!(id,"design-view"|"apply-view-preset"|"folder-size-sort")){
             self.media.cancel();
@@ -1125,7 +1133,10 @@ impl WindowState {
                 Ok(())=>self.show_message(zsdesk_core::i18n::text("下次普通启动使用默认配置目录").into()),
                 Err(error)=>self.show_message(error.to_string()),
             },
-            Some("diagnostics")=>if let Err(error)=diagnostics::show(self.hwnd){self.show_message(zsdesk_core::tr_format!("无法打开诊断日志：{error}", error=error));},
+            Some("diagnostics")=>{
+                let selected = self.browser.as_ref().and_then(|b| b.first_selected_path());
+                if let Err(error)=diagnostics::show(self.hwnd,selected){self.show_message(zsdesk_core::tr_format!("无法打开诊断日志：{error}", error=error));}
+            }
             Some("quick-search-shortcut" | "shortcuts-global") => match crate::quick_search::shortcut::edit(self.hwnd,&self.config_path) {
                 Ok(Some(message))=>self.show_message(message), Err(error)=>self.show_message(error.to_string()), _=>{}
             },

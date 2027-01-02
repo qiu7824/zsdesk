@@ -27,6 +27,45 @@ use windows::{
     },
 };
 const TIMER: usize = 0x50494e;
+
+// PinnedFill is the interior of Pinned. Draw both layers on the same
+// baseline with the font's natural width, including at fractional DPI.
+fn pin_font(dpi: u32) -> HFONT {
+    let mut font = LOGFONTW {
+        lfHeight: -scale(11, dpi),
+        lfQuality: ANTIALIASED_QUALITY,
+        ..Default::default()
+    };
+    for (unit, ch) in font
+        .lfFaceName
+        .iter_mut()
+        .zip("Segoe MDL2 Assets".encode_utf16())
+    {
+        *unit = ch;
+    }
+    unsafe { CreateFontIndirectW(&font) }
+}
+
+fn draw_pin(dc: HDC, x: i32, y: i32, dpi: u32) {
+    let half = scale(8, dpi);
+    let mut bounds = RECT {
+        left: x - half,
+        top: y - half,
+        right: x + half,
+        bottom: y + half,
+    };
+    for glyph in [0xe842, 0xe840] {
+        unsafe {
+            DrawTextW(
+                dc,
+                &mut [glyph],
+                &mut bounds,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            )
+        };
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pins {
     profile: RefCell<Option<PathBuf>>,
@@ -443,7 +482,6 @@ impl Pins {
             return;
         }
         let dpi = unsafe { GetDpiForWindow(w) };
-        let s = |x: i32| x.signum() * scale(x.abs(), dpi);
         unsafe {
             let prev = SaveDC(dc);
             if prev == 0 {
@@ -462,10 +500,14 @@ impl Pins {
             } else {
                 COLORREF(0x858585)
             };
-            SelectObject(dc, GetStockObject(DC_PEN));
-            SelectObject(dc, GetStockObject(DC_BRUSH));
-            SetDCPenColor(dc, ink);
-            SetDCBrushColor(dc, ink);
+            let font = pin_font(dpi);
+            if font.is_invalid() {
+                let _ = RestoreDC(dc, prev);
+                return;
+            }
+            SelectObject(dc, font.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, ink);
             for row in rows {
                 let Some(r) = rect(w, row.node) else {
                     continue;
@@ -473,29 +515,15 @@ impl Pins {
                 if r.bottom <= 0 || r.top >= client.bottom {
                     continue;
                 }
-                let x = client.right - s(14);
-                let y = (r.top + r.bottom) / 2;
-                // A solid diagonal pushpin, using the tree's own light/dark
-                // background even when the app differs from the system theme.
-                let pts = [
-                    (0, -5),
-                    (5, 0),
-                    (4, 0),
-                    (1, 3),
-                    (1, 5),
-                    (-5, -1),
-                    (-3, -1),
-                    (0, -4),
-                ]
-                .map(|(dx, dy)| POINT {
-                    x: x + s(dx),
-                    y: y + s(dy),
-                });
-                let _ = Polygon(dc, &pts);
-                let _ = MoveToEx(dc, x - s(1), y + s(1), None);
-                let _ = LineTo(dc, x - s(6), y + s(6));
+                draw_pin(
+                    dc,
+                    client.right - scale(14, dpi),
+                    (r.top + r.bottom) / 2,
+                    dpi,
+                );
             }
             let _ = RestoreDC(dc, prev);
+            let _ = DeleteObject(font.into());
         }
     }
     pub(super) fn message(&self, w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -586,6 +614,49 @@ impl Pins {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_pin_ink_stays_square_at_fractional_scaling() {
+        let surface = crate::gfx::Surface::new(64, 64).unwrap();
+        for dpi in [96, 120, 144, 168, 192] {
+            unsafe {
+                let dc = surface.dc;
+                let font = pin_font(dpi);
+                assert!(!font.is_invalid());
+                let old = SelectObject(dc, font.into());
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: 64,
+                        bottom: 64,
+                    },
+                    HBRUSH(GetStockObject(WHITE_BRUSH).0),
+                );
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, COLORREF(0x858585));
+                draw_pin(dc, 32, 32, dpi);
+                SelectObject(dc, old);
+                let _ = DeleteObject(font.into());
+                let _ = GdiFlush();
+                let (mut left, mut top, mut right, mut bottom) = (64, 64, 0, 0);
+                for y in 0..64 {
+                    for x in 0..64 {
+                        if GetPixel(dc, x, y).0 & 255 < 230 {
+                            left = left.min(x);
+                            right = right.max(x);
+                            top = top.min(y);
+                            bottom = bottom.max(y);
+                        }
+                    }
+                }
+                assert!(
+                    right - left >= scale(7, dpi) && (right - left).abs_diff(bottom - top) <= 1,
+                    "dpi={dpi}, ink=({left},{top})..({right},{bottom})"
+                );
+            }
+        }
+    }
     #[test]
     fn real_paths_disambiguate_translated_and_duplicate_names() {
         let pins = vec![

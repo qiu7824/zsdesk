@@ -158,8 +158,7 @@ impl WindowState {
     fn paint_strip(&self, cv: &Canvas, icons: &[Option<ID2D1Bitmap>]) {
         let p = &self.palette;
         let strip = rf(self.layout.strip);
-        // With a system material, transparent pixels expose the DWM backdrop; otherwise use the
-        // Windows 11 tab-strip tint. DWM draws the caption buttons above either.
+        // Transparent pixels expose the material and the system caption underneath.
         cv.clear_rect(strip);
         // Fullscreen has no extended DWM frame: transparent pixels otherwise
         // become black and hide the dark caption glyphs.
@@ -169,6 +168,13 @@ impl WindowState {
                 if let Some([min, _, close]) = self.caption_buttons() {
                     cv.clear_rect(rf(LayoutRect::new(min.x,min.y,close.right()-min.x,close.height)));
                 }
+            }
+        } else if !native_caption(self.hwnd) {
+            // Mask the underlying DWM glyphs and the last native hover frame.
+            // The rest of the Mica/Acrylic tab strip stays transparent.
+            if let Some([min, _, close]) = self.caption_buttons() {
+                let left = min.x - frame_size(self.dpi).0;
+                cv.fill(rf(LayoutRect::new(left, 0, close.right()-left, self.layout.strip.height)), c(p.strip));
             }
         }
         let text = if self.active { c(p.text) } else { c(p.text_secondary) };
@@ -271,7 +277,7 @@ impl WindowState {
         if !native_caption(self.hwnd) { self.paint_caption_buttons(cv, text); }
     }
 
-    /// Windows 11 caption buttons drawn over the opaque strip (DWM still hit-tests them).
+    /// The hit targets and painted buttons share the same physical DPI.
     fn paint_caption_buttons(&self, cv: &Canvas, text: Color) {
         let Some(buttons) = self.caption_buttons() else { return };
         let (hover, pressed) = caption_visual(self.hwnd);
@@ -288,7 +294,7 @@ impl WindowState {
                     cv.fill(r, if pressed { c(self.palette.pressed) } else { c(self.palette.hover) });
                 }
             }
-            cv.glyph(g, r, self.sf(10.0), color);
+            cv.glyph(g, r, 10.0 * self.dpi as f32 / 96.0, color);
         }
     }
 

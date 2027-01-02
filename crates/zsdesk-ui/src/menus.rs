@@ -243,7 +243,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
         file_list_layout(ui),
         submenu(zsdesk_core::i18n::text("排序与文件夹标记"),vec![
             entry(zsdesk_core::i18n::text("命令栏显示快捷排序"),"quick-sort-bar",true,ui.quick_sort_bar),
-            entry(zsdesk_core::i18n::text("图片与视频分辨率排序"),"media-resolution",true,ui.media_resolution),
+            entry(zsdesk_core::i18n::text("媒体排序（分辨率、宽度、高度、帧率）"),"media-resolution",true,ui.media_resolution),
             MenuItemSpec::Separator,
             entry(zsdesk_core::i18n::text("置顶常用文件夹"),"folder-pin-bar",true,ui.folder_pin_bar),
             entry(zsdesk_core::i18n::text("在列表中显示颜色标记"),"folder-color-marks",true,ui.folder_color_marks),
@@ -606,8 +606,9 @@ pub fn context_menu_settings_menu_for(options: &ContextMenuPreferences, _modern_
     menu(vec![
         modern,
         entry(zsdesk_core::i18n::text("Windows 10 经典风格"), "context-menu-original", true, original),
+        entry(zsdesk_core::i18n::text("显示快捷键"), "context-menu-show-shortcuts", true, !options.hide_shortcuts),
         entry(zsdesk_core::i18n::text("优先显示常用命令"), "context-menu-quick-first", true, options.quick_first),
-        item(zsdesk_core::i18n::text("自定义常用命令…"),"manage-quick-layout"),
+        item(zsdesk_core::i18n::text("自定义右键菜单…"),"manage-quick-layout"),
         item(zsdesk_core::i18n::text("管理此处的完整右键菜单…"),"manage-context-commands"),
         item(zsdesk_core::i18n::text("管理应用扩展…"),"manage-native-first-page"),
         MenuItemSpec::Separator,
@@ -629,6 +630,7 @@ pub fn apply_context_menu_setting(options: &mut ContextMenuPreferences, choice: 
         "context-menu-original" => options.mode = ContextMenuMode::Original,
         "context-menu-windows11" => options.mode = ContextMenuMode::Windows11,
         "context-menu-quick-first" => options.quick_first = !options.quick_first,
+        "context-menu-show-shortcuts" => options.hide_shortcuts = !options.hide_shortcuts,
         "context-menu-drawn-windows11" => options.mode = ContextMenuMode::DrawnWindows11,
         "context-menu-defaults" => *options = ContextMenuPreferences::default(),
         "context-action-cut-copy-paste" => options.show_cut_copy_paste = !options.show_cut_copy_paste,
@@ -1200,7 +1202,7 @@ mod tests {
         let spec = context_menu_settings_menu_for(&options, false);
         let checked: Vec<_> = spec.items.iter().filter_map(|item| match item {
             MenuItemSpec::Command { checked: true, command: UiCommand::Custom { id, .. }, .. } => Some(id.as_str()), _ => None }).collect();
-        assert_eq!(checked, ["context-menu-windows11"]);
+        assert_eq!(checked, ["context-menu-windows11","context-menu-show-shortcuts"]);
         assert_eq!(options.mode,ContextMenuMode::Windows11);
         let available=nested_ids(&spec);
         for style in ["context-menu-windows11","context-menu-original"]{assert!(available.contains(&style.to_string()));}
@@ -1211,6 +1213,19 @@ mod tests {
         assert!(nested_ids(&spec).contains(&"manage-native-first-page".to_string()), "extensions are configurable without opening a file menu");
     }
 
+    #[test]
+    fn context_shortcuts_toggle_only_the_display_and_survive_style_changes() {
+        let mut prefs=ContextMenuPreferences::default();
+        prefs.hidden_commands.push("verb:edit".into());
+        for (id,expected) in [("context-menu-show-shortcuts",false),("context-menu-original",false),
+            ("context-menu-windows11",false),("context-menu-show-shortcuts",true)] {
+            assert!(apply_context_menu_setting(&mut prefs,id));
+            assert_eq!(prefs.hidden_commands,["verb:edit"]);
+            let menu=context_menu_settings_menu(&prefs);
+            assert!(menu.items.iter().any(|row|matches!(row,MenuItemSpec::Command{
+                checked,command:UiCommand::Custom{id,..},..} if id=="context-menu-show-shortcuts" && *checked==expected)));
+        }
+    }
     #[test]
     fn windows11_mode_keeps_menu_customization_available() {
         let mut options = ContextMenuPreferences::default();

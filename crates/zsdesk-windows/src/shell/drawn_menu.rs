@@ -15,6 +15,10 @@ use crate::{flyout_layout::{self as geometry,Anchor,Bounds,LevelLayout,Measured,
 use super::ContextMenuOptions;
 #[path="drawn_menu/command_icons.rs"]
 mod command_icons;
+#[path="drawn_menu/first_page.rs"]
+mod first_page;
+pub(super) use first_page::custom_slot;
+pub use first_page::paint_menu_preview;
 
 /// The file window and the context menu use the same 16-DIP outlines.
 pub fn paint_command_icon(cv:&Canvas,rect:RectF,command:zsdesk_core::model::explorer::CommandBarItem,
@@ -44,8 +48,8 @@ const SHELL_VERTICAL_PADDING_DIP:f32=3.;
 const SHELL_SUBMENU_OVERLAP_DIP:f32=8.;
 const SHELL_SEPARATOR_INSET_DIP:f32=6.;
 const TOOLBAR_HEIGHT_DIP:f32=60.;
-const TOOLBAR_BUTTON_DIP:f32=64.;
-const TOOLBAR_PADDING_DIP:f32=2.;
+const TOOLBAR_BUTTON_DIP:f32=56.;
+const TOOLBAR_PADDING_DIP:f32=5.;
 const TOOLBAR_LABEL_DIP:f32=12.;
 const TOOLTIP_DELAY:Duration=Duration::from_millis(650);
 thread_local!{
@@ -153,10 +157,10 @@ impl Level{
 
 /// Do not guess which duplicate or provider-owned drawing is the standard
 /// action. Ambiguous commands retain their original body rows and callbacks.
-fn toolbar_items(items:&[Item])->Vec<usize>{Action::ORDER.iter().filter_map(|action|{
-    let candidates:Vec<_>=items.iter().enumerate().filter(|(_,item)|item.action==Some(*action)).map(|(index,_)|index).collect();
+fn toolbar_items(items:&[Item])->Vec<usize>{let mut entries:Vec<_>=Action::ORDER.iter().filter_map(|action|{
+    let candidates:Vec<_>=items.iter().enumerate().filter(|(_,item)|!item.hidden&&item.action==Some(*action)).map(|(index,_)|index).collect();
     (candidates.len()==1).then(||candidates[0]).filter(|index|{let item=&items[*index];item.kind==RowKind::Item&&!item.cascade()&&!item.owner_draw&&item.bitmap!=HBMMENU_CALLBACK&&!item.label.is_empty()})
-}).collect()}
+}).collect();if items.iter().any(Item::more_page){entries.sort_unstable();}entries}
 fn next_in_order(order:&[usize],from:Option<usize>,direction:isize)->Option<usize>{if order.is_empty(){return None;}
     let at=from.and_then(|row|order.iter().position(|value|*value==row)).map(|at|at as isize).unwrap_or(if direction>0{-1}else{order.len()as isize});
     Some(order[(at+direction).rem_euclid(order.len()as isize)as usize])}
@@ -201,7 +205,7 @@ impl Provider{
     }
     fn uninitialize(&self,menu:HMENU){self.message(WM_UNINITMENUPOPUP,WPARAM(menu.0 as usize),LPARAM(0));}
     fn selection(&self,level:&Level,row:Option<usize>,mouse:bool){
-        if let Some(item)=row.and_then(|row|level.items.get(row)).filter(|item|!item.variants){
+        if let Some(item)=row.and_then(|row|level.items.get(row)).filter(|item|!item.variants && !item.synthetic()){
             let id=if item.cascade(){item.position}else{item.id};let flags=(if item.cascade(){MF_POPUP.0}else{0})|MF_HILITE.0
                 |if mouse{MF_MOUSESELECT.0}else{0}|if item.enabled{0}else{MF_GRAYED.0};
             self.message(WM_MENUSELECT,WPARAM(((flags as usize)<<16)|(id as usize&0xffff)),LPARAM(level.menu.0 as isize));
@@ -347,10 +351,10 @@ fn measure_items(items:&[Item],gfx:&Gfx,metrics:Metrics,new_popup:bool,text_left
     let toolbar=toolbar_items(items);
     let mut layout=geometry::layout(&kinds,&measured,true,items.iter().any(Item::cascade),metrics);
     let header=if toolbar.is_empty(){0.}else{metrics.px(TOOLBAR_HEIGHT_DIP)};
-    let accelerator_width=items.iter().enumerate().filter(|(index,item)|!toolbar.contains(index)&&!item.owner_draw&&item.kind==RowKind::Item).map(|(index,_)|measured[index].accelerator).fold(0.,f32::max);
+    let accelerator_width=items.iter().enumerate().filter(|(index,item)|!toolbar.contains(index)&&!item.owner_draw&&!item.hidden&&item.kind==RowKind::Item).map(|(index,_)|measured[index].accelerator).fold(0.,f32::max);
     let background=items.iter().any(|i|i.verb.as_deref()==Some("view"))&&items.iter().any(|i|i.verb.as_deref()==Some("zsdesk.more"));
     let mut y=header+metrics.px(if background{4.}else{SHELL_VERTICAL_PADDING_DIP});
-    let mut width=metrics.px(if background{237.}else{geometry::MIN_WIDTH_DIP});let mut previous_item=false;
+    let mut width=metrics.px(if background{237.}else if items.iter().any(Item::more_page){258.}else{geometry::MIN_WIDTH_DIP});let mut previous_item=false;
     for(index,(row,item))in layout.rows.iter_mut().zip(items).enumerate(){row.y=y;
         // Zero-height entries remain in the model at their original positions.
         // Only promoted actions and now-empty separator groups leave the body.
@@ -382,6 +386,12 @@ fn open_level(provider:&Provider,gfx:&Gfx,owner:HWND,menu:HMENU,index:u32,place:
     let result=(||{
         let mut items=read_items(provider,menu,gfx,metrics)?;
         variant_rows(provider,menu,&mut items,variant_label.as_deref());
+        if menu == provider.root && variant_label.is_none() && !provider.new_root {
+            first_page::arrange(&mut items, &provider.options);
+        } else if menu != provider.root && variant_label.is_none() {
+            first_page::add_open_with(provider,menu,&mut items);
+        }
+        if provider.options.hide_shortcuts {for item in &mut items {item.accelerator.clear();}}
         if items.iter().all(|i|i.hidden){return Ok(None);}
         let text_left_dip=if menu==provider.root&&!provider.new_root{SHELL_ROOT_TEXT_LEFT_DIP}else{SHELL_TEXT_LEFT_DIP};
         let(mut layout,toolbar,accelerator_width)=measure_items(&items,gfx,metrics,provider.is_new_popup(menu),text_left_dip);
@@ -418,7 +428,6 @@ fn paint_toolbar(cv:&Canvas,level:&Level,colors:&Palette,body:RectF){
             if item.radio{cv.round(badge.inset(m.px(2.),m.px(2.)),m.px(2.),color);}else{cv.glyph("\u{E73E}",badge,m.px(8.),color);}}
         cv.text(&action_label(item),RectF::new(plate.x+m.px(2.),body.y+m.px(33.),plate.w-m.px(4.),m.px(20.)),
             &TextStyle::ui(m.px(TOOLBAR_LABEL_DIP)).align(Align::Center).weight(if item.default{600}else{400}),color);
-        if slot+1<level.toolbar.len(){let x=plate.right()+m.px(0.5);cv.line(x,body.y+m.px(12.),x,body.y+m.px(48.),colors.divider,m.px(1.));}
     }
     if !level.toolbar.is_empty(){let y=body.y+level.toolbar_height();cv.line(body.x+m.px(SHELL_SEPARATOR_INSET_DIP),y,body.right()-m.px(SHELL_SEPARATOR_INSET_DIP),y,colors.divider,m.px(1.));}
 }
@@ -444,16 +453,24 @@ fn paint(cv:&Canvas,level:&Level,colors:&Palette){
         if item.checked&&item.wic.is_none(){if item.radio{let side=m.px(6.);cv.round(RectF::new(icon.x+(icon.w-side)/2.,y+(row.h-side)/2.,side,side),side/2.,color);}else{cv.glyph("\u{E73E}",icon,m.px(12.),color);}}
         else if compact && item.verb.as_deref().is_some_and(|verb|{
             let rect=RectF::new(icon.x,y+(row.h-icon.w)/2.,icon.w,icon.w);
-            command_icons::Icon{cv,rect,ink:if item.enabled{colors.ink}else{colors.disabled},accent:if item.enabled{colors.accent}else{colors.disabled},paper:colors.background}.body(verb)
+            let key=if item.id==super::EXPOSED_NEW_FOLDER && !item.synthetic() {"new-folder"} else {verb};
+            command_icons::Icon{cv,rect,ink:if item.enabled{colors.ink}else{colors.disabled},accent:if item.enabled{colors.accent}else{colors.disabled},paper:colors.background}.body(key)
         }){}
         else if let Some((_,image))=&item.image{let side=m.px(geometry::ICON_DIP);cv.image(image,RectF::new(icon.x,y+(row.h-side)/2.,side,side),if item.enabled{1.}else{0.45});}
         else if let Some(action)=item.action{cv.glyph(action.glyph(),icon,m.px(geometry::ICON_DIP),color);}
         else if let Some(glyph)=match item.verb.as_deref(){Some("open")=>Some("\u{E8E5}"),Some("openas")=>Some("\u{E8E5}"),
+            Some("opennewtab")=>Some("\u{E8EC}"),Some("opennewwindow")=>Some("\u{E78B}"),
+            Some("pintohome"|"zsdesk-folder-pin")=>Some("\u{E840}"),Some("unpinfromhome")=>Some("\u{E77A}"),
+            Some("zsdesk-color")=>Some("\u{E790}"),Some("zsdesk.custom")=>Some("\u{E756}"),
+            Some("runas")=>Some("\u{EA18}"),Some("extract")=>Some("\u{E8B7}"),
+            Some("opencontaining")=>Some("\u{E838}"),Some("rotate90"|"rotate270")=>Some("\u{E7AD}"),
+            Some("cut")=>Some("\u{E8C6}"),Some("copy")=>Some("\u{E8C8}"),Some("rename")=>Some("\u{E8AC}"),
+            Some("delete")=>Some("\u{E74D}"),Some("windows.modernshare")=>Some("\u{E72D}"),
             Some("sharewith")=>Some("\u{E72D}"),Some("compressto")=>Some("\u{F012}"),
             Some("properties")=>Some("\u{E90F}"),Some("copyaspath")=>Some("\u{E71B}"),Some("pintostartscreen")=>Some("\u{E718}"),
             Some("zsdesk.more")=>Some("\u{E8A7}"),Some("newfolder")=>Some("\u{E710}"),Some("view")=>Some("\u{E8A9}"),
             Some("arrange")=>Some("\u{E8CB}"),Some("groupby")=>Some("\u{E902}"),Some("refresh")=>Some("\u{E72C}"),Some("paste")=>Some("\u{E77F}"),_=>None}{
-            cv.glyph(glyph,icon,m.px(geometry::ICON_DIP),if item.enabled&&!crate::theme::high_contrast(){Color::rgba8(25,101,149,255)}else{color});
+            cv.glyph(glyph,icon,m.px(geometry::ICON_DIP),if item.enabled{colors.ink}else{color});
         }
         let trailing=m.px(geometry::CONTENT_RIGHT_DIP)+if item.cascade(){m.px(geometry::CHEVRON_DIP)}else{0.};let right=plate.right()-trailing;
         let label_right=if item.accelerator.is_empty(){right}else{accelerator_left-m.px(geometry::ACCELERATOR_GAP_DIP)};
@@ -606,6 +623,12 @@ impl Session{
         let child=self.levels.get(depth+1).map(|level|(level.menu,level.variant_label.clone()));
         self.provider.filter(menu);let mut items=read_items(&self.provider,menu,gfx,metrics)?;
         variant_rows(&self.provider,menu,&mut items,level.variant_label.as_deref());
+        if menu == self.provider.root && level.variant_label.is_none() && !self.provider.new_root {
+            first_page::arrange(&mut items, &self.provider.options);
+        } else if menu != self.provider.root && level.variant_label.is_none() {
+            first_page::add_open_with(&self.provider,menu,&mut items);
+        }
+        if self.provider.options.hide_shortcuts {for item in &mut items {item.accelerator.clear();}}
         let child_row=child.as_ref().and_then(|(child,name)|items.iter().position(|item|item.selectable()&&
             name.as_ref().map_or(!item.variants&&item.submenu==*child,|key|item.variants&&item.label.to_lowercase()==*key)));
         if child.is_some()&&child_row.is_none(){self.close_from(depth+1);}
@@ -631,10 +654,11 @@ impl Session{
         while depth<self.levels.len(){
             if self.levels[depth].suspended{depth+=1;continue;}
             let count=unsafe{GetMenuItemCount(Some(self.levels[depth].menu))};if count<0{return Err(error(0x80070006,"扩展菜单已失效"));}
-            let mut rebuild=count as usize!=self.levels[depth].items.len();let mut dirty=false;
+            let mut rebuild=count as usize!=self.levels[depth].items.iter().filter(|item|!item.synthetic()).count();let mut dirty=false;
             if !rebuild{
                 let level=&mut self.levels[depth];let grouped=level.items.iter().any(|item|item.variants)||level.variant_label.is_some();
                 for(index,item)in level.items.iter_mut().enumerate(){
+                    if item.synthetic(){continue;}
                     let row=&level.layout.rows[index];let visible=level.toolbar.contains(&index)||(row.h>0.&&row.y+row.h>=level.scroll&&row.y<=level.scroll+level.body.height()as f32);
                     if !grouped&&!visible&&level.open_child!=Some(index)&&level.highlight!=Some(index){continue;}
                     let(info,label)=read_raw(level.menu,item.position)?;
@@ -695,7 +719,14 @@ impl Session{
         Ok(Step::Continue)
     }
     fn activate(&mut self,depth:usize,row:usize,gfx:&Gfx,colors:&Palette,keyboard:bool)->Result<Step>{
-        let item=&self.levels[depth].items[row];let(info,label)=read_raw(self.levels[depth].menu,item.position)?;
+        let item=&self.levels[depth].items[row];
+        if item.synthetic() {
+            return Ok(if item.selectable() && custom_slot(item.id,&self.provider.options).is_some() {
+                Step::Choose(item.id)
+            } else { Step::Continue });
+        }
+        if item.id>=first_page::CUSTOM && !item.cascade() {return Ok(Step::Dismiss);}
+        let(info,label)=read_raw(self.levels[depth].menu,item.position)?;
         if !same_identity(item,&info,&label){return self.rebuild_level(depth,gfx,colors);}
         if info.fState.0&(MFS_DISABLED|MFS_GRAYED).0!=0||!item.selectable(){return self.refresh_states(gfx,colors);}
         if item.cascade(){self.open_child(depth,row,gfx,colors,keyboard)}else{Ok(Step::Choose(item.id))}
@@ -758,9 +789,9 @@ fn mnemonic(session:&mut Session,character:char,gfx:&Gfx,colors:&Palette)->Resul
     let choices=if explicit.is_empty(){level.items.iter().enumerate().filter(|(_,item)|item.selectable()&&item.label.chars().next().and_then(|c|c.to_lowercase().next())==Some(wanted)).map(|(index,_)|index).collect()}else{explicit};
     if choices.is_empty(){
         if let Some(value)=session.provider.message(WM_MENUCHAR,WPARAM((MF_POPUP.0 as usize)<<16|character as usize&0xffff),LPARAM(level.menu.0 as isize)){
-            let action=(value.0 as usize>>16)&0xffff;let row=value.0 as usize&0xffff;
+            let action=(value.0 as usize>>16)&0xffff;let pos=(value.0 as usize&0xffff) as u32;
             if action==1{return key(session,VK_ESCAPE,gfx,colors);}
-            if row<session.levels[depth].items.len()&&session.levels[depth].items[row].selectable(){
+            if let Some(row)=session.levels[depth].items.iter().position(|i|i.position==pos&&i.selectable()){
                 if action==2{return session.activate(depth,row,gfx,colors,true);}
                 if action==3{session.levels[depth].ensure_visible(row);session.highlight(depth,Some(row),false,gfx,colors)?;}
             }

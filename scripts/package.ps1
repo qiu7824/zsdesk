@@ -275,7 +275,9 @@ try {
             '在“≡ → 预览与操作”中开启“悬停显示文件信息”，可查看本地文件属性和文件夹内容摘要。该选项与悬停预览文件二选一。',
             '在“查看 → 文件列表布局”中调整列表、小图标和详细信息的行距，文件区边距可单独设置。默认跟随系统，不增加边距。',
             '聊天附件在“强制保护”中按月查看，也可直接选聊天存储文件夹。附件、聊天数据库和 CAD 备份不参与回收。旧驱动和 Windows.old 请从“清理规则”打开 Windows 磁盘清理，清理旧安装后无法回退系统。',
-            '右键单个文件夹可直接置顶或设置颜色标签。在「≡ → 布局 → 排序与文件夹标记」可隐藏标记，或开启缩略图下的文件夹大小、快捷排序、分辨率排序。',
+            '在左侧目录树中右键单个文件夹可置顶或设置颜色标签。在「≡ → 布局 → 排序与文件夹标记」可隐藏标记，或开启缩略图下的文件夹大小、快捷排序和媒体排序。',
+            '启用媒体排序后，从「排序」菜单选择分辨率、宽度、高度或帧率，「详细信息」视图会显示这四列。启用快捷排序后也可直接点击命令栏上的字段。',
+            '空间清理选盘后，可在「谨慎清理」核对旧 Rust 构建、前端缓存、Python 字节码、PyInstaller 中间文件和全民 K 歌历史日志。默认不勾选，确认后移入回收站。',
             '拖出标签页时，预览边框显示新窗口的位置。松开鼠标打开，按 Esc 取消。',
             '≡ → 标签页，可开启 Ctrl + 左键单击文件夹新建标签页。缩略图大小和 Ctrl 单击默认关闭。',
             '书签栏默认下拉。点分类或收藏文件夹的图标，再滑过相邻书签即可切换。点文件夹名称可直接打开。',
@@ -286,7 +288,8 @@ try {
             'Ctrl+Shift+A 反向选择；地址栏支持 pwsh、powershell、nu 和 nushell。',
             '≡ → 系统集成 → 开机启动与全局快捷键：设置登录常驻及唤起主窗口搜索的全局快捷键。',
             '≡ → 布局、标签页、预览与操作、搜索：界面与搜索选项。',
-            '≡ → 右键菜单：选择菜单样式和显示的命令。',
+            '在「≡ → 右键菜单 → 自定义右键菜单…」中拖动命令或预览，调整首屏图标、分隔线和“打开方式”。可从「管理此处的完整右键菜单…」固定系统命令。Shift + 右键打开完整菜单。',
+            '在「≡ → 右键菜单」关闭「显示快捷键」，可隐藏快捷键提示，按键仍然有效。',
             '≡ → 系统集成：文件夹默认打开方式。')
         if ($definition.DesktopOnly) {$readme=@("ZSDesk $version 桌面盒子独立版 — Windows x64",'','运行 ZSDesk.exe 启动桌面格子。','支持文件夹映射、格子标签页、拖放整理、预览、主题与独立登录启动。','安装版配置目录：%APPDATA%\ZSDesk-DesktopBox；与文件管理版和主题版分别保存。','外部文件夹使用系统资源管理器打开。','此版本不包含文件管理主窗口、全盘搜索和文件夹接管。')}
         if ($RoutingDir -and -not $definition.DesktopOnly) { $readme += '≡ → 系统集成 → 文件位置转发：选择应用并接入文件定位。' }
@@ -315,7 +318,9 @@ try {
             'Recently closed tabs persist across restarts. Under Tabs, choose a limit from 1 to 100 entries. The default is 10.',
             'Under Preview and actions, choose Show file info on hover to see local file properties and folder summaries. This turns off content previews on hover.',
             'Use View > File list layout to adjust row spacing and file area margins. The default uses Windows spacing with no added margin.',
-            'Under Layout, enable folder sizes below thumbnails, sort shortcuts, resolution sorting, folder pins or color labels.',
+            'Under Layout, enable folder sizes below thumbnails, sort shortcuts, media sorting, folder pins or color labels.',
+            'With media sorting enabled, choose resolution, width, height or frame rate from Sort to show all four columns in Details view. Enable sort shortcuts for direct access on the command bar.',
+            'After scanning a drive, review old Rust, web build and Python caches, PyInstaller intermediates and WeSing logs. These items require manual selection and confirmation before recycling.',
             'Under Tabs, enable Ctrl + left-click to open a folder in a new tab. Both new options are off by default.',
             'Right-click empty tab strip space for the Windows system menu. Under Tabs, you can change this to close the current tab.',
             'Sort search results by name, date modified or size. Changing the sort order returns to the first page of all matches.',

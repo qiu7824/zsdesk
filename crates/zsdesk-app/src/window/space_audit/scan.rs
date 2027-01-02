@@ -576,6 +576,11 @@ fn classify(
     }
     let parent = p.parent()?;
     match n.as_str() {
+        "webpack" | "babel" if p.ancestors().any(|a| key(a).ends_with("codex操作目录/cache"))
+            && (file(parent,"package.json") || (plain_dir(&parent.join("frontend")) && file(&parent.join("frontend"),"package.json"))) =>
+            Some(Kind("前端构建缓存", REVIEW)),
+        _ if has("analysis-00.toc") && drive::residue::pyinstaller_root(p) =>
+            Some(Kind("PyInstaller 打包中间文件", REVIEW)),
         "obj"
             if has("project.assets.json")
                 && (has("project.nuget.cache")
@@ -859,6 +864,11 @@ fn discover(
 }
 
 fn measure(c: &Candidate, rules: &Rules, stop: &AtomicBool, budget: &mut usize) -> Option<Item> {
+    measure_with(c, rules, stop, budget, |_, _| {})
+}
+fn measure_with(c: &Candidate, rules: &Rules, stop: &AtomicBool, budget: &mut usize,
+    mut visit: impl FnMut(&Path, &fs::Metadata)) -> Option<Item> {
+    let count_empty = c.marker.is_none() && drive::residue::sample_kind(&c.kind);
     let mut stack = vec![(c.path.clone(), 0)];
     let mut bytes = 0u64;
     let mut count = 0;
@@ -886,7 +896,7 @@ fn measure(c: &Candidate, rules: &Rules, stop: &AtomicBool, budget: &mut usize) 
                     return None;
                 }
                 stack.push((child, depth + 1));
-            } else if meta.is_file() && meta.len() > 0 {
+            } else if meta.is_file() && (meta.len() > 0 || count_empty) {
                 if !rules.exclude.is_empty() && rules.blocked(&child) {
                     return None;
                 }
@@ -904,10 +914,11 @@ fn measure(c: &Candidate, rules: &Rules, stop: &AtomicBool, budget: &mut usize) 
                 if marker {
                     continue;
                 }
+                visit(&child, &meta);
                 count += 1;
                 bytes = bytes.checked_add(meta.len())?;
                 latest = latest.max(meta.modified().ok()?);
-                if meta.len() > max_size {
+                if sample.is_none() || meta.len() > max_size {
                     max_size = meta.len();
                     sample = Some(child);
                 }

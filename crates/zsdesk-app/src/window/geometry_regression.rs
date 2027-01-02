@@ -41,6 +41,7 @@ fn run_frame()->Result<serde_json::Value> {
     let owner=Owned(window);
     unsafe {SetWindowPos(window,None,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)?;let _=ShowWindow(window,SW_SHOWNOACTIVATE);}
     pump();let normal=rectangle(window)?;
+    let normal_buttons = caption_rects(window).context("normal buttons")?;
     let mid=POINT{x:(normal.left+normal.right)/2,y:(normal.top+normal.bottom)/2};
     for (point,expected) in [
         (POINT{x:normal.left+1,y:normal.top+1},HTTOPLEFT),(POINT{x:normal.right-2,y:normal.top+1},HTTOPRIGHT),
@@ -58,6 +59,13 @@ fn run_frame()->Result<serde_json::Value> {
         unsafe {let _=ShowWindow(window,SW_SHOWMAXIMIZED);}pump();
         ensure!(unsafe {IsZoomed(window)}.as_bool(),"window did not maximize");
         let maximized=rectangle(window)?;
+        let buttons = caption_rects(window).context("maximized buttons")?;
+        let mut area = RECT::default();
+        unsafe { GetClientRect(window,&mut area)?; }
+        ensure!(buttons[2].right() == area.right, "close button drifted past the client edge");
+        for (before, after) in normal_buttons.iter().zip(buttons) {
+            ensure!((before.width,before.height) == (after.width,after.height), "button stretched on maximize");
+        }
         let hit=unsafe {SendMessageW(window,WM_NCHITTEST,None,Some(packed(POINT{x:maximized.left+1,y:maximized.top+1})))}.0 as u32;
         ensure!(!geometry::is_resize_hit(hit),"maximized window exposes a resize border");
         unsafe {let _=ShowWindow(window,SW_RESTORE);}pump();

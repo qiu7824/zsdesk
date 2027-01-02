@@ -181,12 +181,30 @@ impl WindowState{
         })();
         match result{Ok(())=>self.show_message(zsdesk_core::i18n::text("正在读取此处的系统右键菜单…").into()),Err(error)=>self.show_message(zsdesk_core::tr_format!("无法读取右键菜单：{error}", error=error))}
     }
-    pub(super) fn manage_context_catalog(&mut self,catalog:Vec<MenuCatalogItem>){
+    pub(super) fn manage_context_catalog(&mut self,catalog:Vec<MenuCatalogItem>,group:super::context_layout::Group){
         if catalog.is_empty(){self.show_message(zsdesk_core::i18n::text("此处没有可管理的系统菜单项").into());return;}
-        let (spec,_)=specification(&catalog,&self.session.ui.context_menu);
+        let build=|settings:&ContextMenuPreferences|{
+            let (mut spec,_)=specification(&catalog,settings);
+            if crate::context_preferences::modern(settings) {
+                let pins=catalog.iter().enumerate().filter_map(|(i,item)|{
+                    let key=super::context_layout::shell_key(item)?;
+                    Some(menus::entry(&item.label.replace('&',"&&"),&format!("pin-shell-{i}"),true,
+                        group.pinned(&settings.quick_layouts,&key)))
+                }).collect::<Vec<_>>();
+                if !pins.is_empty() {spec.items.insert(1,menus::submenu(zsdesk_core::i18n::text("固定到右键首屏"),pins));}
+            }
+            spec
+        };
+        let spec=build(&self.session.ui.context_menu);
         let hwnd=self.hwnd;let anchor=Some(self.layout.app_menu);
         super::input::popup_persistent(hwnd,&spec,anchor,&mut|action|{
-            if action=="catalog-reset"{
+            if let Some(index)=action.strip_prefix("pin-shell-") {
+                let item=catalog.get(index.parse::<usize>().ok()?)?;
+                let key=super::context_layout::shell_key(item)?;
+                let prefs=&mut self.session.ui.context_menu;
+                group.toggle_pin(&mut prefs.quick_layouts,key);
+                prefs.quick_first=false;
+            } else if action=="catalog-reset"{
                 self.session.ui.context_menu.hidden_commands.clear();
                 self.session.ui.context_menu.shown_commands.clear();
             }
@@ -200,7 +218,7 @@ impl WindowState{
             self.modern=crate::context_preferences::modern(&self.session.ui.context_menu);
             let options=crate::context_preferences::native(&self.session.ui.context_menu);
             menu::set_context_menu_options(options.clone());if let Some(browser)=&self.browser{browser.set_context_menu_options(options);}
-            self.save();Some(specification(&catalog,&self.session.ui.context_menu).0)
+            self.save();Some(build(&self.session.ui.context_menu))
         });
     }
 }

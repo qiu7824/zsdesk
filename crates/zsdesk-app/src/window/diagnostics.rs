@@ -31,10 +31,11 @@ enum LogMessage {
     Entry(String),Flush(mpsc::SyncSender<()>),
     Snapshot{window:isize,token:usize,sequence:u64,kind:ReportKind,result:Weak<ReportMailbox>},
 }
-#[derive(Clone)]enum ReportKind{Diagnostics,Search(PathBuf)}
+#[path="file_origin.rs"] mod file_origin;
+#[derive(Clone)]enum ReportKind{Diagnostics(Option<PathBuf>),Search(PathBuf)}
 impl ReportKind{
-    fn title(&self)->&'static str{match self{Self::Diagnostics=>zsdesk_core::i18n::text("ZSDesk 诊断日志"),Self::Search(_)=>zsdesk_core::i18n::text("搜索引擎状态")}}
-    fn loading(&self)->&'static str{match self{Self::Diagnostics=>zsdesk_core::i18n::text("正在读取本地诊断日志…"),Self::Search(_)=>zsdesk_core::i18n::text("正在检查搜索引擎配置、连接和索引服务…")}}
+    fn title(&self)->&'static str{match self{Self::Diagnostics(_)=>zsdesk_core::i18n::text("ZSDesk 诊断日志"),Self::Search(_)=>zsdesk_core::i18n::text("搜索引擎状态")}}
+    fn loading(&self)->&'static str{match self{Self::Diagnostics(_)=>zsdesk_core::i18n::text("正在读取本地诊断日志…"),Self::Search(_)=>zsdesk_core::i18n::text("正在检查搜索引擎配置、连接和索引服务…")}}
 }
 #[derive(Default)]
 struct ReportMailbox {alive:AtomicBool,latest:AtomicU64,pending:AtomicBool,reply:Mutex<Option<(u64,String)>>}
@@ -155,7 +156,10 @@ fn start_writer(state:&mut Logger) {
             LogMessage::Flush(done)=>{let _=done.try_send(());},
             LogMessage::Snapshot{window,token,sequence,kind,result}=>{
                 if !result.upgrade().is_some_and(|mailbox|mailbox.alive.load(Ordering::Acquire)&&mailbox.latest.load(Ordering::Acquire)==sequence){continue;}
-                let text=match kind{ReportKind::Diagnostics=>report(&root),ReportKind::Search(profile)=>crate::fast_search::everything::status_report(&profile)};
+                let text=match kind{
+                    ReportKind::Diagnostics(selected)=>format!("{}\r\n\r\n{}", file_origin::summary(selected.as_deref()), report(&root)),
+                    ReportKind::Search(profile)=>crate::fast_search::everything::status_report(&profile)
+                };
                 let Some(mailbox)=result.upgrade().filter(|mailbox|mailbox.alive.load(Ordering::Acquire)&&mailbox.latest.load(Ordering::Acquire)==sequence)else{continue;};
                 *mailbox.reply.lock().unwrap_or_else(|error|error.into_inner())=Some((sequence,text));
                 mailbox.pending.store(false,Ordering::Release);
@@ -241,7 +245,7 @@ fn request_report(hwnd:HWND,pointer:*mut DiagnosticWindow) {
         let _=unsafe{PostMessageW(Some(hwnd),REPORT_READY,WPARAM(token),LPARAM(sequence as isize))};
     }
 }
-pub(super) fn show(owner:HWND)->Result<()> {show_report(owner,ReportKind::Diagnostics)}
+pub(super) fn show(owner:HWND, selected:Option<PathBuf>)->Result<()> {show_report(owner,ReportKind::Diagnostics(selected))}
 pub(super) fn show_search(owner:HWND,profile:&Path)->Result<()> {show_report(owner,ReportKind::Search(profile.into()))}
 fn show_report(owner:HWND,kind:ReportKind)->Result<()> {
     initialize();
@@ -275,7 +279,7 @@ fn configure_report(hwnd:HWND,pointer:*mut DiagnosticWindow){
     let(kind,edit,copy)=unsafe{((*pointer).kind.clone(),(*pointer).edit,(*pointer).buttons[1])};
     let _=unsafe{SetWindowTextW(hwnd,PCWSTR(wide(kind.title()).as_ptr()))};
     if !live_window(hwnd,pointer){return;}
-    let label=match kind{ReportKind::Search(_)=>zsdesk_core::i18n::text("复制状态"),ReportKind::Diagnostics=>zsdesk_core::i18n::text("复制日志")};
+    let label=match kind{ReportKind::Search(_)=>zsdesk_core::i18n::text("复制状态"),ReportKind::Diagnostics(_)=>zsdesk_core::i18n::text("复制日志")};
     let _=unsafe{SetWindowTextW(copy,PCWSTR(wide(label).as_ptr()))};
     if !live_window(hwnd,pointer){return;}
     let loading=kind.loading().to_owned();unsafe{(*pointer).text=loading.clone();}
@@ -628,7 +632,7 @@ mod tests {
             ensure!(unsafe{SetThreadDesktop(raw as*mut c_void)}!=0,"private desktop attach failed");
             struct Owner(HWND);impl Drop for Owner{fn drop(&mut self){close(self.0);let _=unsafe{DestroyWindow(self.0)};}}
             let owner=Owner(unsafe{CreateWindowExW(WS_EX_NOACTIVATE,windows::core::w!("STATIC"),PCWSTR::null(),WS_POPUP,0,0,1,1,None,None,None,None)}?);
-            show(owner.0)?;
+            show(owner.0,None)?;
             let window=WINDOWS.with(|windows|windows.borrow().get(&(owner.0.0 as isize)).copied()).context("diagnostic window")?;
             let edit=unsafe{GetDlgItem(Some(window),TEXT_ID as i32)}?;
             unsafe{SetWindowSubclass(edit,Some(destroy_parent),0x5a44,0)}.ok()?;

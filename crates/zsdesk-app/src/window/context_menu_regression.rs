@@ -754,9 +754,12 @@ fn drawn_pages_and_registered_submenus()->Result<()>{
             let has=|name:&str|labels.iter().any(|row|row["label"]==name);
             match case{
                 "visual-file"=>ensure!(has("打开方式")&&!has("在新标签页中打开"),"file received folder actions"),
-                "visual-folder"=>ensure!(has("在新标签页中打开")&&!has("打开方式"),"folder received file actions"),
+                "visual-folder"=>{
+                    ensure!(has("在新标签页中打开")&&!has("打开方式"),"folder received file actions");
+                    ensure!(!has("置顶文件夹")&&!has("取消置顶文件夹")&&!has("设置颜色标签…"),"file list received navigation-only folder marks");
+                }
                 "visual-multi"|"visual-mixed"=>ensure!(!has("重命名")&&!has("打开方式"),"multi-selection received single-item actions"),
-                "visual-background"=>ensure!(has("查看")&&has("新建")&&!has("显示设置"),"wrong directory background"),
+                "visual-background"=>ensure!(has("查看")&&has("新建")&&has("新建文件夹")&&!has("显示设置"),"wrong directory background"),
                 _=>{}
             }
             ensure!(labels.iter().any(|r|r["label"].as_str().is_some_and(|l|l.to_lowercase().contains("7-zip")))==enabled,"unexpected archive visibility for {case}");

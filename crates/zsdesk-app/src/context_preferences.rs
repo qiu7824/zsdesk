@@ -16,7 +16,7 @@ pub fn native(options:&ContextMenuPreferences)->ContextMenuOptions {
         (options.show_new,&["new"][..]),
     ] {if !show {hidden.extend(verbs.iter().map(|v|(*v).to_string()));}}
     hidden.extend(options.hidden_commands.iter().cloned());
-    ContextMenuOptions{color_scheme:zsdesk_windows::theme::menu_scheme(),quick_first:options.quick_first,pin_folder:None,mark_color:false,native_first_page_apps:Some(options.native_first_page_apps.clone()),modern:modern(options),drawn:modern(options),hidden_verbs:hidden,shown_verbs:options.shown_commands.clone(),show_seven_zip:options.show_seven_zip,show_wps:options.show_wps,..Default::default()}
+    ContextMenuOptions{color_scheme:zsdesk_windows::theme::menu_scheme(),quick_first:options.quick_first,hide_shortcuts:options.hide_shortcuts,pin_folder:None,mark_color:false,native_first_page_apps:Some(options.native_first_page_apps.clone()),modern:modern(options),drawn:modern(options),hidden_verbs:hidden,shown_verbs:options.shown_commands.clone(),show_seven_zip:options.show_seven_zip,show_wps:options.show_wps,..Default::default()}
 }
 /// Visual style is independent of registered commands and customization rules.
 pub fn modern(options:&ContextMenuPreferences)->bool{
@@ -41,6 +41,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shortcut_display_survives_profile_and_worker_round_trips() {
+        let mut settings:ContextMenuPreferences=serde_json::from_str(r#"{"mode":"windows11"}"#).unwrap();
+        assert!(!settings.hide_shortcuts);
+        assert!(!serde_json::to_string(&settings).unwrap().contains("hide_shortcuts"));
+        settings.hide_shortcuts=true;
+        let saved:ContextMenuPreferences=serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let request:ContextMenuOptions=serde_json::from_slice(&serde_json::to_vec(&native(&saved)).unwrap()).unwrap();
+        assert!(request.hide_shortcuts && request.drawn && request.hidden_verbs.is_empty());
+    }
     #[test]
     fn only_explicit_quick_first_changes_the_first_page() {
         for mode in [ContextMenuMode::Original,ContextMenuMode::Windows11,ContextMenuMode::DrawnWindows11] {

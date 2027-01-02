@@ -1345,7 +1345,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             state.allow(true)?;
             return crate::quick_access::execute(&request.pidls,outcome==MenuOutcome::PinQuickAccess);
         }
-        if matches!(outcome,MenuOutcome::Filee|MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer){state.allow(true)?;return Ok(outcome);}
+        if matches!(outcome,MenuOutcome::QuickCommand(_)|MenuOutcome::Filee|MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer){state.allow(true)?;return Ok(outcome);}
         if reveal && outcome == MenuOutcome::Application(zsdesk_windows::shell::menu::APP_FIRST) {
             state.allow(true)?;
             return Ok(MenuOutcome::RevealResult);

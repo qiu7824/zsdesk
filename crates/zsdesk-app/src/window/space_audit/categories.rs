@@ -44,6 +44,7 @@ pub(super) enum Category {
     Web,
     Manual,
     Rust,
+    BuildCache,
     JetBrains,
     Packages,
     Zip,
@@ -75,6 +76,8 @@ impl Category {
                     Self::Rust
                 } else if k.contains("JetBrains") {
                     Self::JetBrains
+                } else if matches!(k.as_str(), "前端构建缓存" | "PyInstaller 打包中间文件") {
+                    Self::BuildCache
                 } else {
                     Self::Packages
                 };
@@ -110,6 +113,10 @@ impl Category {
         } else if [
             "Rust",
             "Python",
+            "PyInstaller",
+            "前端构建",
+            "测试样本",
+            "视频渲染中间文件",
             "Conda",
             "Cargo",
             "Gradle",
@@ -155,6 +162,7 @@ impl Category {
             Self::Web => "应用网页缓存",
             Self::Manual => "谨慎清理",
             Self::Rust => "旧 Rust 构建缓存",
+            Self::BuildCache => "前端与 Python 构建缓存",
             Self::JetBrains => "JetBrains 旧版本缓存",
             Self::Packages => "npm 与 pip 下载缓存",
             Self::Zip => "已完整解压的 ZIP",
@@ -177,6 +185,7 @@ impl Category {
             Self::Temp => "已过期的临时文件",
             Self::Web => "应用已退出，缓存可重新生成",
             Self::Rust => "整组回收，下次需要重新编译",
+            Self::BuildCache => "保留源码、依赖和成品，下次构建时重新生成",
             Self::JetBrains => "再次启动旧版本时需要重新索引",
             Self::Packages => "离线安装可能受影响",
             Self::Zip => "保留已解压的文件",
@@ -201,7 +210,7 @@ impl Category {
     }
     fn title(self, row: &Item) -> String {
         match self {
-            Self::Web | Self::Temp | Self::Packages | Self::Manual | Self::Retained
+            Self::Web | Self::Temp | Self::Packages | Self::BuildCache | Self::Manual | Self::Retained
             | Self::Attachments | Self::Windows => row.kind.clone(),
             Self::Copies if row.kind.starts_with(tr("版本组")) => "内容相同的旧版本".into(),
             Self::Copies => "重复的大文件".into(),
@@ -851,7 +860,7 @@ impl State {
                         let k = g.partial(&b.chosen);
                         let unit = if matches!(
                             g.kind,
-                            Category::Rust | Category::Packages | Category::JetBrains
+                            Category::Rust | Category::Packages | Category::BuildCache | Category::JetBrains
                         ) {
                             " 组"
                         } else {

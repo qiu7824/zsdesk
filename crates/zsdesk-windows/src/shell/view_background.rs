@@ -94,7 +94,12 @@ fn install_one_phase(hwnd:HWND,colors:Rc<Cell<Colors>>,owner:PaintOwner,apply_th
             }
         }
     }
-    if permitted(apply_theme,permit.as_ref())&&owner==PaintOwner::ListView{prepare_list_view(hwnd,palette);}
+    // A newly created list can paint before navigation completes. Prime only
+    // its colors and buffering here. Theme changes still require a ready view.
+    if owner == PaintOwner::ListView && (permitted(apply_theme,permit.as_ref())
+        || (permit.is_none() && palette.dark && !palette.high_contrast)) {
+        prepare_list_view(hwnd,palette);
+    }
 }
 unsafe extern "system" fn enumerate(hwnd:HWND,lp:LPARAM)->BOOL{
     let (colors,apply_theme,permit)=unsafe{&*(lp.0 as*const (Rc<Cell<Colors>>,bool,Option<ThemePermit>))};
@@ -185,7 +190,8 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,id:usi
             let state = unsafe { &*(data as *const State) };
             let colors = state.colors.get();
             state.owner == PaintOwner::ListView && colors.dark && !colors.high_contrast
-                && permitted(state.apply_theme, state.permit.as_ref())
+                && (permitted(state.apply_theme, state.permit.as_ref())
+                    || (msg != WM_NOTIFY && state.permit.is_none()))
         };
         if msg == WM_NOTIFY {
             use windows::Win32::UI::Controls::{NMHDR, NM_CUSTOMDRAW, LVM_GETHEADER, NMCUSTOMDRAW,
@@ -303,6 +309,20 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,id:usi
             assert_eq!(unsafe{SendMessageW(window.0,WM_ERASEBKGND,Some(WPARAM(canvas.dc.0 as usize)),None)}.0,1);
             assert_eq!(unsafe{GetPixel(canvas.dc,3,3)}.0,0x202020);
         }
+    }
+
+    #[test]
+    fn pending_dark_list_has_dark_pixels_before_the_first_ready_theme() {
+        use windows::Win32::UI::Controls::*;
+        assert!(unsafe{InitCommonControlsEx(&INITCOMMONCONTROLSEX{dwSize:std::mem::size_of::<INITCOMMONCONTROLSEX>()as u32,dwICC:ICC_LISTVIEW_CLASSES})}.as_bool());
+        let list = Window(unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), windows::core::w!("SysListView32"),
+            None, WS_POPUP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(LVS_REPORT),
+            0,0,120,80,None,None,None,None) }.unwrap());
+        let colors=Rc::new(Cell::new(Colors{background:0x202020,high_contrast:false,dark:true}));
+        install_one_phase(list.0, colors, PaintOwner::ListView, false, None);
+        assert_eq!(applied_theme(list.0), None);
+        assert_eq!(unsafe { SendMessageW(list.0, LVM_GETBKCOLOR, None, None) }.0, 0x202020);
+        assert_eq!(unsafe { SendMessageW(list.0, LVM_GETTEXTCOLOR, None, None) }.0, 0xffffff);
     }
 
     #[test]

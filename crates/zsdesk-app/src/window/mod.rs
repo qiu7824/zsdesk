@@ -273,11 +273,17 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
     state.picker=picker;
     state.tree_after_show=win_e && state.session.ui.show_tree;
     state.secondary_window = secondary_window;
+    let initial_title = state.window_title(state.current_location());
+    let dark = state.dark;
     let slot = Box::new(RefCell::new(Some(state)));
     let (x, y, w, h) = initial_rect(placement);
-    let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), pcwstr(&class), PCWSTR(wide("ZSDesk").as_ptr()),
+    let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), pcwstr(&class), PCWSTR(wide(&initial_title).as_ptr()),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h, picker_owner, None, Some(instance), Some((&*slot as *const Slot).cast()))? };
     // Apply the custom frame before anything is painted.
+    if dark {
+        theme::allow_dark_for_window(hwnd, true);
+        theme::set_dark_frame(hwnd, true);
+    }
     let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
     let created = slot.borrow_mut().as_mut().map(|s| unsafe { s.create(hwnd) });
     if let Some(Err(error)) = created {
@@ -297,7 +303,7 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
     }
     let accelerators = unsafe { CreateAcceleratorTableW(&accelerator_table())? };
     let _ = unsafe { ShowWindow(hwnd, if placement.is_some_and(|p| p.maximized) { SW_SHOWMAXIMIZED } else { SW_SHOW }) };
-    if win_e {let _=unsafe{windows::Win32::Graphics::Gdi::UpdateWindow(hwnd)};}
+    present_first_frame(hwnd, dark, win_e);
     if let Some(picker)=slot.borrow().as_ref().and_then(|state|state.picker.as_ref()){
         let _=picker.options.events.send(picker::Event::Ready{token:picker.options.token,window:hwnd.0 as isize});
     }
@@ -706,6 +712,9 @@ impl WindowState {
         let modern=crate::context_preferences::modern(&session.ui.context_menu);
         crate::context_preferences::register(&config_path,&session.ui.context_menu);
         filee::register(&config_path, session.ui.filee_enabled);
+        // Select the scheme before CreateWindowEx or the first native child
+        // initializes UxTheme, including when Windows itself is light.
+        let dark = theme::configure_color_scheme(session.ui.appearance.color_scheme);
         Self {
             picker:None,
             search_panel:search_panel::SearchPanel::default(),
@@ -714,7 +723,7 @@ impl WindowState {
             other_pane:Default::default(),columns:Default::default(),active_pane_right:false,background_pane:false,routing_pane_message:false,pane_splitter_drag:None,
             address_edit: HWND::default(), search_edit: HWND::default(), rename_hwnd: HWND::default(), rename_id: None,
             tooltip: HWND::default(), tooltip_text: vec![0], font: HFONT::default(), gfx: None, surface: None,
-            palette: Palette::light(), dark: false, mica: false, solid_caption: false, active: true, layout: ChromeLayout::default(),
+            palette: Palette::for_mode(if dark { Mode::Dark } else { Mode::Light }), dark, mica: false, solid_caption: false, active: true, layout: ChromeLayout::default(),
             crumbs: Vec::new(), crumb_slots: Vec::new(), crumbs_for: None, address_editing: false, open_chevron: None,
             hover: Hit::None, hover_crumb: None, address_press: None, pressed: None, tracking_mouse: false, right_tab_press:None, tab_drag: None,tab_outline:None,bookmark_drag:None, splitter_drag: None,bookmark_resize:None,preview_resize:None,folder_filter:None,selected_color:None,organizer:Default::default(),media:Default::default(),
             side_tab_resize:None,side_tab_scroll_drag:None,side_tab_first:None,side_tab_wheel:0,
@@ -763,7 +772,7 @@ impl WindowState {
             unsafe { SetWindowSubclass(edit, Some(edit_proc), id, hwnd.0 as usize) }.ok()?;
         }
         self.tooltip = unsafe { create_tooltip(hwnd) };
-        self.apply_theme();
+        self.apply_window_palette();
         unsafe { self.update_font(); }
         let handler = Rc::new(ChromeDrop { hwnd: hwnd.0 as isize, zones: self.drop_zones.clone(), accepted: Cell::new(false) });
         self.drop_registration = unsafe { DropRegistration::register(hwnd, handler) }.ok();
@@ -822,6 +831,13 @@ impl WindowState {
     }
 
     fn current_location(&self) -> &ShellLocation { self.session.current_location() }
+    fn window_title(&self, location: &ShellLocation) -> String {
+        let title = location.title();
+        match &self.picker {
+            Some(picker) => format!("{} — {} - ZSDesk", picker.options.title, title),
+            None => title,
+        }
+    }
     fn interface_dpi(&self)->u32{self.session.ui.interface_dpi(self.dpi)}
     fn s(&self, v: i32) -> i32 { scale(v,self.interface_dpi()) }
     fn client_size(&self) -> (i32, i32) {
@@ -859,7 +875,7 @@ impl WindowState {
 
     /// Width covered by the DWM caption buttons, in client pixels.
     fn caption_width(&self) -> i32 {
-        if window_actions::fullscreen(self.hwnd) { return scale(46*3,self.dpi); }
+        if !native_caption(self.hwnd) { return scale(46,self.dpi)*3; }
         let (width, _) = self.client_size();
         if let Some(bounds) = theme::caption_button_bounds(self.hwnd) {
             let mut window = RECT::default();
@@ -1011,9 +1027,13 @@ impl WindowState {
 
     /// Follows the system app mode for the chrome, DWM frame and Shell controls.
     fn apply_theme(&mut self) {
+        self.dark = theme::configure_color_scheme(self.session.ui.appearance.color_scheme);
+        self.apply_window_palette();
+    }
+
+    fn apply_window_palette(&mut self) {
         let prefs=if crate::edition::themed() {self.session.ui.appearance.clone()}
             else {zsdesk_core::model::explorer::AppearancePreferences::default()};
-        self.dark = theme::configure_color_scheme(self.session.ui.appearance.color_scheme);
         zsdesk_windows::flyout::refresh_system();
         self.palette = Palette::for_mode(if self.dark { Mode::Dark } else { Mode::Light });
         if let Some(accent) = theme::system_accent(self.dark) { self.palette = self.palette.with_accent(accent); }
@@ -1316,6 +1336,17 @@ fn apply_view_font(view:HWND,font:HFONT,custom:bool){
     unsafe{let _=each(view,p);let _=EnumChildWindows(Some(view),Some(each),p);}
 }
 
+fn present_first_frame(hwnd: HWND, dark: bool, win_e: bool) {
+    if dark {
+        // Present the first frame, including native children, before queued
+        // after-show work can delay the first low-priority WM_PAINT.
+        use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INVALIDATE, RDW_ALLCHILDREN, RDW_UPDATENOW};
+        let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW) };
+    } else if win_e {
+        let _ = unsafe { windows::Win32::Graphics::Gdi::UpdateWindow(hwnd) };
+    }
+}
+
 fn frame_size(dpi: u32) -> (i32, i32) {
     let padded = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
     (unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) } + padded, unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) } + padded)
@@ -1329,7 +1360,10 @@ fn caption_rects(hwnd:HWND)->Option<[LayoutRect;3]>{
     let mut client=RECT::default();unsafe{GetClientRect(hwnd,&mut client)}.ok()?;
     if client.right<=0{return None;}
     let dpi=unsafe{GetDpiForWindow(hwnd)}.max(96);
-    if !window_actions::fullscreen(hwnd){
+    if !native_caption(hwnd) {
+        return Some(geometry::painted_caption_buttons(client.right, dpi));
+    }
+    {
         // DWM's group bounds can include the invisible resize frame. Use the
         // actual minimize/maximize/close rectangles when Windows supplies them.
         let mut info = TITLEBARINFOEX { cbSize: std::mem::size_of::<TITLEBARINFOEX>() as u32, ..Default::default() };
@@ -1355,11 +1389,7 @@ fn caption_rects(hwnd:HWND)->Option<[LayoutRect;3]>{
 }
 fn painted_caption_hit(hwnd:HWND,mut point:POINT)->Option<u32>{
     unsafe{ScreenToClient(hwnd,&mut point)}.ok().ok()?;
-    let mut buttons=caption_rects(hwnd)?;
-    if screen_edge_window(hwnd){
-        let mut client=RECT::default();unsafe{GetClientRect(hwnd,&mut client)}.ok()?;
-        buttons=geometry::screen_edge_caption_buttons(buttons,client.right);
-    }
+    let buttons=caption_rects(hwnd)?;
     buttons.iter().zip([HTMINBUTTON,HTMAXBUTTON,HTCLOSE]).find_map(|(rect,hit)|rect.contains(point.x,point.y).then_some(hit))
 }
 fn caption_hit(hwnd:HWND,point:POINT)->Option<u32>{
@@ -1368,8 +1398,7 @@ fn caption_hit(hwnd:HWND,point:POINT)->Option<u32>{
         let position=LPARAM(((point.x as u16 as u32)|((point.y as u16 as u32)<<16))as isize);
         let mut result=LRESULT(0);
         if unsafe{DwmDefWindowProc(hwnd,WM_NCHITTEST,WPARAM(0),position,&mut result)}.as_bool(){
-            let padding=if caption_padding_hit(hwnd,point){fallback}else{None};
-            let hit=geometry::native_caption_hit(result.0,padding)as u32;
+            let hit=result.0 as u32;
             return [HTMINBUTTON,HTMAXBUTTON,HTCLOSE].contains(&hit).then_some(hit);
         }
     }
@@ -1378,13 +1407,11 @@ fn caption_hit(hwnd:HWND,point:POINT)->Option<u32>{
 fn screen_edge_window(hwnd:HWND)->bool{
     window_actions::fullscreen(hwnd)||unsafe{IsZoomed(hwnd)}.as_bool()
 }
-fn caption_padding_hit(hwnd:HWND,mut point:POINT)->bool{
-    if !screen_edge_window(hwnd)||painted_caption_hit(hwnd,point).is_none(){return false;}
-    if !unsafe{ScreenToClient(hwnd,&mut point)}.as_bool(){return false;}
-    caption_rects(hwnd).is_some_and(|buttons|buttons.iter().all(|rect|!rect.contains(point.x,point.y)))
-}
 fn native_caption(hwnd:HWND)->bool{
-    !window_actions::fullscreen(hwnd)&&!unsafe{GetPropW(hwnd,windows::core::w!("ZSDesk.NativeCaption"))}.0.is_null()
+    // Keep normal DWM buttons in a restored material window. On maximize DWM
+    // clips the hover fill against the invisible frame and shifts the close
+    // glyph. At the screen edge paint and hit-test in client coordinates.
+    !screen_edge_window(hwnd) && !unsafe{GetPropW(hwnd,windows::core::w!("ZSDesk.NativeCaption"))}.0.is_null()
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1399,25 +1426,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     } else { wp };
     let caption_message = matches!(msg, WM_NCHITTEST | WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK);
     let owns_caption_press=!unsafe{GetPropW(hwnd,windows::core::w!("ZSDesk.CaptionPress"))}.0.is_null();
-    let padding_press=msg==WM_NCLBUTTONDOWN&&caption_padding_hit(hwnd,POINT{x:x_lparam(lp.0),y:y_lparam(lp.0)});
     // Native buttons must share DWM's exact hit map with DWM's own drawing.
     // An aggregate caption rectangle split into thirds is only a fallback for
     // painted buttons; it must not override native button widths or hover.
-    if native_caption && caption_message && (!owns_caption_press||msg==WM_NCMOUSELEAVE) && !padding_press {
+    if native_caption && caption_message && (!owns_caption_press||msg==WM_NCMOUSELEAVE) {
         let mut result = LRESULT(0);
         if unsafe { DwmDefWindowProc(hwnd, msg, wp, lp, &mut result) }.as_bool() {
-            if msg==WM_NCHITTEST{
-                let point=POINT{x:x_lparam(lp.0),y:y_lparam(lp.0)};
-                let padding=caption_padding_hit(hwnd,point).then(||painted_caption_hit(hwnd,point)).flatten();
-                result=LRESULT(geometry::native_caption_hit(result.0,padding));
-                if unsafe{IsZoomed(hwnd)}.as_bool()&&geometry::is_resize_hit(result.0 as u32){return unsafe{hit_test(hwnd,lp)};}
-            }
             return result;
         }
     }
     // Keep the native pressed/hover tracking loop outside the WindowState
-    // borrow. Only painted buttons and extra screen-edge pixels need capture.
-    if native_caption&&!owns_caption_press&&!padding_press
+    // borrow. Only painted buttons need explicit capture.
+    if native_caption&&!owns_caption_press
         &&matches!(msg,WM_NCLBUTTONDOWN|WM_NCLBUTTONUP|WM_NCLBUTTONDBLCLK)
         &&[HTMINBUTTON,HTMAXBUTTON,HTCLOSE].contains(&(wp.0 as u32)){
         return unsafe{DefWindowProcW(hwnd,msg,wp,lp)};
@@ -1686,8 +1706,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     })
 }
 
-/// Hover/press state of the caption buttons. Without Mica the strip is opaque and
-/// ZSDesk paints the buttons itself, while DWM keeps hit-testing them.
+/// Per-window hover/press state for opaque, maximized and fullscreen captions.
 fn caption_visual(hwnd: HWND) -> (u32, bool) {
     let value = unsafe { GetPropW(hwnd, windows::core::w!("ZSDesk.CaptionVisual")) }.0 as usize;
     ((value & 0xffff) as u32, value & 0x10000 != 0)
@@ -1798,7 +1817,8 @@ unsafe fn hit_test(hwnd: HWND, lp: LPARAM) -> LRESULT {
     }
     let mut default = unsafe { DefWindowProcW(hwnd, WM_NCHITTEST, WPARAM(0), lp) };
     if maximized && geometry::is_resize_hit(default.0 as u32) {default=LRESULT(HTBORDER as isize);}
-    if [HTMINBUTTON, HTMAXBUTTON, HTCLOSE, HTSYSMENU].contains(&(default.0 as u32)) { return default; }
+    if default.0 as u32 == HTSYSMENU || (native_caption(hwnd)
+        && [HTMINBUTTON, HTMAXBUTTON, HTCLOSE].contains(&(default.0 as u32))) { return default; }
     let _ = unsafe { ScreenToClient(hwnd, &mut point) };
     let mut client = RECT::default();let _ = unsafe { GetClientRect(hwnd, &mut client) };
     if point.x < 0 || point.y < 0 || point.x >= client.right || point.y >= client.bottom { return default; }

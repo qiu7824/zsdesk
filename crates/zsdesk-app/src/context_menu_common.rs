@@ -98,7 +98,13 @@ fn apply_layout(mut spec: MenuSpec, layout: &[QuickMenuCommand], files: bool) ->
     let mut items = Vec::new();
     for action in layout {
         match action {
+            QuickMenuCommand::Builtin(key) if key == "@separator" => {
+                if matches!(items.last(), Some(MenuItemSpec::Command{..})) {
+                    items.push(MenuItemSpec::Separator);
+                }
+            }
             QuickMenuCommand::Builtin(key) if key != "more" => {
+                let key = key.strip_prefix("@row:").unwrap_or(key);
                 if let Some(pos) = spec.items.iter().position(|row| matches!(row,
                     MenuItemSpec::Command { command: menus::UiCommand::Custom { id, .. }, .. }
                         if id == key || (key == "pintohome" && id == "unpinfromhome"))) {
@@ -111,7 +117,7 @@ fn apply_layout(mut spec: MenuSpec, layout: &[QuickMenuCommand], files: bool) ->
             _ => {}
         }
     }
-    if !items.is_empty() { items.push(MenuItemSpec::Separator); }
+    if matches!(items.last(), Some(MenuItemSpec::Command{..})) { items.push(MenuItemSpec::Separator); }
     items.push(menus::item(zsdesk_core::i18n::text("完整右键菜单…"), "more"));
     menus::menu(items)
 }

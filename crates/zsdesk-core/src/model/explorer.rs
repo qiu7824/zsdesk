@@ -416,6 +416,7 @@ pub enum ContextMenuMode {
 pub enum QuickMenuAction {
     Builtin(String),
     Custom(CustomCommand),
+    OpenWith(PathBuf),
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuickMenuRow {
@@ -439,6 +440,8 @@ pub struct QuickMenuLayouts {
 #[serde(default)]
 pub struct ContextMenuPreferences {
     pub quick_first:bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_shortcuts: bool,
     pub quick_layouts: QuickMenuLayouts,
     pub native_first_page_apps:Vec<String>,
     pub hidden_commands:Vec<String>,
@@ -457,7 +460,7 @@ pub struct ContextMenuPreferences {
 
 impl Default for ContextMenuPreferences {
     fn default() -> Self {
-        Self { quick_first:false,quick_layouts:QuickMenuLayouts::default(),native_first_page_apps:Vec::new(),hidden_commands:Vec::new(),shown_commands:Vec::new(),mode: ContextMenuMode::Windows11, show_cut_copy_paste: true, show_copy_path: true,
+        Self { quick_first:false,hide_shortcuts:false,quick_layouts:QuickMenuLayouts::default(),native_first_page_apps:Vec::new(),hidden_commands:Vec::new(),shown_commands:Vec::new(),mode: ContextMenuMode::Windows11, show_cut_copy_paste: true, show_copy_path: true,
             show_rename: true, show_delete: true, show_properties: true, show_share: true,
             show_new: true, show_seven_zip: true, show_wps: true }
     }

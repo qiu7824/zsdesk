@@ -13,6 +13,8 @@ use windows::Win32::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KindOfUnit {
     Rust,
+    WebBuild,
+    PyInstaller,
     JetBrains,
     Npm,
     Pip,
@@ -21,13 +23,18 @@ impl KindOfUnit {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Rust => "旧 Rust 构建缓存",
+            Self::WebBuild => "前端构建缓存",
+            Self::PyInstaller => "PyInstaller 打包中间文件",
             Self::JetBrains => "JetBrains 旧版本缓存",
             Self::Npm => "npm 包内容缓存",
             Self::Pip => "pip 下载缓存",
         }
     }
     fn days(self) -> u64 {
-        if matches!(self, Self::Rust | Self::JetBrains) {
+        if matches!(
+            self,
+            Self::Rust | Self::JetBrains | Self::WebBuild | Self::PyInstaller
+        ) {
             30
         } else {
             1
@@ -36,6 +43,10 @@ impl KindOfUnit {
     fn owners(self) -> &'static [&'static str] {
         match self {
             Self::JetBrains => jetbrains::OWNERS,
+            Self::WebBuild => &[
+                "node.", "npm.", "npx.", "pnpm.", "yarn.", "bun.", "webpack.",
+            ],
+            Self::PyInstaller => &["pyinstaller", "python", "py.exe"],
             Self::Rust => &[
                 "rustc.",
                 "cargo.",
@@ -60,6 +71,9 @@ pub(crate) struct Unit {
     pub files: u64,
     pub days: u64,
     pub(in super::super) stamp: Stamp,
+    // Profiles with deliverables at the top level are never recycled whole.
+    // All recognized cache subtrees must pass inspection as one selection.
+    parts: Vec<Unit>,
 }
 fn unavailable(kind: KindOfUnit, ps: Option<&HashSet<String>>) -> bool {
     ps.is_none_or(|set| {
@@ -74,13 +88,15 @@ fn hashed_build(s: &str) -> bool {
     s.rsplit_once('-')
         .is_some_and(|(a, b)| !a.is_empty() && hex(b, 16))
 }
-fn shape(kind: KindOfUnit, rel: &Path, folder: bool) -> bool {
+fn shape_at(kind: KindOfUnit, root: &Path, rel: &Path, folder: bool) -> bool {
     let bits: Vec<_> = rel
         .iter()
         .map(|x| x.to_string_lossy().to_ascii_lowercase())
         .collect();
     let b: Vec<_> = bits.iter().map(String::as_str).collect();
     match kind {
+        KindOfUnit::WebBuild => residue::web_entry(root, &b, folder),
+        KindOfUnit::PyInstaller => residue::pack_entry(root, &b, folder),
         KindOfUnit::JetBrains => jetbrains::cache_entry(rel, folder),
         KindOfUnit::Npm => match b.as_slice() {
             ["tmp"] => folder,
@@ -238,12 +254,18 @@ fn shape(kind: KindOfUnit, rel: &Path, folder: bool) -> bool {
         }
     }
 }
+#[cfg(test)]
+fn shape(kind: KindOfUnit, rel: &Path, folder: bool) -> bool {
+    shape_at(kind, Path::new(""), rel, folder)
+}
 fn defined(kind: KindOfUnit, dir: &Path, disk: &Disk) -> bool {
     let root = &disk.root;
     let local = dirs::data_local_dir();
     let here = key(dir);
     let base = root.join("codex操作目录/cache");
     match kind {
+        KindOfUnit::WebBuild => residue::web_root(dir, disk),
+        KindOfUnit::PyInstaller => residue::pyinstaller_root(dir),
         KindOfUnit::JetBrains => local.is_some_and(|base| {
             dir.parent()
                 .and_then(Path::parent)
@@ -263,8 +285,14 @@ fn defined(kind: KindOfUnit, dir: &Path, disk: &Disk) -> bool {
                 return false;
             }
             let marked = file(parent, ".rustc_info.json") && file(parent, "CACHEDIR.TAG");
+            let project = parent.parent().is_some_and(|p| {
+                matches!(name(parent).as_str(), "target" | "native-target")
+                    && ((file(p, "Cargo.toml") && file(p, "Cargo.lock"))
+                        || (p.parent() == Some(root.join("codex操作目录").as_path())
+                            && !file(p, "Cargo.toml")))
+            });
             marked
-                && inside(&base, dir)
+                && (inside(&base, dir) || project)
                 && !file(parent, "Cargo.toml")
                 && !parent.join("vendor").exists()
                 && !parent.join("package").exists()
@@ -344,13 +372,14 @@ fn inspect(
             "没有核实同一产品的更新版本"
         );
     }
-    if kind == KindOfUnit::Rust
-        && dir
-            .join("examples")
-            .read_dir()
-            .is_ok_and(|mut list| list.next().is_some())
-    {
-        anyhow::bail!("含示例程序，保留整个配置");
+    if kind == KindOfUnit::Rust {
+        if rust_outputs(dir, stop)? {
+            return inspect_rust_parts(dir, disk, rules, stop);
+        }
+        if plain_dir(&dir.join("examples")) && fs::read_dir(dir.join("examples"))?.next().is_some()
+        {
+            anyhow::bail!("含示例程序，保留整个配置");
+        }
     }
     if kind == KindOfUnit::Npm {
         // Node also hosts editors and other desktop tools. Require a quiet
@@ -371,6 +400,104 @@ fn inspect(
             }
         }
     }
+    inspect_tree(dir, dir, kind, disk, rules, stop)
+}
+
+const RUST_PARTS: [&str; 4] = ["deps", "build", ".fingerprint", "incremental"];
+fn rust_outputs(dir: &Path, stop: &AtomicBool) -> Result<bool> {
+    let mut outputs = false;
+    for (i, entry) in fs::read_dir(dir)?.enumerate() {
+        ensure!(
+            i < 4096 && !stop.load(Ordering::Acquire),
+            "构建目录过大或已停止"
+        );
+        let entry = entry?;
+        let p = entry.path();
+        let m = entry.metadata()?;
+        ensure!(regular(&m), "构建目录含链接或离线项目");
+        if m.is_dir() {
+            ensure!(
+                RUST_PARTS.contains(&name(&p).as_str()) || name(&p) == "examples",
+                "构建目录含其他目录"
+            );
+        } else if !shape_at(KindOfUnit::Rust, dir, p.strip_prefix(dir)?, false) {
+            ensure!(
+                matches!(
+                    name(&p).rsplit_once('.').map(|(_, s)| s),
+                    Some(
+                        "exe"
+                            | "dll"
+                            | "pdb"
+                            | "d"
+                            | "lib"
+                            | "rlib"
+                            | "exp"
+                            | "a"
+                            | "so"
+                            | "dylib"
+                            | "name"
+                    )
+                ),
+                "构建目录含其他文件"
+            );
+            outputs = true;
+        }
+    }
+    Ok(outputs)
+}
+
+fn inspect_rust_parts(dir: &Path, disk: &Disk, rules: &Rules, stop: &AtomicBool) -> Result<Unit> {
+    let (_hold, stamp, _, _) = meta(dir, true)?;
+    ensure!(
+        stamp.volume == disk.serial && stamp.time.elapsed()?.as_secs() >= 30 * 86400,
+        "近期构建，保留"
+    );
+    let mut parts = Vec::new();
+    let mut bytes = 0u64;
+    let mut files = 0;
+    let mut days = stamp.time.elapsed()?.as_secs() / 86400;
+    for leaf in RUST_PARTS {
+        let path = dir.join(leaf);
+        if leaf == "incremental"
+            && matches!(fs::symlink_metadata(&path),Err(e) if e.kind()==io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        ensure!(
+            eligible_root(&disk.root, &path, rules),
+            "构建缓存目录受保护"
+        );
+        let part = inspect_tree(&path, dir, KindOfUnit::Rust, disk, rules, stop)?;
+        days = days.min(part.days);
+        bytes = bytes.checked_add(part.bytes).context("文件大小溢出")?;
+        files += part.files;
+        parts.push(part);
+    }
+    ensure!(
+        bytes > 0 && meta(dir, true)?.1 == stamp,
+        "构建目录为空或已变化"
+    );
+    Ok(Unit {
+        kind: KindOfUnit::Rust,
+        path: dir.to_owned(),
+        volume: disk.clone(),
+        signature: [0; 32],
+        bytes,
+        files,
+        days,
+        stamp,
+        parts,
+    })
+}
+
+fn inspect_tree(
+    dir: &Path,
+    base: &Path,
+    kind: KindOfUnit,
+    disk: &Disk,
+    rules: &Rules,
+    stop: &AtomicBool,
+) -> Result<Unit> {
     let (hold, stamp, _, _) = meta(dir, true)?;
     ensure!(stamp.volume == disk.serial, "磁盘已更换");
     let mut digest = blake3::Hasher::new();
@@ -399,7 +526,7 @@ fn inspect(
         for n in names {
             ensure!(!stop.load(Ordering::Acquire), "已停止");
             let p = folder.join(&n);
-            let rel = p.strip_prefix(dir)?;
+            let rel = p.strip_prefix(base)?;
             let md = fs::symlink_metadata(&p)?;
             ensure!(
                 regular(&md)
@@ -409,9 +536,9 @@ fn inspect(
                     && !files::recovery_file(&p)
                     && !guarded(&p, rules)
                     && (if kind == KindOfUnit::Npm {
-                        shape(kind, &Path::new("content-v2").join(rel), md.is_dir())
+                        shape_at(kind, dir, &Path::new("content-v2").join(rel), md.is_dir())
                     } else {
-                        shape(kind, rel, md.is_dir())
+                        shape_at(kind, dir, rel, md.is_dir())
                     }),
                 "含有其他文件或保护项"
             );
@@ -463,11 +590,13 @@ fn inspect(
         "含跨目录硬链接"
     );
     ensure!(
-        bytes > 0 && count > 0 && latest.elapsed()?.as_secs() >= kind.days() * 86400,
+        (dir != base || (bytes > 0 && count > 0))
+            && latest.elapsed()?.as_secs() >= kind.days() * 86400,
         "缓存为空或近期写入"
     );
     ensure!(hold.metadata()?.modified()? == stamp.time, "目录发生变化");
     Ok(Unit {
+        parts: Vec::new(),
         kind,
         path: dir.to_owned(),
         volume: disk.clone(),
@@ -493,6 +622,14 @@ pub(super) fn collect(
         for p in ["debug", "release"] {
             paths.push((KindOfUnit::Rust, base.join(p)));
         }
+    } else if row.kind == tr("Node 项目依赖") {
+        for name in ["babel-loader", "webpack", "eslint"] {
+            paths.push((KindOfUnit::WebBuild, base.join(".cache").join(name)));
+        }
+    } else if row.kind == tr("前端构建缓存") {
+        paths.push((KindOfUnit::WebBuild, base.clone()));
+    } else if row.kind == tr("PyInstaller 打包中间文件") {
+        paths.push((KindOfUnit::PyInstaller, base.clone()));
     } else if row.kind == tr("JetBrains 旧版本缓存") {
         paths.push((KindOfUnit::JetBrains, base.clone()));
     } else if name(base) == "_cacache" {
@@ -526,8 +663,12 @@ pub(super) fn collect(
         }
         row.bytes -= unit.bytes;
         row.count -= unit.files;
-        let explanation = if kind == KindOfUnit::JetBrains {
+        let explanation = if !unit.parts.is_empty() {
+            "只整组回收 deps、build、.fingerprint 和存在的 incremental，保留顶层程序、库及 examples。"
+        } else if kind == KindOfUnit::JetBrains {
             "仅回收同一产品旧版本的缓存或索引。再次启动旧版本需要重新索引。"
+        } else if matches!(kind, KindOfUnit::WebBuild | KindOfUnit::PyInstaller) {
+            "仅回收已核实的构建缓存。保留源码、打包配置、成品和依赖。"
         } else if kind == KindOfUnit::Rust {
             "只处理已核实的完整构建配置。下次编译需要重建。"
         } else {
@@ -569,7 +710,7 @@ pub(crate) fn apply(
     unit: &Unit,
     profile: &Path,
     stop: &AtomicBool,
-    recycle: impl FnOnce(&Path) -> Result<()>,
+    mut recycle: impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
     ensure!(unit.volume.valid(), "磁盘发生变化");
     let rules = Rules::read(profile)?;
@@ -591,6 +732,12 @@ pub(crate) fn apply(
         new.volume.same(&unit.volume)
             && new.stamp == unit.stamp
             && new.signature == unit.signature
+            && new.parts.len() == unit.parts.len()
+            && new
+                .parts
+                .iter()
+                .zip(&unit.parts)
+                .all(|(a, b)| a.path == b.path && a.stamp == b.stamp && a.signature == b.signature)
             && new.path == unit.path
             && new.kind == unit.kind
             && new.files == unit.files
@@ -607,7 +754,49 @@ pub(crate) fn apply(
             && !stop.load(Ordering::Acquire),
         "目标已变化或正在使用"
     );
-    recycle(&unit.path)
+    if unit.parts.is_empty() {
+        return recycle(&unit.path);
+    }
+    // Keep Cargo from opening the profile for writing while the Windows
+    // recycle operation runs. Never pass the parent or its binaries to Shell.
+    let mut locks = Vec::new();
+    for leaf in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+        if file(&unit.path, leaf) {
+            locks.push(open_file(&unit.path.join(leaf), false)?.0);
+        }
+    }
+    ensure!(
+        !locks.is_empty() && file(&unit.path, ".cargo-lock"),
+        "构建锁已变化"
+    );
+    for part in &unit.parts {
+        let rules = Rules::read(profile)?;
+        ensure!(
+            !stop.load(Ordering::Acquire)
+                && !held(&unit.volume.root)
+                && eligible_root(&unit.volume.root, &part.path, &rules)
+                && meta(&unit.path, true)?.1.id == stamp.id
+                && unit.volume.valid()
+                && !unavailable(unit.kind, catalog::processes().as_ref()),
+            "构建目录已变化或正在使用"
+        );
+        let current = inspect_tree(
+            &part.path,
+            &unit.path,
+            unit.kind,
+            &unit.volume,
+            &rules,
+            stop,
+        )?;
+        ensure!(
+            current.signature == part.signature
+                && current.stamp == part.stamp
+                && !stop.load(Ordering::Acquire),
+            "构建缓存已变化"
+        );
+        recycle(&part.path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -682,6 +871,167 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn project_profile_keeps_program_and_revalidates_every_intermediate_tree() {
+        let s = Sandbox::new();
+        let project = s.root.join("rust/sample");
+        fs::create_dir_all(&project).unwrap();
+        for marker in ["Cargo.toml", "Cargo.lock"] {
+            fs::write(project.join(marker), b"fixture").unwrap();
+        }
+        let target = project.join("target");
+        fs::rename(s.dir.parent().unwrap(), &target).unwrap();
+        let dir = target.join("debug");
+        fs::write(dir.join("tool.exe"), b"keep this program").unwrap();
+        fs::write(dir.join("examples/demo.exe"), b"keep this example").unwrap();
+        s.age();
+        let disk = volume_tag(&dir).unwrap();
+        let stop = AtomicBool::new(false);
+        let read = || {
+            inspect(
+                &dir,
+                KindOfUnit::Rust,
+                &disk,
+                &Rules::default(),
+                &stop,
+                Some(&HashSet::new()),
+            )
+        };
+        let first = read().unwrap();
+        assert_eq!((first.bytes, first.files, first.parts.len()), (6, 1, 4));
+        assert!(first
+            .parts
+            .iter()
+            .all(|p| RUST_PARTS.contains(&name(&p.path).as_str())));
+        let mut offered = Vec::new();
+        // A live Cargo process (including cargo test itself) must veto apply.
+        let result = apply(&first, &s.root.join("profile.json"), &stop, |p| {
+            offered.push(p.to_owned());
+            Ok(())
+        });
+        if !unavailable(KindOfUnit::Rust, catalog::processes().as_ref()) {
+            result.unwrap();
+            assert_eq!(offered.len(), 4);
+        }
+        assert!(!offered.contains(&dir));
+        fs::write(dir.join("build/manual.rs"), b"not rebuildable").unwrap();
+        s.age();
+        assert!(read().is_err());
+        assert!(
+            apply(&first, &s.root.join("profile.json"), &stop, |_| panic!(
+                "changed"
+            ))
+            .is_err()
+        );
+        fs::remove_file(project.join("Cargo.lock")).unwrap();
+        assert!(!defined(KindOfUnit::Rust, &dir, &s.disk));
+        assert!(!defined(KindOfUnit::Rust, &dir, &disk));
+        assert_eq!(
+            fs::read(dir.join("tool.exe")).unwrap(),
+            b"keep this program"
+        );
+    }
+
+    #[test]
+    fn web_build_cache_requires_known_payloads_project_and_lockfile() {
+        let s = Sandbox::new();
+        let project = s.root.join("project");
+        let base = project.join("node_modules/.cache");
+        let kind = KindOfUnit::WebBuild;
+        for (dir, leaf) in [
+            ("webpack", "default-production/index.pack.old"),
+            ("babel-loader", "01234567.json"),
+            ("eslint", "abcdef12.json"),
+        ] {
+            let path = base.join(dir).join(leaf);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"generated").unwrap();
+        }
+        fs::write(project.join("package.json"), b"{}").unwrap();
+        assert!(!defined(kind, &base.join("eslint"), &s.disk));
+        fs::write(project.join("package-lock.json"), b"{}").unwrap();
+        let c = Candidate {
+            path: project.join("node_modules"),
+            kind: tr("Node 项目依赖").into(),
+            advice: KEEP,
+            marker: None,
+        };
+        fs::write(c.path.join("kept.js"), b"dependency").unwrap();
+        let stop = AtomicBool::new(false);
+        let rules = Rules::default();
+        s.age();
+        let mut row = measure(&c, &rules, &stop, &mut 400).unwrap();
+        let extras = collect(
+            &mut row,
+            &s.root,
+            &s.disk,
+            &rules,
+            &stop,
+            Some(&HashSet::new()),
+        );
+        assert_eq!((extras.len(), row.count, row.bytes), (3, 1, 10));
+        assert!(extras.iter().all(|x| !x
+            .review
+            .as_ref()
+            .unwrap()
+            .action
+            .as_ref()
+            .unwrap()
+            .suggested()));
+        let web = base.join("webpack");
+        let check = || inspect(&web, kind, &s.disk, &rules, &stop, Some(&HashSet::new()));
+        fs::write(web.join("notes.txt"), b"keep").unwrap();
+        s.age();
+        assert!(check().is_err());
+        assert!(unavailable(kind, Some(&HashSet::from(["node.exe".into()]))));
+        let standalone = s.root.join("codex操作目录/cache/demo");
+        fs::create_dir_all(standalone.join("frontend")).unwrap();
+        fs::create_dir_all(standalone.join("babel")).unwrap();
+        fs::write(standalone.join("frontend/package.json"), b"{}").unwrap();
+        assert!(defined(kind, &standalone.join("babel"), &s.disk));
+    }
+
+    #[test]
+    fn pyinstaller_only_recognizes_the_named_build_with_both_sources() {
+        let s = Sandbox::new();
+        let project = s.root.join("python/project");
+        let dir = project.join("build/tool");
+        fs::create_dir_all(dir.join("localpycs")).unwrap();
+        for file in ["tool.spec", "tool.py"] {
+            fs::write(project.join(file), b"source").unwrap();
+        }
+        for file in [
+            "Analysis-00.toc",
+            "PYZ-00.toc",
+            "tool.pkg",
+            "PYZ-00.pyz",
+            "base_library.zip",
+            "localpycs/struct.pyc",
+            "warn-tool.txt",
+        ] {
+            fs::write(dir.join(file), b"intermediate").unwrap();
+        }
+        let check = || {
+            inspect(
+                &dir,
+                KindOfUnit::PyInstaller,
+                &s.disk,
+                &Rules::default(),
+                &AtomicBool::new(false),
+                Some(&HashSet::new()),
+            )
+        };
+        s.age();
+        assert_eq!(check().unwrap().files, 7);
+        fs::write(dir.join("tool.exe"), b"deliverable").unwrap();
+        s.age();
+        assert!(check().is_err());
+        fs::remove_file(dir.join("tool.exe")).unwrap();
+        fs::remove_file(project.join("tool.py")).unwrap();
+        s.age();
+        assert!(check().is_err());
+    }
+
     #[test]
     fn old_cache_is_opt_in_only_and_any_new_output_invalidates_it() {
         let s = Sandbox::new();
